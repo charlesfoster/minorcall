@@ -103,7 +103,7 @@ impl Default for CallerConfig {
             call_indels: false,
             max_indel_len: 50,
             max_indel_shift: 1_000,
-            emit_filtered: true,
+            emit_filtered: false,
             output_format: OutputFormat::Vcf,
             auto_indelqual: true,
         }

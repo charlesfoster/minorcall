@@ -74,7 +74,6 @@ use std::path::Path;
 let mut config = CallerConfig::default();
 config.threads = 4;
 config.call_indels = true; // missing BI/BD auto-calibrated; ai/ad still required
-config.emit_filtered = false; // match the CLI's PASS-only default
 let summary = call_to_vcf(
     Path::new("ref.fa"),
     Path::new("sorted.iq.aq.bam"), // prepared as above
