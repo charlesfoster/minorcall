@@ -160,11 +160,11 @@ fn train_chunk(
             {
                 continue;
             }
-            let (Some(&base), Some(&bq)) = (rec.seq().as_bytes().get(qpos), rec.qual().get(qpos))
-            else {
+            let seq = rec.seq();
+            let (true, Some(&bq)) = (qpos < seq.len(), rec.qual().get(qpos)) else {
                 continue;
             };
-            let base = base.to_ascii_uppercase();
+            let base = seq[qpos].to_ascii_uppercase();
             if !is_acgt(base) || bq == 255 || bq < cfg.min_baseq {
                 continue;
             }

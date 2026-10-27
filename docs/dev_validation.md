@@ -95,3 +95,7 @@ Evidence for the sample-calibrated substitution error rates, from simulated SARS
 The recall gain is the indel error floor and the 50 bp default; the precision gain under inflated qualities is the SNV calibration, which loses no true positive. At 3,000x (128 variants, 4 variant-free sets, honest qualities) minorcall reaches recall 0.84 and precision 0.98 against LoFreq's 0.82 and 0.98, with SNV recall 0.79 against 0.63. The two spike-in false positives are shared with LoFreq and sit beside 10-20% indels, an alignment artefact. Variants still missed have 1-4 alternate reads; Benjamini-Hochberg control recovered one more of 64 and was not adopted.
 
 On the real `nCoV_714_psg_27` sample calibration raises passing SNVs from 21 to 30. Seven of the 9 new calls are enriched above background in passages 21, 24, 30 and 33 (95th-percentile background 0.34%); two are not. This is concordance, not truth.
+
+## Calling speed
+
+Per-read heap allocations dominated the pileup loop: a full-read decode to read one base, a copy of BI and BD per read per column, and indel bookkeeping at the ~99% of columns with no indel. Removing them leaves output records byte-identical and cuts calling 199,040 reads at 1,000x on 12 threads from 6.6 s to 2.6 s (end to end with automatic preparation, 9.0 s to 4.6 s). `indel_usable_observations` and `missing_indel_qualities` now count only anchors where some alignment shows an indel.

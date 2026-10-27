@@ -55,14 +55,18 @@ fn acgt(b: &u8) -> bool {
     matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T')
 }
 
-/// Read one phred+33 value from per-anchor tags. Missing/malformed tags abstain.
-fn indel_qualities(r: &Record, tag: &[u8]) -> Option<Vec<u8>> {
+/// Read one phred+33 value from per-anchor tags at `qpos`. Missing or malformed
+/// tags abstain. Validates the whole tag without copying it, because this runs
+/// for every read at every pileup column.
+fn indel_quality_at(r: &Record, tag: &[u8], qpos: usize) -> Option<u8> {
     let Aux::String(s) = r.aux(tag).ok()? else {
         return None;
     };
     let bytes = s.as_bytes();
-    (bytes.len() == r.seq_len() && bytes.iter().all(|b| (33..=126).contains(b)))
-        .then(|| bytes.iter().map(|b| b - 33).collect())
+    if bytes.len() != r.seq_len() || !bytes.iter().all(|b| (33..=126).contains(b)) {
+        return None;
+    }
+    bytes.get(qpos).map(|b| b - 33)
 }
 
 /// Error probability for an eligible read at an indel anchor, whether or not
@@ -75,7 +79,7 @@ pub fn baseline_error(r: &Record, qpos: usize, kind: Kind) -> Option<(u8, f64)> 
         Kind::Insertion => b"BI",
         Kind::Deletion => b"BD",
     };
-    let q = indel_qualities(r, tag)?.get(qpos).copied()?;
+    let q = indel_quality_at(r, tag, qpos)?;
     let p = 1.0 - (1.0 - phred_error(q)) * (1.0 - mapping_error(r.mapq()));
     Some((q, p.clamp(0.0, 1.0)))
 }
@@ -146,8 +150,8 @@ pub fn observe_alignment(
     } else {
         (b"BD".as_slice(), b"ad".as_slice())
     };
-    let iq = indel_qualities(r, iq_tag)?.get(qpos).copied()?;
-    let aq = indel_qualities(r, aq_tag)?.get(qpos).copied()?;
+    let iq = indel_quality_at(r, iq_tag, qpos)?;
+    let aq = indel_quality_at(r, aq_tag, qpos)?;
     if aq == 0 && indel.unsigned_abs() as usize > max_aligned_event {
         return None;
     }
@@ -180,7 +184,7 @@ pub fn observe_without_alignment_quality(
         return None;
     }
     let iq_tag: &[u8] = if indel > 0 { b"BI" } else { b"BD" };
-    let iq = indel_qualities(r, iq_tag)?.get(qpos).copied()?;
+    let iq = indel_quality_at(r, iq_tag, qpos)?;
     let event = event_at(r, reference, ref_pos, qpos, indel)?;
     let error_probability = 1.0 - (1.0 - phred_error(iq)) * (1.0 - mapping_error(r.mapq()));
     Some(Observation {

@@ -1423,7 +1423,7 @@ fn process_chunk(
                 summary.skipped_quality_observations += 1;
                 continue;
             }
-            let read_seq = rec.seq().as_bytes();
+            let read_seq = rec.seq();
             let qualities = rec.qual();
             if qpos >= read_seq.len() || qpos >= qualities.len() {
                 bail!("malformed CIGAR/query length at {id}:{}", pos + 1);
@@ -1936,6 +1936,11 @@ fn process_indel_site(
     summary: &mut CallSummary,
 ) -> Result<Vec<IndelCandidate>> {
     let pos = pileup.pos() as u64;
+    // Nearly every anchor has no indel. Nothing can be called, abstained or
+    // audited there, so skip the per-read work entirely.
+    if !pileup.alignments().any(|a| a.indel() != Indel::None) {
+        return Ok(Vec::new());
+    }
     let mut molecules: HashMap<MoleculeKey, IndelMolecule> = HashMap::new();
     let mut unscored: HashMap<MoleculeKey, Unscored> = HashMap::new();
     // Alignments with unscorable evidence, reconciled with scored mates below.
@@ -1955,11 +1960,8 @@ fn process_indel_site(
         {
             continue;
         }
-        let sequence = rec.seq().as_bytes();
-        if !sequence
-            .get(qpos)
-            .is_some_and(|&b| is_acgt(b.to_ascii_uppercase()))
-        {
+        let sequence = rec.seq();
+        if qpos >= sequence.len() || !is_acgt(sequence[qpos].to_ascii_uppercase()) {
             continue;
         }
         let signed = match aln.indel() {
