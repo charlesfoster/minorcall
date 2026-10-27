@@ -176,16 +176,10 @@ struct CallArgs {
         help_heading = "Alignment and indels"
     )]
     max_indel_shift: usize,
-    /// Longest indel scored for ai/ad (experimental above 16, the LoFreq limit;
-    /// longer events are not validated against LoFreq). Must not exceed
-    /// --max-indel-len.
-    #[arg(
-        long,
-        default_value_t = minorcall::alignment_quality::MAX_EVENT,
-        global = true,
-        help_heading = "Alignment and indels"
-    )]
-    max_aligned_event: usize,
+    /// Longest indel scored for ai/ad; longer events follow --long-indels.
+    /// Defaults to the smaller of 50 and --max-indel-len. 16 reproduces LoFreq.
+    #[arg(long, global = true, help_heading = "Alignment and indels")]
+    max_aligned_event: Option<usize>,
     /// Handling of indels longer than --max-aligned-event, which have no ai/ad.
     #[arg(
         long,
@@ -195,6 +189,14 @@ struct CallArgs {
         help_heading = "Alignment and indels"
     )]
     long_indels: LongIndelArg,
+    /// Highest Phred value automatic BI/BD calibration may assign.
+    #[arg(
+        long,
+        default_value_t = 60,
+        global = true,
+        help_heading = "Alignment and indels"
+    )]
+    indel_calibration_max_phred: u8,
     /// Require BI/BD tags and skip automatic calibration when they are absent.
     #[arg(long, global = true, help_heading = "Alignment and indels")]
     require_indelqual: bool,
@@ -239,7 +241,7 @@ struct CalibrateArgs {
     prior_error_rate: f64,
     #[arg(long, default_value_t = 200.0, help_heading = "Calibration parameters")]
     prior_observations: f64,
-    #[arg(long, default_value_t = 30, help_heading = "Calibration parameters")]
+    #[arg(long, default_value_t = 60, help_heading = "Calibration parameters")]
     max_phred: u8,
     /// Hide the completion summary.
     #[arg(short, long, help_heading = "Output and reporting")]
@@ -263,11 +265,11 @@ struct AlnqualArgs {
     /// Compute ai/ad only; omit base alignment lb.
     #[arg(long, help_heading = "Alignment model")]
     no_base_alignment: bool,
-    /// Longest indel scored for ai/ad (experimental above 16, the LoFreq
-    /// limit). Longer events get Q0 at their anchor.
+    /// Longest indel scored for ai/ad (16 reproduces LoFreq). Longer events
+    /// get Q0 at their anchor.
     #[arg(
         long,
-        default_value_t = minorcall::alignment_quality::MAX_EVENT,
+        default_value_t = minorcall::alignment_quality::DEFAULT_MAX_EVENT,
         help_heading = "Alignment model"
     )]
     max_aligned_event: usize,
@@ -414,7 +416,10 @@ fn run_call(args: CallArgs) -> Result<()> {
         call_indels: args.call_indels,
         max_indel_len: args.max_indel_len,
         max_indel_shift: args.max_indel_shift,
-        max_aligned_event: args.max_aligned_event,
+        max_aligned_event: args.max_aligned_event.unwrap_or_else(|| {
+            args.max_indel_len
+                .min(minorcall::alignment_quality::DEFAULT_MAX_EVENT)
+        }),
         long_indels: match args.long_indels {
             LongIndelArg::Off => LongIndelPolicy::Off,
             LongIndelArg::Label => LongIndelPolicy::Label,
@@ -422,6 +427,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         },
         auto_indelqual: !args.require_indelqual,
         auto_alnqual: !args.require_alnqual,
+        indel_calibration_max_phred: args.indel_calibration_max_phred,
         emit_filtered: args.no_default_filter,
         output_format,
     };

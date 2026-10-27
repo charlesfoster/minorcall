@@ -139,6 +139,9 @@ pub struct CallerConfig {
     /// Compute missing lb and ai/ad alignment qualities internally using the
     /// native pair-HMM. Existing valid tags are preserved.
     pub auto_alnqual: bool,
+    /// Highest Phred value automatic BI/BD calibration may assign. The
+    /// empirical estimate is otherwise unbounded above.
+    pub indel_calibration_max_phred: u8,
 }
 
 impl Default for CallerConfig {
@@ -158,12 +161,13 @@ impl Default for CallerConfig {
             call_indels: false,
             max_indel_len: 50,
             max_indel_shift: 1_000,
-            max_aligned_event: alignment_quality::MAX_EVENT,
+            max_aligned_event: alignment_quality::DEFAULT_MAX_EVENT,
             long_indels: LongIndelPolicy::Label,
             emit_filtered: false,
             output_format: OutputFormat::Vcf,
             auto_indelqual: true,
             auto_alnqual: true,
+            indel_calibration_max_phred: calibration::CalibrationConfig::default().max_phred,
         }
     }
 }
@@ -975,10 +979,15 @@ pub fn call_to_vcf_with_progress(
         || cfg.max_indel_len == 0
         || cfg.max_indel_len > 1_000
         || cfg.max_indel_shift > 1_000_000
-        || cfg.max_aligned_event == 0
-        || cfg.max_aligned_event > cfg.max_indel_len
     {
         bail!("invalid alpha, strand-alpha, depth, alternate-count, or max-depth setting");
+    }
+    if cfg.max_aligned_event == 0 || cfg.max_aligned_event > cfg.max_indel_len {
+        bail!(
+            "max_aligned_event ({}) must be between 1 and max_indel_len ({})",
+            cfg.max_aligned_event,
+            cfg.max_indel_len
+        );
     }
     if sample.is_empty()
         || !sample
@@ -1033,6 +1042,7 @@ pub fn call_to_vcf_with_progress(
             &calibration::CalibrationConfig {
                 min_mapq: cfg.min_mapq,
                 max_depth: cfg.max_depth as u32,
+                max_phred: cfg.indel_calibration_max_phred,
                 ..Default::default()
             },
         )?;

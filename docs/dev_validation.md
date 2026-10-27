@@ -60,11 +60,11 @@ No independently characterized real mixture, technology-specific BI/BD calibrati
 
 ## Indels beyond the ai/ad limit
 
-LoFreq computes `ai`/`ad` only for CIGAR events up to 16 bp. Minorcall keeps that as the default (`--max-aligned-event 16`) and handles longer events in three layers:
+LoFreq computes `ai`/`ad` only for CIGAR events up to 16 bp. Minorcall scores events up to `--max-aligned-event` (default the smaller of 50 and `--max-indel-len`; `--max-aligned-event 16` reproduces LoFreq) and handles anything longer in layers:
 
-1. **Generator.** A read with a long event keeps `ai`/`ad` for its short events; the long event's anchor holds Q0 (not computed). Previously the whole tag was withheld, so a read with both an 8 bp and a 20 bp deletion supported neither. On a synthetic BAM of such reads the original binary found no usable `ai`/`ad` and aborted.
-2. **Caller.** `--long-indels label` (default) scores an event beyond the limit from BI/BD and MAPQ with at least 20 aligned bases on each side and marks the allele `NO_ALIGNMENT_QUALITY`; `pass` removes that mark; `off` leaves the molecules unscored. Because this error test omits alignment uncertainty it is optimistic, hence the label. Unscored events seen in two or more molecules are listed in the audit.
-3. **Raising the limit.** `--max-aligned-event N` computes real `ai`/`ad` up to N. `benchmarks/long_event_alnqual_check.py` simulates reads with known deletions and scores them:
+1. **Generator.** A read with an event beyond the limit keeps `ai`/`ad` for its short events; the long event's anchor holds Q0 (not computed). Previously the whole tag was withheld, so a read with both an 8 bp and a 20 bp deletion supported neither. On a synthetic BAM of such reads the original binary found no usable `ai`/`ad` and aborted.
+2. **Caller.** `--long-indels label` scores an event beyond the limit from BI/BD and MAPQ with at least 20 aligned bases on each side and marks the allele `NO_ALIGNMENT_QUALITY` so it cannot PASS; `pass` removes that mark; `off` leaves the molecules unscored. Because this error test omits alignment uncertainty it is optimistic, hence the label. Unscored events seen in two or more molecules are listed in the audit.
+3. **Why 50 bp is the default.** `benchmarks/long_event_alnqual_check.py` simulates reads with known deletions and scores them:
 
 | Case (base Q30, 1% error, 200 reads per cell) | Result at the anchor |
 |---|---|
@@ -73,5 +73,8 @@ LoFreq computes `ai`/`ad` only for CIGAR events up to 16 bp. Minorcall keeps tha
 | Whole repeat units deleted, left-aligned | median Q 45-47; 97-99% reach Q20 |
 | Same, not left-aligned | low (also at 6 bp: the model assumes left-aligned CIGARs) |
 
-At base Q40 with 2% error the true-deletion rows are median Q33-38 with 62-69% at Q20. On the `nCoV_714_psg_27` sample, limit 50 gave real qualities to the three alleles that `label` flagged for review (21650 21 bp, 21667 18 bp, 21748 37 bp), which then PASS; the two 3-read alleles still fail `ERROR_TEST`, and all 35,093 short-indel records are unchanged. Run time is unchanged because long-gap reads are rare. There is no LoFreq output beyond 16 bp to compare against, so this validation is by simulation only.
+At base Q40 with 2% error the true-deletion rows are median Q33-38 with 62-69% at Q20. On the `nCoV_714_psg_27` sample, scoring up to 50 bp gave real qualities to the three alleles that `label` mode flagged for review (21650 21 bp, 21667 18 bp, 21748 37 bp), which then PASS; the two 3-read alleles still fail `ERROR_TEST`, and all short-indel records are unchanged. There is no LoFreq output beyond 16 bp to compare against, so this validation is by simulation only.
 
+## Indel error floor
+
+Automatic BI/BD calibration takes an upper bound of the error rate per homopolymer-length bin. It used to clip the result at Q30, which bound in every bin: the unclipped estimates on `nCoV_714_psg_27` run from Q57 for 1 bp homopolymers to Q24-26 at 6-8 bp. The cap is now Q60 (`--indel-calibration-max-phred`). With BI/BD stripped from that sample, the PASS indel count was 13 at Q30 and 28 at Q40, Q50 and Q60, all also passed with LoFreq's dindel BI/BD, so above Q40 the data, not the cap, decide. With no data the estimate still falls back to at most Q20.

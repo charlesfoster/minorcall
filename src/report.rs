@@ -290,9 +290,12 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
                     "have"
                 },
                 report.max_aligned_event,
-                match report.long_indels {
-                    LongIndelPolicy::Off => ": those events cannot be called",
-                    _ => ": scored from CIGAR evidence only",
+                if report.max_aligned_event >= report.max_indel_len {
+                    ": longer than --max-indel-len, so not called"
+                } else if report.long_indels == LongIndelPolicy::Off {
+                    ": those events cannot be called"
+                } else {
+                    ": scored from CIGAR evidence only"
                 }
             ));
         }
@@ -663,6 +666,22 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Prepare"), "{text}");
+    }
+
+    #[test]
+    fn events_beyond_max_indel_len_are_not_described_as_scored() {
+        let s = summary();
+        let output = PathBuf::from("out.vcf");
+        let mut r = report(&s, &output);
+        r.max_aligned_event = 50;
+        let text = render(&r, &Style::plain());
+        assert!(
+            text.contains(
+                "longer than 50 bp (no ai/ad): longer than --max-indel-len, so not called"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("scored from CIGAR evidence only"), "{text}");
     }
 
     #[test]

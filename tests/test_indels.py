@@ -526,7 +526,13 @@ class IndelIntegration(unittest.TestCase):
             self.assertIn("Error", failed.stderr)
 
     def call_long(self, directory, *extra):
-        """Automatic ai/ad preparation, as a user would run it."""
+        """Automatic ai/ad preparation, as a user would run it.
+
+        Unless a test sets its own limit, use LoFreq's 16 bp so events of 17+ bp
+        exercise the beyond-the-limit paths.
+        """
+        if "--max-aligned-event" not in extra:
+            extra = (*extra, "--max-aligned-event", "16")
         vcf = directory / "long.vcf"
         result = subprocess.run(
             [str(self.binary), "call", "--reference", str(directory / "ref.fa"),
@@ -602,6 +608,25 @@ class IndelIntegration(unittest.TestCase):
                       if 300 < e["anchor"] <= 450]
             self.assertEqual([(e["length"], e["molecules"], e["reason"]) for e in events],
                              [(24, 30, "missing_ai_ad")])
+
+    def test_default_scores_long_indels_with_real_alignment_quality(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            _write_long_indel_fixture(directory)
+            vcf = directory / "default.vcf"
+            subprocess.run(
+                [str(self.binary), "call", "--reference", str(directory / "ref.fa"),
+                 "--bam", str(directory / "reads.bam"), "--output", str(vcf),
+                 "--call-indels", "--no-default-filter", "-q"], check=True)
+            rows = []
+            for line in vcf.read_text().splitlines():
+                if line and not line.startswith("#"):
+                    f = line.split("\t")
+                    rows.append((int(f[1]), f[3], f[4], f[6],
+                                 dict(i.split("=", 1) for i in f[7].split(";"))))
+            (_, _, _, filt, info), = self._deletions(rows, 0, 24)
+            self.assertEqual(filt, "PASS")
+            self.assertNotEqual(info["MIAQ"], ".")
 
     def test_raised_max_aligned_event_scores_long_deletion_with_ai_ad(self):
         with tempfile.TemporaryDirectory() as name:

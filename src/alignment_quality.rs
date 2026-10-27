@@ -17,10 +17,13 @@ const EXTEND: f64 = 0.4_f32 as f64;
 const INSERT_EMISSION: f64 = 0.25;
 const MISMATCH_EMISSION: f64 = 0.33333333333;
 const INITIAL_BAND: usize = 7;
-/// Default longest CIGAR insertion or deletion for which `ai`/`ad` are
-/// generated. Matches the inspected LoFreq implementation; the limit can be
-/// raised per run, but longer events are not validated against LoFreq.
-pub const MAX_EVENT: usize = 16;
+/// Longest CIGAR event for which LoFreq computes `ai`/`ad`. Selecting it with
+/// `--max-aligned-event 16` reproduces LoFreq's tags.
+pub const LOFREQ_MAX_EVENT: usize = 16;
+/// Default longest event scored. On simulated reads the quality of true gaps up
+/// to 50 bp matches that of 8-16 bp gaps and mis-placed gaps score Q0
+/// (docs/dev_validation.md), so the default covers everything callable.
+pub const DEFAULT_MAX_EVENT: usize = 50;
 const MAX_PHRED: u8 = 93;
 
 /// Effects of processing one alignment. A skipped read keeps its original
@@ -661,7 +664,7 @@ mod tests {
                 b"ACGTATCGTAC",
                 reverse,
             );
-            let summary = annotate_record(&mut ins, reference, false, true, MAX_EVENT)?;
+            let summary = annotate_record(&mut ins, reference, false, true, LOFREQ_MAX_EVENT)?;
             assert!(summary.lb_added && summary.ai_added && !summary.ad_added);
             let Aux::String(ai) = ins.aux(b"ai")? else {
                 panic!("string tag")
@@ -673,7 +676,7 @@ mod tests {
                 b"ACGTAGTACG",
                 reverse,
             );
-            let summary = annotate_record(&mut del, reference, false, true, MAX_EVENT)?;
+            let summary = annotate_record(&mut del, reference, false, true, LOFREQ_MAX_EVENT)?;
             assert!(summary.lb_added && summary.ad_added && !summary.ai_added);
             let Aux::String(ad) = del.aux(b"ad")? else {
                 panic!("string tag")
@@ -693,7 +696,7 @@ mod tests {
             false,
         );
         r.push_aux(b"ai", Aux::String("IIIIIIIIIII"))?;
-        let summary = annotate_record(&mut r, reference, false, false, MAX_EVENT)?;
+        let summary = annotate_record(&mut r, reference, false, false, LOFREQ_MAX_EVENT)?;
         assert!(!summary.ai_added);
         let Aux::String(ai) = r.aux(b"ai")? else {
             panic!("string tag")
@@ -713,7 +716,7 @@ mod tests {
         no_q.set_tid(0);
         no_q.set_pos(0);
         no_q.set_mapq(60);
-        let summary = annotate_record(&mut no_q, reference, false, false, MAX_EVENT)?;
+        let summary = annotate_record(&mut no_q, reference, false, false, LOFREQ_MAX_EVENT)?;
         assert!(summary.skipped_missing_base_qualities);
         assert!(no_q.aux(b"ai").is_err());
         Ok(())
@@ -750,7 +753,7 @@ mod tests {
             Cigar::Match(25),
         ];
         let mut insertion = read(cigar.clone(), &sequence, false);
-        let summary = annotate_record(&mut insertion, &reference, false, true, MAX_EVENT)?;
+        let summary = annotate_record(&mut insertion, &reference, false, true, LOFREQ_MAX_EVENT)?;
         assert_eq!(summary.unsupported_events, 1);
         assert!(summary.ai_added);
         let Aux::String(ai) = insertion.aux(b"ai")? else {
@@ -774,7 +777,7 @@ mod tests {
         // Redo replaces a stale tag rather than keeping it.
         insertion.remove_aux(b"ai")?;
         insertion.push_aux(b"ai", Aux::String(&"I".repeat(sequence.len())))?;
-        annotate_record(&mut insertion, &reference, true, false, MAX_EVENT)?;
+        annotate_record(&mut insertion, &reference, true, false, LOFREQ_MAX_EVENT)?;
         let Aux::String(ai) = insertion.aux(b"ai")? else {
             panic!("string tag")
         };
@@ -795,7 +798,7 @@ mod tests {
             &kept,
             false,
         );
-        let summary = annotate_record(&mut deletion, &reference, false, false, MAX_EVENT)?;
+        let summary = annotate_record(&mut deletion, &reference, false, false, LOFREQ_MAX_EVENT)?;
         assert_eq!(summary.unsupported_events, 1);
         assert!(summary.ad_added);
         let Aux::String(ad) = deletion.aux(b"ad")? else {
@@ -837,7 +840,7 @@ mod tests {
                 continue;
             }
             let mut native = original.clone();
-            annotate_record(&mut native, &sequence, true, true, MAX_EVENT)?;
+            annotate_record(&mut native, &sequence, true, true, LOFREQ_MAX_EVENT)?;
             tested += 1;
             for (tag, counter, total) in [
                 (b"lb".as_slice(), &mut exact_lb, &mut total_lb),

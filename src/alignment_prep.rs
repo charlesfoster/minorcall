@@ -24,7 +24,7 @@ impl Default for AlignmentPrepConfig {
         Self {
             redo: false,
             include_lb: true,
-            max_event: alignment_quality::MAX_EVENT,
+            max_event: alignment_quality::DEFAULT_MAX_EVENT,
         }
     }
 }

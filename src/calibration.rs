@@ -40,7 +40,7 @@ impl Default for CalibrationConfig {
             min_alt_fraction: 0.05,
             prior_error_rate: 0.01,
             prior_observations: 200.0,
-            max_phred: 30,
+            max_phred: 60,
         }
     }
 }
