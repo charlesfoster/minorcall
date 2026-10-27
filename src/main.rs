@@ -1,6 +1,7 @@
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use minorcall::alignment_prep::{annotate_bam, AlignmentPrepConfig};
+use minorcall::artifact::StrandTest;
 use minorcall::calibration::{calibrate_bam, CalibrationConfig};
 use minorcall::report::{self, Report, Style};
 use minorcall::{
@@ -30,6 +31,23 @@ enum LongIndelArg {
     Pass,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum StrandTestArg {
+    Fisher,
+    Sor,
+    Both,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ArtifactFilterArg {
+    /// LOW_INDEPENDENT_SUPPORT: duplicate-like alternate molecules.
+    Independence,
+    /// READ_POSITION_BIAS: alternate bases concentrated at alignment ends.
+    ReadPosition,
+    /// AMPLICON_BIAS: alternate support from one of several amplicons (needs --amplicons).
+    Amplicon,
+}
+
 #[derive(Clone, ValueEnum)]
 enum OutputFormatArg {
     Vcf,
@@ -51,7 +69,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Call SNVs and optional indels from one indexed BAM.
-    Call(CallArgs),
+    Call(Box<CallArgs>),
     /// Estimate BI/BD indel qualities; does not create ai/ad alignment qualities.
     CalibrateIndels(CalibrateArgs),
     /// Add native lb and ai/ad alignment qualities to a BAM.
@@ -131,6 +149,93 @@ struct CallArgs {
         help_heading = "Read and call filters"
     )]
     strand_alpha: f64,
+    /// Strand filter: Fisher p-value (default), GATK SOR effect size, or both.
+    #[arg(
+        long,
+        value_enum,
+        default_value = "fisher",
+        global = true,
+        help_heading = "Artefact evidence"
+    )]
+    strand_test: StrandTestArg,
+    /// SOR above this is a large strand imbalance (--strand-test sor|both).
+    #[arg(
+        long,
+        default_value_t = 6.0,
+        global = true,
+        help_heading = "Artefact evidence"
+    )]
+    sor_max: f64,
+    /// Amplicon intervals or an ARTIC-style primer scheme (BED); reports
+    /// alternate support per amplicon.
+    #[arg(long, global = true, help_heading = "Artefact evidence")]
+    amplicons: Option<PathBuf>,
+    /// Artefact filters to apply, comma separated. Their evidence is always
+    /// reported in INFO.
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        global = true,
+        help_heading = "Artefact evidence"
+    )]
+    artifact_filters: Vec<ArtifactFilterArg>,
+    #[arg(
+        long,
+        default_value_t = 0.001,
+        global = true,
+        help_heading = "Artefact evidence"
+    )]
+    independence_alpha: f64,
+    #[arg(
+        long,
+        default_value_t = 0.001,
+        global = true,
+        help_heading = "Artefact evidence"
+    )]
+    position_alpha: f64,
+    /// Alternate bases must lie at most this fraction of the other molecules'
+    /// mean distance from the alignment end to be filtered.
+    #[arg(
+        long,
+        default_value_t = 0.5,
+        global = true,
+        help_heading = "Artefact evidence"
+    )]
+    position_ratio: f64,
+    #[arg(
+        long,
+        default_value_t = 0.001,
+        global = true,
+        help_heading = "Artefact evidence"
+    )]
+    amplicon_alpha: f64,
+    /// The weakest amplicon's alternate fraction must be at most this
+    /// fraction of the strongest's to be filtered.
+    #[arg(
+        long,
+        default_value_t = 0.2,
+        global = true,
+        help_heading = "Artefact evidence"
+    )]
+    amplicon_ratio: f64,
+    /// Molecules only one amplicon can explain, needed before it takes part.
+    #[arg(
+        long,
+        default_value_t = 20,
+        global = true,
+        help_heading = "Artefact evidence"
+    )]
+    amplicon_min_molecules: usize,
+    /// An allele above this alternate fraction in the strongest amplicon is
+    /// treated as a variant the other amplicon lost, not filtered.
+    #[arg(
+        long,
+        default_value_t = 0.5,
+        global = true,
+        help_heading = "Artefact evidence"
+    )]
+    amplicon_max_af: f64,
     #[arg(
         long,
         default_value_t = 1_000_000,
@@ -286,7 +391,7 @@ fn main() -> Result<()> {
     match cli.command {
         Command::CalibrateIndels(args) => run_calibration(args),
         Command::Alnqual(args) => run_alnqual(args),
-        Command::Call(args) => run_call(args),
+        Command::Call(args) => run_call(*args),
     }
 }
 
@@ -376,6 +481,36 @@ fn run_calibration(args: CalibrateArgs) -> Result<()> {
     Ok(())
 }
 
+/// Strand test and the artefact filters that are on, with their thresholds.
+fn artifact_settings(a: &minorcall::artifact::ArtifactConfig) -> serde_json::Value {
+    let mut filters = serde_json::Map::new();
+    if a.independence_filter {
+        filters.insert(
+            "independence".into(),
+            serde_json::json!({"alpha": a.independence_alpha}),
+        );
+    }
+    if a.position_filter {
+        filters.insert(
+            "read_position".into(),
+            serde_json::json!({"alpha": a.position_alpha, "ratio": a.position_ratio}),
+        );
+    }
+    if a.amplicon_filter {
+        filters.insert(
+            "amplicon".into(),
+            serde_json::json!({"alpha": a.amplicon_alpha, "ratio": a.amplicon_ratio,
+                "min_molecules": a.amplicon_min_molecules, "max_af": a.amplicon_max_af}),
+        );
+    }
+    serde_json::json!({
+        "strand_test": a.strand_test.name(),
+        "sor_max": a.sor_max,
+        "filters": filters,
+        "amplicons": a.amplicons,
+    })
+}
+
 fn run_call(args: CallArgs) -> Result<()> {
     let reference = args
         .reference
@@ -435,6 +570,29 @@ fn run_call(args: CallArgs) -> Result<()> {
         snv_calibration: !args.no_snv_calibration,
         emit_filtered: args.no_default_filter,
         output_format,
+        artifact: minorcall::artifact::ArtifactConfig {
+            strand_test: match args.strand_test {
+                StrandTestArg::Fisher => StrandTest::Fisher,
+                StrandTestArg::Sor => StrandTest::Sor,
+                StrandTestArg::Both => StrandTest::Both,
+            },
+            sor_max: args.sor_max,
+            independence_filter: args
+                .artifact_filters
+                .contains(&ArtifactFilterArg::Independence),
+            independence_alpha: args.independence_alpha,
+            position_filter: args
+                .artifact_filters
+                .contains(&ArtifactFilterArg::ReadPosition),
+            position_alpha: args.position_alpha,
+            position_ratio: args.position_ratio,
+            amplicon_filter: args.artifact_filters.contains(&ArtifactFilterArg::Amplicon),
+            amplicon_alpha: args.amplicon_alpha,
+            amplicon_ratio: args.amplicon_ratio,
+            amplicon_min_molecules: args.amplicon_min_molecules,
+            amplicon_max_af: args.amplicon_max_af,
+            amplicons: args.amplicons.clone(),
+        },
     };
 
     let interactive = std::io::stderr().is_terminal();
@@ -546,6 +704,7 @@ fn run_call(args: CallArgs) -> Result<()> {
                 "bonferroni_tests": summary.callable_reference_bases * 3,
                 "indel_bonferroni_tests": if cfg.call_indels { Some(summary.callable_reference_bases * 2) } else { None },
                 "p_value_floor": 1e-30,
+                "artifact_evidence": artifact_settings(&cfg.artifact),
             },
             "summary": summary,
         });

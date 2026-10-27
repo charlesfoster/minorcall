@@ -104,11 +104,26 @@ def validate(path, reference):
             for key in info:
                 if ("INFO", key) not in declarations:
                     raise ValueError(f"undeclared INFO {key}")
-            allele_fields = ["AF", "PERR", "PCORR", "PMETHOD", "SBP", "SAF", "SAR", "MMQ", "AS_FILTER"]
+            allele_fields = ["AF", "PERR", "PCORR", "PMETHOD", "SBP", "SAF", "SAR", "MMQ", "AS_FILTER", "SOR"]
             allele_fields += ["MIQ", "MIAQ", "UNSCORED"] if indel_record else ["MBQ", "MAQ"]
             for key in allele_fields:
                 if len(info[key]) != len(alts):
                     raise ValueError(f"wrong {key} Number=A cardinality")
+            assessed = "FRAGP" in info
+            if assessed:
+                for key in ["NFRAG", "FRAGP", "ENDD", "ENDB", "ENDP"]:
+                    if len(info.get(key, [])) != len(alts):
+                        raise ValueError(f"wrong {key} Number=A cardinality")
+                if not (0 < float(info["FRAGP"][0]) <= 1 and 0 < float(info["ENDP"][0]) <= 1):
+                    raise ValueError("artefact p-value outside probability range")
+                if not 1 <= int(info["NFRAG"][0]) <= int(info["AD"][1]):
+                    raise ValueError("NFRAG outside 1..alternate count")
+                if indel_record == ("NEARINDEL" in info):
+                    raise ValueError("NEARINDEL belongs to SNV records only")
+            elif any(key in info for key in ["NFRAG", "ENDP", "AMPP", "AMPCOUNT", "NEARINDEL"]):
+                raise ValueError("artefact evidence on an allele that failed the error test")
+            if float(info["SOR"][0]) < 0:
+                raise ValueError("negative SOR")
             if indel_record:
                 if len(info.get("RAWPOS", [])) != 1 or len(info.get("VARIANT_TYPE", [])) != 1:
                     raise ValueError("missing indel provenance")
@@ -157,14 +172,34 @@ def validate(path, reference):
                     expected.add("LOW_ALT")
                 if float(info["PCORR"][0]) > float(settings["minorcall_alpha"]):
                     expected.add("STAT_UNRESOLVED" if info["PMETHOD"][0] == "CHERNOFF_UPPER" else "ERROR_TEST")
-                if float(info["SBP"][0]) < float(settings["minorcall_strand_alpha"]):
+                significant = float(info["SBP"][0]) < float(settings["minorcall_strand_alpha"])
+                large = float(info["SOR"][0]) > float(settings.get("minorcall_sor_max", "inf"))
+                strand_test = settings.get("minorcall_strand_test", "fisher")
+                if {"fisher": significant, "sor": large, "both": significant and large}[strand_test]:
                     expected.add("STRAND_BIAS")
                 allowed_extra = (
                     {"INDEL_QUALITY_INCOMPLETE", "ALIGNMENT_AMBIGUITY", "NO_ALIGNMENT_QUALITY"}
                     if indel_record else set()
                 )
+                artefact = {"LOW_INDEPENDENT_SUPPORT", "READ_POSITION_BIAS", "AMPLICON_BIAS"}
+                if assessed:
+                    if "minorcall_independence_alpha" in settings and \
+                            float(info["FRAGP"][0]) < float(settings["minorcall_independence_alpha"]):
+                        expected.add("LOW_INDEPENDENT_SUPPORT")
+                    if "minorcall_position_alpha" in settings and \
+                            float(info["ENDP"][0]) < float(settings["minorcall_position_alpha"]) and \
+                            float(info["ENDD"][0]) <= float(settings["minorcall_position_ratio"]) * float(info["ENDB"][0]):
+                        expected.add("READ_POSITION_BIAS")
+                    if "AMPLICON_BIAS" in site_filters:
+                        # Needs the amplicon table; check what the record itself shows.
+                        if "minorcall_amplicon_alpha" not in settings or \
+                                float(info.get("AMPP", ["1"])[0]) >= float(settings["minorcall_amplicon_alpha"]):
+                            raise ValueError("AMPLICON_BIAS without a significant AMPP")
+                        expected.add("AMPLICON_BIAS")
                 if expected != site_filters - allowed_extra:
                     raise ValueError("FILTER conflicts with declared thresholds and evidence")
+                if not (site_filters & artefact) <= (expected & artefact):
+                    raise ValueError("artefact filter without its evidence")
             records += 1
     if header is None or ntests is None:
         raise ValueError("missing header or Bonferroni test count")
