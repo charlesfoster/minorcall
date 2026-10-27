@@ -12,6 +12,7 @@
 
 pub mod alignment_prep;
 pub mod alignment_quality;
+pub mod artifact;
 pub mod bam_io;
 pub mod calibration;
 pub mod indel;
@@ -153,6 +154,8 @@ pub struct CallerConfig {
     /// Learn substitution error rates from the sample and use them in place of
     /// nominal base qualities.
     pub snv_calibration: bool,
+    /// Strand test, independent-support, read-position and amplicon evidence.
+    pub artifact: artifact::ArtifactConfig,
 }
 
 impl Default for CallerConfig {
@@ -180,6 +183,7 @@ impl Default for CallerConfig {
             auto_alnqual: true,
             indel_calibration_max_phred: calibration::CalibrationConfig::default().max_phred,
             snv_calibration: true,
+            artifact: artifact::ArtifactConfig::default(),
         }
     }
 }
@@ -241,6 +245,13 @@ pub struct CallSummary {
     /// Events that repeatedly appeared only in unscored molecules.
     pub abstained_indel_events: Vec<AbstainedIndelEvent>,
     pub abstained_indel_events_omitted: u64,
+    /// Alleles carrying each artefact filter, and those it alone filtered.
+    pub artifact_filtered: BTreeMap<String, u64>,
+    pub artifact_sole_filter: BTreeMap<String, u64>,
+    /// Alleles whose artefact evidence was computed (statistically significant).
+    pub artifact_assessed_alleles: u64,
+    pub amplicons_loaded: u64,
+    pub amplicon_unpaired_primers: u64,
     pub snv_calibration: Option<snv_model::SnvCalibrationSummary>,
     pub auto_indel_calibration: Option<calibration::CalibrationSummary>,
     pub auto_alignment_preparation: Option<alignment_prep::AlignmentPrepSummary>,
@@ -275,6 +286,13 @@ impl CallSummary {
         self.cigar_only_indel_alleles += other.cigar_only_indel_alleles;
         self.cigar_only_review_alleles += other.cigar_only_review_alleles;
         self.abstained_indel_events_omitted += other.abstained_indel_events_omitted;
+        self.artifact_assessed_alleles += other.artifact_assessed_alleles;
+        for (name, count) in &other.artifact_filtered {
+            *self.artifact_filtered.entry(name.clone()).or_default() += count;
+        }
+        for (name, count) in &other.artifact_sole_filter {
+            *self.artifact_sole_filter.entry(name.clone()).or_default() += count;
+        }
         for event in &other.abstained_indel_events {
             if self.abstained_indel_events.len() < MAX_ABSTAINED_EVENTS {
                 self.abstained_indel_events.push(event.clone());
@@ -292,6 +310,7 @@ struct Observation {
     mq: u8,
     alignment_error: f64,
     reverse: bool,
+    evidence: artifact::ReadEvidence,
 }
 
 impl Observation {
@@ -672,6 +691,36 @@ fn write_header(
     writeln!(out, "##minorcall_strand_alpha={}", cfg.strand_alpha)?;
     writeln!(
         out,
+        "##minorcall_strand_test={}",
+        cfg.artifact.strand_test.name()
+    )?;
+    if cfg.artifact.strand_test != artifact::StrandTest::Fisher {
+        writeln!(out, "##minorcall_sor_max={}", cfg.artifact.sor_max)?;
+    }
+    let art = &cfg.artifact;
+    if art.independence_filter {
+        writeln!(
+            out,
+            "##minorcall_independence_alpha={}",
+            art.independence_alpha
+        )?;
+    }
+    if art.position_filter {
+        writeln!(out, "##minorcall_position_alpha={}", art.position_alpha)?;
+        writeln!(out, "##minorcall_position_ratio={}", art.position_ratio)?;
+    }
+    if art.amplicon_filter {
+        writeln!(out, "##minorcall_amplicon_alpha={}", art.amplicon_alpha)?;
+        writeln!(out, "##minorcall_amplicon_ratio={}", art.amplicon_ratio)?;
+        writeln!(
+            out,
+            "##minorcall_amplicon_min_molecules={}",
+            art.amplicon_min_molecules
+        )?;
+        writeln!(out, "##minorcall_amplicon_max_af={}", art.amplicon_max_af)?;
+    }
+    writeln!(
+        out,
         "##minorcall_overlap_policy=collapse_agreeing_mates_discard_discordant"
     )?;
     for id in order {
@@ -768,7 +817,7 @@ fn write_header(
             "Per-alternate filters joined with ampersands; PASS means all tests passed",
         ),
     ];
-    for (id, number, typ, description) in infos {
+    for (id, number, typ, description) in infos.iter().chain(artifact::INFO_HEADER) {
         writeln!(
             out,
             "##INFO=<ID={id},Number={number},Type={typ},Description=\"{description}\">"
@@ -810,7 +859,7 @@ fn write_header(
         ),
         (
             "STRAND_BIAS",
-            "Two-sided Fisher strand-bias p-value is below strand alpha",
+            "Strand imbalance: two-sided Fisher p-value below strand alpha and, unless the strand test is fisher, SOR above sor_max",
         ),
         (
             "STAT_UNRESOLVED",
@@ -820,7 +869,7 @@ fn write_header(
         ("NO_ALIGNMENT_QUALITY", "Supported only by events beyond the ai/ad limit, scored from CIGAR, BI/BD and MAPQ without alignment quality"),
         ("ALIGNMENT_AMBIGUITY", "Equivalent normalized indel appears at multiple raw alignment anchors"),
     ];
-    for (id, description) in filters {
+    for (id, description) in filters.iter().chain(artifact::FILTER_HEADER) {
         writeln!(out, "##FILTER=<ID={id},Description=\"{description}\">")?;
     }
     writeln!(
@@ -1044,7 +1093,19 @@ pub fn call_to_vcf_with_progress(
         .map(|p| Intervals::read(p, &reference))
         .transpose()?
         .unwrap_or_default();
-    let mut summary = CallSummary::default();
+    cfg.artifact.validate()?;
+    let amplicons = cfg
+        .artifact
+        .amplicons
+        .as_deref()
+        .map(|p| artifact::Amplicons::read(p, &reference))
+        .transpose()?
+        .unwrap_or_default();
+    let mut summary = CallSummary {
+        amplicons_loaded: amplicons.len() as u64,
+        amplicon_unpaired_primers: amplicons.unpaired_primers as u64,
+        ..Default::default()
+    };
     for id in &order {
         for (pos, &base) in reference[id].iter().enumerate() {
             let pos = pos as u64;
@@ -1267,6 +1328,7 @@ pub fn call_to_vcf_with_progress(
             let chunks = &chunks;
             let targets = targets.as_ref();
             let primers = &primers;
+            let amplicons = &amplicons;
             let snv_model = &snv_model;
             scope.spawn(move || {
                 let mut reader = match bam::IndexedReader::from_path(bam_path) {
@@ -1286,6 +1348,7 @@ pub fn call_to_vcf_with_progress(
                         chunks[index],
                         targets,
                         primers,
+                        amplicons,
                         cfg,
                         ntests,
                         snv_model,
@@ -1421,11 +1484,13 @@ fn indel_fetch_end(seq: &[u8], end: u64, cfg: &CallerConfig) -> u64 {
     reach.min(limit) as u64
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_chunk(
     bam: &mut bam::IndexedReader,
     chunk: Chunk<'_>,
     targets: Option<&Intervals>,
     primers: &Intervals,
+    amplicons: &artifact::Amplicons,
     cfg: &CallerConfig,
     ntests: u64,
     snv_model: &SnvErrorModel,
@@ -1473,6 +1538,7 @@ fn process_chunk(
                 chunk,
                 targets,
                 primers,
+                amplicons,
                 cfg,
                 ntests,
                 &mut summary,
@@ -1549,6 +1615,7 @@ fn process_chunk(
                     mq: rec.mapq(),
                     alignment_error,
                     reverse: rec.is_reverse(),
+                    evidence: artifact::ReadEvidence::from_record(&rec, qpos),
                 },
                 &mut summary.discordant_overlaps,
             );
@@ -1597,6 +1664,7 @@ fn process_chunk(
             let (p, method) = candidate_test(&probs, count);
             let corrected = (p * ntests as f64).min(1.0);
             let strand_p = stats::fisher_two_sided(ref_fw, ref_rv, forward, reverse);
+            let sor = artifact::strand_odds_ratio(ref_fw, ref_rv, forward, reverse);
             let mut filters = Vec::new();
             if depth < cfg.min_depth {
                 filters.push("LOW_DEPTH");
@@ -1609,9 +1677,36 @@ fn process_chunk(
             } else if corrected > cfg.alpha {
                 filters.push("ERROR_TEST");
             }
-            if strand_p < cfg.strand_alpha {
+            if cfg.artifact.strand_flag(strand_p, sor, cfg.strand_alpha) {
                 filters.push("STRAND_BIAS");
             }
+            let mut artifact_info = format!("SOR={sor:.3}");
+            if is_significant(&filters) {
+                let alt_evidence: Vec<_> = observations
+                    .iter()
+                    .filter(|o| o.base == alt)
+                    .map(|o| &o.evidence)
+                    .collect();
+                let pool: Vec<_> = observations
+                    .iter()
+                    .filter(|o| o.base != alt)
+                    .map(|o| &o.evidence)
+                    .collect();
+                let assessment = artifact::assess(
+                    &cfg.artifact,
+                    amplicons,
+                    id,
+                    pos,
+                    &[alt],
+                    &alt_evidence,
+                    &pool,
+                );
+                filters.extend(assessment.filters(&cfg.artifact));
+                artifact_info.push(';');
+                artifact_info.push_str(&assessment.info(!amplicons.is_empty()));
+                summary.artifact_assessed_alleles += 1;
+            }
+            tally_artifact_filters(&mut summary, &filters);
             if filters.is_empty() {
                 summary.pass_alleles += 1;
             }
@@ -1624,7 +1719,7 @@ fn process_chunk(
             let other_depth = depth - ref_count - count;
             let allele_fraction = format!("{:.8e}", count as f64 / depth as f64);
             let info = format!(
-                    "DP={depth};AD={},{};OD={other_depth};AF={allele_fraction};PERR={:.8e};PCORR={:.8e};PMETHOD={method};SBP={:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};AS_FILTER={}",
+                    "DP={depth};AD={},{};OD={other_depth};AF={allele_fraction};PERR={:.8e};PCORR={:.8e};PMETHOD={method};SBP={:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};{artifact_info};AS_FILTER={}",
                     ref_count, count, p, corrected, strand_p,
                     sum_bq / count as f64, sum_mq / count as f64,
                     sum_aq / count as f64,
@@ -1684,6 +1779,7 @@ fn process_chunk(
                 summary.cigar_only_review_alleles += 1;
             }
         }
+        tally_artifact_filters(&mut summary, &candidate.filters);
         if candidate.filters.contains(&"INDEL_QUALITY_INCOMPLETE") {
             summary.incomplete_indel_alleles += 1;
         }
@@ -1701,6 +1797,35 @@ fn process_chunk(
     Ok((out, summary))
 }
 
+/// True when a candidate's statistical tests all passed, so it is worth the
+/// extra artefact assessment.
+fn is_significant(filters: &[&str]) -> bool {
+    !filters.iter().any(|f| {
+        matches!(
+            *f,
+            "LOW_DEPTH" | "LOW_ALT" | "ERROR_TEST" | "STAT_UNRESOLVED"
+        )
+    })
+}
+
+/// Count artefact-filter hits, and those where it is the allele's only filter.
+fn tally_artifact_filters(summary: &mut CallSummary, filters: &[&'static str]) {
+    for &f in filters {
+        if matches!(
+            f,
+            "STRAND_BIAS" | "LOW_INDEPENDENT_SUPPORT" | "READ_POSITION_BIAS" | "AMPLICON_BIAS"
+        ) {
+            *summary.artifact_filtered.entry(f.to_owned()).or_default() += 1;
+            if filters.len() == 1 {
+                *summary
+                    .artifact_sole_filter
+                    .entry(f.to_owned())
+                    .or_default() += 1;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct IndelMolecule {
     event: Option<indel::Event>,
@@ -1710,6 +1835,7 @@ struct IndelMolecule {
     reverse: bool,
     /// Number of consecutively aligned reference bases after this anchor.
     right_ref_span: usize,
+    evidence: artifact::ReadEvidence,
 }
 
 fn right_reference_span(record: &Record, anchor: u64) -> usize {
@@ -1908,6 +2034,7 @@ struct IndelCandidate {
     /// Unscored molecules that could have supported or contradicted this allele.
     unscored: usize,
     filters: Vec<&'static str>,
+    artifact_info: String,
 }
 
 impl IndelCandidate {
@@ -1922,11 +2049,12 @@ impl IndelCandidate {
             .mean_alignment_q
             .map_or_else(|| ".".to_owned(), |q| format!("{q:.2}"));
         let info = format!(
-            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};MIQ={:.2};MIAQ={};RAWPOS={};VARIANT_TYPE={};UNSCORED={};AS_FILTER={}",
+            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};MIQ={:.2};MIAQ={};RAWPOS={};VARIANT_TYPE={};UNSCORED={};{};AS_FILTER={}",
             self.depth, self.ref_depth, self.count, self.other_depth,
             self.p, self.corrected, self.method, self.strand_p,
             self.forward, self.reverse, self.mean_mapping_q,
             self.mean_indel_q, miaq, self.raw_pos, self.kind, self.unscored,
+            self.artifact_info,
             if filter == "PASS" { "PASS".to_owned() } else { filter.replace(';', "&") }
         );
         let line = format!(
@@ -2002,11 +2130,13 @@ fn record_abstained_events(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_indel_site(
     pileup: &Pileup,
     chunk: Chunk<'_>,
     targets: Option<&Intervals>,
     primers: &Intervals,
+    amplicons: &artifact::Amplicons,
     cfg: &CallerConfig,
     snv_tests: u64,
     summary: &mut CallSummary,
@@ -2155,6 +2285,7 @@ fn process_indel_site(
             event_observation,
             reverse: rec.is_reverse(),
             right_ref_span,
+            evidence: artifact::ReadEvidence::from_record(&rec, qpos),
         };
         if let Some(old) = molecules.get_mut(&molecule) {
             if old.event != candidate.event {
@@ -2275,6 +2406,7 @@ fn process_indel_site(
                 }
             });
         let strand_p = stats::fisher_two_sided(other_fw, other_rv, forward, reverse);
+        let sor = artifact::strand_odds_ratio(other_fw, other_rv, forward, reverse);
         let insertion = event.deleted.is_empty();
         let probs: Vec<f64> = eligible
             .iter()
@@ -2307,7 +2439,7 @@ fn process_indel_site(
             } else if corrected > cfg.alpha {
                 filters.push("ERROR_TEST");
             }
-            if strand_p < cfg.strand_alpha {
+            if cfg.artifact.strand_flag(strand_p, sor, cfg.strand_alpha) {
                 filters.push("STRAND_BIAS");
             }
             if label {
@@ -2338,6 +2470,28 @@ fn process_indel_site(
             if worst.is_empty() != passes || best.is_empty() != passes {
                 filters.push("INDEL_QUALITY_INCOMPLETE");
             }
+        }
+        let mut artifact_info = format!("SOR={sor:.3}");
+        if is_significant(&filters) {
+            let alt_evidence: Vec<_> = support.iter().map(|o| &o.evidence).collect();
+            let pool: Vec<_> = eligible
+                .iter()
+                .filter(|o| o.event.as_ref() != Some(&event))
+                .map(|o| &o.evidence)
+                .collect();
+            let assessment = artifact::assess(
+                &cfg.artifact,
+                amplicons,
+                chunk.id,
+                output_pos0,
+                &vcf.alternate,
+                &alt_evidence,
+                &pool,
+            );
+            filters.extend(assessment.filters(&cfg.artifact));
+            artifact_info.push(';');
+            artifact_info.push_str(&assessment.info(!amplicons.is_empty()));
+            summary.artifact_assessed_alleles += 1;
         }
         let avg = |f: fn(&indel::Observation) -> f64| {
             support
@@ -2383,6 +2537,7 @@ fn process_indel_site(
             mean_mapping_q: avg(|o| o.mapping_quality as f64),
             unscored: relevant,
             filters,
+            artifact_info,
         });
     }
     Ok(output)

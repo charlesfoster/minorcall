@@ -205,6 +205,7 @@ impl SiteMolecules {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifact::ReadEvidence;
 
     fn obs(base: u8, bq: u8) -> Observation {
         Observation {
@@ -213,6 +214,10 @@ mod tests {
             mq: 60,
             alignment_error: 0.0,
             reverse: false,
+            evidence: ReadEvidence {
+                frag: (0, 0),
+                end_distance: 0,
+            },
         }
     }
 
