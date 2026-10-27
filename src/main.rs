@@ -184,8 +184,10 @@ struct CallArgs {
     /// alternate support per amplicon.
     #[arg(long, global = true, help_heading = "Artefact evidence")]
     amplicons: Option<PathBuf>,
-    /// Artefact filters to apply, comma separated. Their evidence is always
-    /// reported in INFO.
+    /// Artefact filters to apply, comma separated (off by default). Their
+    /// evidence is always reported in INFO. `independence` assumes sheared
+    /// libraries: amplicon libraries share fragment coordinates, and in an
+    /// influenza amplicon benchmark it removed about a third of true variants.
     #[arg(
         long,
         value_enum,
@@ -320,15 +322,26 @@ struct CallArgs {
     /// sample's own substitution error rates (same as `--snv-model nominal`).
     #[arg(long, global = true, help_heading = "Alignment and indels")]
     no_snv_calibration: bool,
-    /// Substitution error model.
+    /// Substitution error model. The default `context` model learns sequence
+    /// context, cycle, strand and site-to-site variation from the sample.
     #[arg(
         long,
         value_enum,
-        default_value_t = SnvModelArg::Calibrated,
+        default_value_t = SnvModelArg::Context,
         global = true,
         help_heading = "Alignment and indels"
     )]
     snv_model: SnvModelArg,
+    /// Use the simpler calibrated substitution model (error rate per quality,
+    /// reference base and ALT) and plain homopolymer-length indel calibration
+    /// instead of the context model, for comparison.
+    #[arg(
+        long,
+        global = true,
+        conflicts_with_all = ["snv_model", "no_snv_calibration"],
+        help_heading = "Advanced"
+    )]
+    disable_context_model: bool,
     /// Require BI/BD tags and skip automatic calibration when they are absent.
     #[arg(long, global = true, help_heading = "Alignment and indels")]
     require_indelqual: bool,
@@ -375,10 +388,11 @@ struct CalibrateArgs {
     prior_observations: f64,
     #[arg(long, default_value_t = 60, help_heading = "Calibration parameters")]
     max_phred: u8,
-    /// Also split bins by the base after the anchor and cross-fit over genome
-    /// blocks (as `--snv-model context` does for `call`).
-    #[arg(long, help_heading = "Calibration parameters")]
-    context: bool,
+    /// Use plain homopolymer-length bins instead of also splitting by the base
+    /// after the anchor and cross-fitting over genome blocks, which is the
+    /// default and what `call` does with the context model.
+    #[arg(long, help_heading = "Advanced")]
+    disable_context_model: bool,
     /// Hide the completion summary.
     #[arg(short, long, help_heading = "Output and reporting")]
     quiet: bool,
@@ -480,7 +494,7 @@ fn run_calibration(args: CalibrateArgs) -> Result<()> {
         prior_error_rate: args.prior_error_rate,
         prior_observations: args.prior_observations,
         max_phred: args.max_phred,
-        context: args.context,
+        context: !args.disable_context_model,
     };
     let audit_path = args
         .audit
@@ -540,6 +554,17 @@ fn artifact_settings(a: &minorcall::artifact::ArtifactConfig) -> serde_json::Val
 }
 
 fn run_call(args: CallArgs) -> Result<()> {
+    if !args.quiet
+        && args
+            .artifact_filters
+            .contains(&ArtifactFilterArg::Independence)
+    {
+        eprintln!(
+            "warning: --artifact-filters independence assumes sheared libraries. Amplicon libraries \
+             share fragment coordinates, so true variants can be removed; check PASS counts with and \
+             without it."
+        );
+    }
     let reference = args
         .reference
         .ok_or_else(|| anyhow::anyhow!("--reference is required"))?;
@@ -597,7 +622,8 @@ fn run_call(args: CallArgs) -> Result<()> {
         indel_calibration_max_phred: args.indel_calibration_max_phred,
         snv_calibration: !args.no_snv_calibration
             && !matches!(args.snv_model, SnvModelArg::Nominal),
-        context_model: matches!(args.snv_model, SnvModelArg::Context),
+        context_model: matches!(args.snv_model, SnvModelArg::Context)
+            && !args.disable_context_model,
         emit_filtered: args.no_default_filter,
         output_format,
         artifact: minorcall::artifact::ArtifactConfig {

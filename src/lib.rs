@@ -189,7 +189,7 @@ impl Default for CallerConfig {
             auto_alnqual: true,
             indel_calibration_max_phred: calibration::CalibrationConfig::default().max_phred,
             snv_calibration: true,
-            context_model: false,
+            context_model: true,
             artifact: artifact::ArtifactConfig::default(),
         }
     }

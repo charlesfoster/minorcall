@@ -127,6 +127,54 @@ class SnvContextModel(unittest.TestCase):
                                        for l in (directory / "legacy.vcf").read_text().splitlines()
                                        if l and not l.startswith("#")])
 
+    def run_cli(self, directory, *extra):
+        vcf = directory / "cli.vcf"
+        result = subprocess.run(
+            [str(self.binary), "call", "--reference", str(directory / "ref.fa"),
+             "--bam", str(directory / "reads.bam"), "--output", str(vcf), *extra],
+            capture_output=True, text=True)
+        return result, vcf
+
+    def test_context_is_the_default_and_can_be_disabled(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            _write_fixture(directory)
+            positions = lambda vcf: [int(l.split("\t")[1]) - 1 for l in vcf.read_text().splitlines()
+                                     if l and not l.startswith("#")]
+            default, vcf = self.run_cli(directory, "-q")
+            self.assertEqual(default.returncode, 0, default.stderr)
+            audit = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())["summary"]
+            self.assertIn("snv_context_model", audit)
+            self.assertNotIn(MOTIF_SITE, positions(vcf))
+            same, vcf2 = self.run_cli(directory, "-q", "--snv-model", "context")
+            self.assertEqual(positions(vcf2), positions(vcf))
+            # --disable-context-model restores the calibrated model.
+            off, vcf3 = self.run_cli(directory, "-q", "--disable-context-model")
+            self.assertEqual(off.returncode, 0, off.stderr)
+            audit = json.loads(pathlib.Path(str(vcf3) + ".audit.json").read_text())["summary"]
+            self.assertNotIn("snv_context_model", audit)
+            self.assertIn(MOTIF_SITE, positions(vcf3))
+            # It cannot be combined with an explicit model choice.
+            both, _ = self.run_cli(directory, "-q", "--disable-context-model", "--snv-model", "context")
+            self.assertNotEqual(both.returncode, 0)
+            self.assertIn("cannot be used with", both.stderr)
+
+    def test_independence_filter_warns_that_it_assumes_sheared_libraries(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            _write_fixture(directory)
+            warned, _ = self.run_cli(directory, "--artifact-filters", "independence")
+            self.assertEqual(warned.returncode, 0, warned.stderr)
+            self.assertIn("independence assumes sheared libraries", warned.stderr)
+            self.assertIn("Amplicon libraries", warned.stderr)
+            # No warning without the filter, or when quiet.
+            plain, _ = self.run_cli(directory)
+            self.assertNotIn("sheared", plain.stderr)
+            quiet, _ = self.run_cli(directory, "-q", "--artifact-filters", "independence")
+            self.assertEqual(quiet.stderr, "")
+            other, _ = self.run_cli(directory, "--artifact-filters", "read-position")
+            self.assertNotIn("sheared", other.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

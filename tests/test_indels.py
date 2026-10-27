@@ -347,7 +347,16 @@ class IndelIntegration(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(output.with_suffix(".bam.bai").is_file())
             calibration = json.loads(pathlib.Path(str(output) + ".calibration.json").read_text())
-            self.assertEqual(calibration["method"], "context_homopolymer_empirical_v1")
+            self.assertEqual(calibration["method"], "context_homopolymer_base_crossfit_v2")
+            plain = directory / "plain.bam"
+            result = subprocess.run(
+                [str(self.binary), "calibrate-indels", "--reference", str(fasta),
+                 "--bam", str(bam), "--output", str(plain), "--disable-context-model"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plain_json = json.loads(pathlib.Path(str(plain) + ".calibration.json").read_text())
+            self.assertEqual(plain_json["method"], "context_homopolymer_empirical_v1")
             self.assertFalse(calibration["temporary_output_removed"])
             self.assertGreater(calibration["bi_added"], 0)
             records = subprocess.check_output(["samtools", "view", str(output)], text=True)
