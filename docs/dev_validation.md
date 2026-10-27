@@ -98,7 +98,7 @@ On the real `nCoV_714_psg_27` sample calibration raises passing SNVs from 21 to 
 
 ## Calling speed
 
-Per-read heap allocations dominated the pileup loop: a full-read decode to read one base, a copy of BI and BD per read per column, and indel bookkeeping at the ~99% of columns with no indel. Removing them leaves output records byte-identical and cuts calling 199,040 reads at 1,000x on 12 threads from 6.6 s to 2.6 s (end to end with automatic preparation, 9.0 s to 4.6 s). `indel_usable_observations` and `missing_indel_qualities` now count only anchors where some alignment shows an indel.
+Per-read heap allocations dominated the pileup loop: a full-read decode to read one base, a copy of BI and BD per read per column, and indel bookkeeping at the ~99% of columns with no indel. Removing them leaves output records byte-identical and cuts calling 199,040 reads at 1,000x on 12 threads from 6.6 s to 2.6 s (end to end with automatic preparation, 9.0 s to 4.6 s). `indel_usable_observations` and `missing_indel_qualities` now count only anchors where some alignment shows an indel. A second round keys reads and molecules by 128-bit hash, runs BI/BD estimation and the temporary-BAM rewrite on the worker threads, and fuses the preparation passes into one; on the same reads at 4 threads the end-to-end run falls from about 6.5 s to 1.9 s, with every VCF record and audit counter unchanged (floating-point fields compared to a relative 1e-9).
 
 ## Artefact evidence
 
