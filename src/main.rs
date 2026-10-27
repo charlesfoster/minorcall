@@ -197,6 +197,10 @@ struct CallArgs {
         help_heading = "Alignment and indels"
     )]
     indel_calibration_max_phred: u8,
+    /// Use nominal base qualities as error rates instead of learning the
+    /// sample's own substitution error rates.
+    #[arg(long, global = true, help_heading = "Alignment and indels")]
+    no_snv_calibration: bool,
     /// Require BI/BD tags and skip automatic calibration when they are absent.
     #[arg(long, global = true, help_heading = "Alignment and indels")]
     require_indelqual: bool,
@@ -428,6 +432,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         auto_indelqual: !args.require_indelqual,
         auto_alnqual: !args.require_alnqual,
         indel_calibration_max_phred: args.indel_calibration_max_phred,
+        snv_calibration: !args.no_snv_calibration,
         emit_filtered: args.no_default_filter,
         output_format,
     };

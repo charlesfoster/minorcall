@@ -15,7 +15,10 @@ pub mod alignment_quality;
 pub mod calibration;
 pub mod indel;
 pub mod report;
+mod snv_model;
 pub mod stats;
+
+pub use snv_model::{SnvCalibrationSummary, SnvErrorModel};
 
 use anyhow::{anyhow, bail, Context, Result};
 use rust_htslib::bam::pileup::{Indel, Pileup};
@@ -57,6 +60,7 @@ pub enum OutputFormat {
 pub enum Stage {
     CalibratingIndelQualities,
     AligningReads,
+    CalibratingBaseQualities,
     Calling,
 }
 
@@ -142,6 +146,9 @@ pub struct CallerConfig {
     /// Highest Phred value automatic BI/BD calibration may assign. The
     /// empirical estimate is otherwise unbounded above.
     pub indel_calibration_max_phred: u8,
+    /// Learn substitution error rates from the sample and use them in place of
+    /// nominal base qualities.
+    pub snv_calibration: bool,
 }
 
 impl Default for CallerConfig {
@@ -168,6 +175,7 @@ impl Default for CallerConfig {
             auto_indelqual: true,
             auto_alnqual: true,
             indel_calibration_max_phred: calibration::CalibrationConfig::default().max_phred,
+            snv_calibration: true,
         }
     }
 }
@@ -229,6 +237,7 @@ pub struct CallSummary {
     /// Events that repeatedly appeared only in unscored molecules.
     pub abstained_indel_events: Vec<AbstainedIndelEvent>,
     pub abstained_indel_events_omitted: u64,
+    pub snv_calibration: Option<snv_model::SnvCalibrationSummary>,
     pub auto_indel_calibration: Option<calibration::CalibrationSummary>,
     pub auto_alignment_preparation: Option<alignment_prep::AlignmentPrepSummary>,
 }
@@ -282,6 +291,19 @@ struct Observation {
 }
 
 impl Observation {
+    /// Probability that this read shows `alt` over reference `reference`
+    /// without a real variant: calibrated base error for that substitution,
+    /// then mapping and alignment error.
+    fn error_probability_for(&self, model: &SnvErrorModel, reference: usize, alt: usize) -> f64 {
+        let base = model.rate(self.bq, reference, alt);
+        let mapping = if self.mq == 0 {
+            0.5
+        } else {
+            phred_error(self.mq)
+        };
+        1.0 - (1.0 - base) * (1.0 - mapping) * (1.0 - self.alignment_error)
+    }
+
     fn error_probability(&self) -> f64 {
         let base = phred_error(self.bq);
         let mapping = if self.mq == 0 {
@@ -1156,6 +1178,17 @@ pub fn call_to_vcf_with_progress(
             });
         }
     }
+    let snv_model = if cfg.snv_calibration {
+        if let Some(report) = progress {
+            report(ProgressEvent::stage(Stage::CalibratingBaseQualities));
+        }
+        let (model, calibration) =
+            snv_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg)?;
+        summary.snv_calibration = Some(calibration);
+        model
+    } else {
+        SnvErrorModel::nominal()
+    };
     let workers = cfg.threads.min(chunks.len());
     let window = workers.saturating_mul(2);
     let processing = std::thread::scope(|scope| -> Result<()> {
@@ -1169,6 +1202,7 @@ pub fn call_to_vcf_with_progress(
             let chunks = &chunks;
             let targets = targets.as_ref();
             let primers = &primers;
+            let snv_model = &snv_model;
             scope.spawn(move || {
                 let mut reader = match bam::IndexedReader::from_path(bam_path) {
                     Ok(reader) => reader,
@@ -1182,8 +1216,15 @@ pub fn call_to_vcf_with_progress(
                     let Ok(index) = job else {
                         break;
                     };
-                    let result =
-                        process_chunk(&mut reader, chunks[index], targets, primers, cfg, ntests);
+                    let result = process_chunk(
+                        &mut reader,
+                        chunks[index],
+                        targets,
+                        primers,
+                        cfg,
+                        ntests,
+                        snv_model,
+                    );
                     let failed = result.is_err();
                     if tx.send((index, result)).is_err() || failed {
                         break;
@@ -1296,6 +1337,7 @@ fn process_chunk(
     primers: &Intervals,
     cfg: &CallerConfig,
     ntests: u64,
+    snv_model: &SnvErrorModel,
 ) -> Result<(Vec<u8>, CallSummary)> {
     let Chunk { id, seq, tid, .. } = chunk;
     let reference_c = CString::new(seq).context("NUL byte in reference")?;
@@ -1449,10 +1491,7 @@ fn process_chunk(
         let observations: Vec<_> = molecules.into_values().collect();
         let depth = observations.len();
         summary.usable_observations += depth as u64;
-        let probs: Vec<f64> = observations
-            .iter()
-            .map(Observation::error_probability)
-            .collect();
+        let ref_index = snv_model::base_index(ref_base);
         let ref_observations: Vec<_> = observations.iter().filter(|o| o.base == ref_base).collect();
         let ref_fw = ref_observations.iter().filter(|o| !o.reverse).count();
         let ref_rv = ref_observations.len() - ref_fw;
@@ -1471,6 +1510,11 @@ fn process_chunk(
             let count = support.len();
             let forward = support.iter().filter(|o| !o.reverse).count();
             let reverse = count - forward;
+            let alt_index = snv_model::base_index(alt);
+            let probs: Vec<f64> = observations
+                .iter()
+                .map(|o| o.error_probability_for(snv_model, ref_index, alt_index))
+                .collect();
             let (p, method) = candidate_test(&probs, count);
             let corrected = (p * ntests as f64).min(1.0);
             let strand_p = stats::fisher_two_sided(ref_fw, ref_rv, forward, reverse);

@@ -78,9 +78,11 @@ The API has no external process dependency. Memory is proportional to the loaded
 
 For each usable molecule at a site, the caller separately retains base-call error `Pb`, mapping error `Pm` (`MAPQ=0` uses LoFreq's 0.5 special case), and alignment error `Pa`. Their merged null error is
 
-`Pe = 1 - (1-Pb)(1-Pm)(1-Pa)`.
+`Pe = 1 - (1-Pb)(1-Pm)(1-Pa)`,
 
-For each ALT, its observed molecule count is tested against the Poisson-binomial tail of **all** usable molecules' individual `Pe` values. This matches LoFreq's conservative specific-base test construction, which uses the full merged error per trial rather than silently dividing it by three. The usual case is an exact dynamic-programming tail. When depth times ALT count exceeds 20 million updates, the caller reports a conservative Chernoff upper bound and marks an undecidable result `STAT_UNRESOLVED`.
+where `Pb` is the probability that a base of this quality over this reference base is read as the tested ALT through sequencing error alone. By default `Pb` is learned from the sample (next section); with `--no-snv-calibration`, or for any (quality, reference base) combination with too few observations, it is the nominal base-quality error applied in full to every ALT.
+
+For each ALT, its observed molecule count is tested against the Poisson-binomial tail of **all** usable molecules' individual `Pe` values for that ALT. The usual case is an exact dynamic-programming tail. When depth times ALT count exceeds 20 million updates, the caller reports a conservative Chernoff upper bound and marks an undecidable result `STAT_UNRESOLVED`.
 
 The SNV Bonferroni factor is three times the number of callable A/C/G/T reference bases after target and primer masking. The indel factor is twice that number, for insertion and deletion event-type families. For each observed indel allele, the test uses the probability of **any** insertion or deletion event at its raw anchor, an upper bound for selecting that allele. BI/BD, mapping, and `ai`/`ad` alignment uncertainty contribute separately. This is conservative in multiallelic contexts and is **not** LoFreq's exact indel test. `PERR` is the null-tail probability or stated upper bound; it is conservatively floored at `1e-30` so BCF Float conversion does not underflow to zero. `PCORR` is its corrected value. The strand test is a two-sided Fisher exact test with a separate configurable `--strand-alpha` (default 0.001). `LOW_DEPTH`, `LOW_ALT`, `ERROR_TEST`, `STRAND_BIAS`, and `STAT_UNRESOLVED` are distinct filters. The CLI emits PASS records by default; `--no-default-filter` also emits filtered candidates.
 
@@ -88,11 +90,18 @@ The VCF uses one biallelic record per observed ALT, including when several ALTs 
 
 Indels are left normalized against the FASTA and padded with the preceding base; a leading event uses the following base. `RAWPOS` records the original one-based pileup anchor. If equivalent normalized events occur at several raw anchors, the representative record is filtered `ALIGNMENT_AMBIGUITY` rather than merging incomparable denominators. Terminal I/D events without a usable pileup anchor are not called. For an indel candidate, reference molecules must align through its right flank; reads ending at the anchor or inside a proposed deletion are excluded from that candidate's `DP`. `DP` and `AF` refer to the raw anchor's eligible molecules, so equivalent normalized records can have different raw-depth semantics. Mixed viral populations do not receive synthetic diploid genotypes or phase sets. Local haplotypes belong in a separate inference output.
 
+### SNV error calibration
+
+Before calling, minorcall learns from sites that do not look like variants (no alternate base with at least 3 reads and 2% of the depth) how often a base of nominal quality `q` over reference base `r` is read as each other base. Each (`q`, `r`) cell with at least 1,000 observations gets a Beta-posterior upper bound on its total error rate (Jeffreys prior, mean plus two standard deviations), split across the three alternates by the observed, smoothed proportions. The test stays valid when qualities are over-confident (labelled Q40, wrong 1 time in 1,000) and uses the measured per-alternate rate rather than the full error for each alternate. Mapping and alignment errors are unchanged; sparse cells use the nominal rate.
+
+The audit JSON records `snv_calibration`, including `observed_over_nominal` (about 1 means well calibrated; above 1, over-confident). `--no-snv-calibration` restores the nominal model.
+
 ## Compatibility and intentional differences
 
 | Area | LoFreq 2.1.5 | minorcall dev |
 | --- | --- | --- |
 | SNV evidence | Base, mapping, LoFreq BAQ; optional source quality | Base, mapping, htslib BAQ by default or LoFreq `lb`; no source quality |
+| Base-quality trust | Nominal quality taken as the error rate | Sample-calibrated per (quality, reference base, ALT) from non-variant sites; nominal fallback and `--no-snv-calibration` |
 | Error test | Poisson-binomial with early stopping/approximations | Exact tail under work budget, conservative bound beyond it |
 | Multiplicity | Dynamic or supplied Bonferroni factor | Fixed three times callable reference bases |
 | Strand filtering | LoFreq post-call filter and correction options | Per-ALT Fisher test at fixed threshold |

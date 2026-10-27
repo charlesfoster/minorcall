@@ -78,3 +78,20 @@ At base Q40 with 2% error the true-deletion rows are median Q33-38 with 62-69% a
 ## Indel error floor
 
 Automatic BI/BD calibration takes an upper bound of the error rate per homopolymer-length bin. It used to clip the result at Q30, which bound in every bin: the unclipped estimates on `nCoV_714_psg_27` run from Q57 for 1 bp homopolymers to Q24-26 at 6-8 bp. The cap is now Q60 (`--indel-calibration-max-phred`). With BI/BD stripped from that sample, the PASS indel count was 13 at Q30 and 28 at Q40, Q50 and Q60, all also passed with LoFreq's dindel BI/BD, so above Q40 the data, not the cap, decide. With no data the estimate still falls back to at most Q20.
+
+## SNV error calibration
+
+Evidence for the sample-calibrated substitution error rates, from simulated SARS-CoV-2 reads with exact truth at 1,000x (harness not in the repository; default settings):
+
+| Scenario | Caller | Recall | Precision | False PASS calls, variant-free sets |
+|---|---|---|---|---|
+| Honest qualities | LoFreq | 0.70 | 1.00 | 0 / 3 sets |
+| Honest qualities | minorcall before calibration | 0.38 | 1.00 | 0 / 3 sets |
+| Honest qualities | minorcall now | 0.70 | 1.00 | 0 / 3 sets |
+| Base qualities inflated by Q10 | LoFreq | 0.70 | 0.94 | 6 in 3 of 6 sets |
+| Base qualities inflated by Q10 | minorcall before | 0.38 | 0.67 | 14 in 6 of 6 sets |
+| Base qualities inflated by Q10 | minorcall now | 0.70 | 1.00 | 0 in 0 of 6 sets |
+
+The recall gain is the indel error floor and the 50 bp default; the precision gain under inflated qualities is the SNV calibration, which loses no true positive. At 3,000x (128 variants, 4 variant-free sets, honest qualities) minorcall reaches recall 0.84 and precision 0.98 against LoFreq's 0.82 and 0.98, with SNV recall 0.79 against 0.63. The two spike-in false positives are shared with LoFreq and sit beside 10-20% indels, an alignment artefact. Variants still missed have 1-4 alternate reads; Benjamini-Hochberg control recovered one more of 64 and was not adopted.
+
+On the real `nCoV_714_psg_27` sample calibration raises passing SNVs from 21 to 30. Seven of the 9 new calls are enriched above background in passages 21, 24, 30 and 33 (95th-percentile background 0.34%); two are not. This is concordance, not truth.

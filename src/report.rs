@@ -86,6 +86,9 @@ impl Style {
     }
 }
 
+/// Observed/nominal base-error ratio beyond which the report comments (either way).
+const QUALITY_RATIO_WARN: f64 = 2.0;
+
 /// Share of eligible molecules above which an uncalled event is a warning.
 const ABSTAINED_NOTICE_SHARE: f64 = 0.01;
 
@@ -145,6 +148,9 @@ pub fn live_line(event: &ProgressEvent<'_>, eta: Option<Duration>, style: &Style
             "{}  computing ai/ad alignment qualities...",
             label("Prepare")
         ),
+        Stage::CalibratingBaseQualities => {
+            format!("{}  learning substitution error rates...", label("Prepare"))
+        }
         Stage::Calling => {
             let total = event.total_chunks.max(1);
             let completed = event.completed_chunks.min(total);
@@ -300,6 +306,14 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             ));
         }
     }
+    if let Some(c) = &s.snv_calibration {
+        prepare.push(format!(
+            "{} SNV error rates learned from {} sites (observed / nominal error {:.2})",
+            style.ok(),
+            thousands(c.training_sites),
+            c.observed_over_nominal
+        ));
+    }
     if prepare.is_empty()
         && report.call_indels
         && s.missing_indel_qualities == 0
@@ -349,6 +363,29 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
 
     // Notices: each says what happened, what it means, and where to look.
     let mut notices: Vec<(String, Vec<String>)> = Vec::new();
+    if let Some(c) = &s.snv_calibration {
+        let ratio = c.observed_over_nominal;
+        if ratio >= QUALITY_RATIO_WARN {
+            notices.push((
+                format!(
+                    "{} Base qualities look overconfident: {ratio:.1}x more errors than labelled",
+                    style.warn()
+                ),
+                vec!["Calls use the observed error rates; nominal qualities would overstate significance.".to_owned()],
+            ));
+        } else if ratio > 0.0 && ratio <= 1.0 / QUALITY_RATIO_WARN {
+            notices.push((
+                format!(
+                    "{} Base qualities look underconfident: {:.1}x fewer errors than labelled",
+                    style.info(),
+                    1.0 / ratio
+                ),
+                vec![
+                    "Calls use the observed error rates, which are lower than nominal.".to_owned(),
+                ],
+            ));
+        }
+    }
     if report.call_indels && s.incomplete_indel_alleles > 0 {
         notices.push((
             format!(
@@ -682,6 +719,41 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("scored from CIGAR evidence only"), "{text}");
+    }
+
+    #[test]
+    fn snv_calibration_is_reported_and_flags_extreme_ratios() {
+        let calibration = |ratio: f64| crate::SnvCalibrationSummary {
+            training_sites: 29_735,
+            excluded_variant_like_sites: 33,
+            observations: 41_256_186,
+            mismatches: 60_835,
+            observed_over_nominal: ratio,
+            calibrated_cells: 82,
+            quality_rows: Vec::new(),
+        };
+        let output = PathBuf::from("out.vcf");
+        let mut s = summary();
+        s.snv_calibration = Some(calibration(1.44));
+        let text = render(&report(&s, &output), &Style::plain());
+        assert!(
+            text.contains("SNV error rates learned from 29,735 sites"),
+            "{text}"
+        );
+        assert!(text.contains("observed / nominal error 1.44"), "{text}");
+        assert!(
+            !text.contains("overconfident") && !text.contains("underconfident"),
+            "{text}"
+        );
+        s.snv_calibration = Some(calibration(9.8));
+        let text = render(&report(&s, &output), &Style::plain());
+        assert!(
+            text.contains("overconfident: 9.8x more errors than labelled"),
+            "{text}"
+        );
+        s.snv_calibration = Some(calibration(0.25));
+        let text = render(&report(&s, &output), &Style::plain());
+        assert!(text.contains("underconfident: 4.0x fewer errors"), "{text}");
     }
 
     #[test]
