@@ -665,17 +665,33 @@ fn is_acgt(b: u8) -> bool {
     matches!(b, b'A' | b'C' | b'G' | b'T')
 }
 
-fn candidate_test(probs: &[f64], count: usize) -> (f64, &'static str) {
+/// The floored tail, its method, and the natural log of the unfloored tail
+/// (the Chernoff bound's log for `CHERNOFF_UPPER`).
+fn candidate_test(probs: &[f64], count: usize) -> (f64, &'static str, f64) {
     if probs.len().saturating_mul(count) <= 20_000_000 {
+        let exact = stats::poisson_binomial_tail(probs, count);
         (
-            stats::poisson_binomial_tail(probs, count).max(1e-30),
+            exact.max(1e-30),
             "EXACT",
+            stats::ln_poisson_binomial_tail(probs, count, exact),
         )
     } else {
         (
             stats::chernoff_upper(probs, count).max(1e-30),
             "CHERNOFF_UPPER",
+            stats::chernoff_ln_upper(probs, count),
         )
+    }
+}
+
+/// `-log10` of a tail from its natural log, never below that of the reported
+/// (floored, possibly widened) `p`, and never negative zero.
+fn lperr_from_ln(ln_p: f64, reported_p: f64) -> f64 {
+    let v = (-ln_p / std::f64::consts::LN_10).max(-reported_p.log10());
+    if v > 0.0 {
+        v
+    } else {
+        0.0
     }
 }
 
@@ -792,6 +808,12 @@ fn write_header(
             "A",
             "Float",
             "Bonferroni-corrected PERR capped at one",
+        ),
+        (
+            "LPERR",
+            "A",
+            "Float",
+            "Unfloored -log10 of the PERR null tail for ranking, finite far below 1e-30; the log of the conservative bound for CHERNOFF_UPPER; with the context model's site-level variation it is the exact tail times the negative-binomial to Poisson tail ratio, so it can exceed -log10(PERR) where PERR is floored",
         ),
         (
             "PMETHOD",
@@ -1702,8 +1724,10 @@ fn process_chunk(
             let reverse = count - forward;
             let alt_index = snv_model::base_index(alt);
             let site_scaled = snv_model.probabilities(&site, &observations, alt_index, &mut probs);
-            let (p, method) = candidate_test(&probs, count);
-            let p = snv_model.widen(p, count, probs.iter().sum(), site_scaled);
+            let (p, method, ln_p) = candidate_test(&probs, count);
+            let total: f64 = probs.iter().sum();
+            let (p, ln_p) = snv_model.widen_scored(p, ln_p, count, total, site_scaled);
+            let lperr = lperr_from_ln(ln_p, p);
             let corrected = (p * ntests as f64).min(1.0);
             let strand_p = stats::fisher_two_sided(ref_fw, ref_rv, forward, reverse);
             let sor = artifact::strand_odds_ratio(ref_fw, ref_rv, forward, reverse);
@@ -1761,7 +1785,7 @@ fn process_chunk(
             let other_depth = depth - ref_count - count;
             let allele_fraction = format!("{:.8e}", count as f64 / depth as f64);
             let info = format!(
-                    "DP={depth};AD={},{};OD={other_depth};AF={allele_fraction};PERR={:.8e};PCORR={:.8e};PMETHOD={method};SBP={:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};{artifact_info};AS_FILTER={}",
+                    "DP={depth};AD={},{};OD={other_depth};AF={allele_fraction};PERR={:.8e};PCORR={:.8e};LPERR={lperr:.4};PMETHOD={method};SBP={:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};{artifact_info};AS_FILTER={}",
                     ref_count, count, p, corrected, strand_p,
                     sum_bq / count as f64, sum_mq / count as f64,
                     sum_aq / count as f64,
@@ -2066,6 +2090,7 @@ struct IndelCandidate {
     reverse: usize,
     p: f64,
     corrected: f64,
+    lperr: f64,
     method: &'static str,
     strand_p: f64,
     mean_indel_q: f64,
@@ -2091,9 +2116,9 @@ impl IndelCandidate {
             .mean_alignment_q
             .map_or_else(|| ".".to_owned(), |q| format!("{q:.2}"));
         let info = format!(
-            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};MIQ={:.2};MIAQ={};RAWPOS={};VARIANT_TYPE={};UNSCORED={};{};AS_FILTER={}",
+            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};LPERR={:.4};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};MIQ={:.2};MIAQ={};RAWPOS={};VARIANT_TYPE={};UNSCORED={};{};AS_FILTER={}",
             self.depth, self.ref_depth, self.count, self.other_depth,
-            self.p, self.corrected, self.method, self.strand_p,
+            self.p, self.corrected, self.lperr, self.method, self.strand_p,
             self.forward, self.reverse, self.mean_mapping_q,
             self.mean_indel_q, miaq, self.raw_pos, self.kind, self.unscored,
             self.artifact_info,
@@ -2474,7 +2499,8 @@ fn process_indel_site(
             .any(|o| !o.event_observation.as_ref().unwrap().alignment_scored);
         let label = cigar_only && cfg.long_indels == LongIndelPolicy::Label;
         let judge = |depth: usize, count: usize, probs: &[f64]| {
-            let (p, method) = candidate_test(probs, count);
+            let (p, method, ln_p) = candidate_test(probs, count);
+            let lperr = lperr_from_ln(ln_p, p);
             let corrected = (p * ((snv_tests / 3) * 2) as f64).min(1.0);
             let mut filters = Vec::new();
             if depth < cfg.min_depth {
@@ -2494,9 +2520,9 @@ fn process_indel_site(
             if label {
                 filters.push("NO_ALIGNMENT_QUALITY");
             }
-            (p, method, corrected, filters)
+            (p, method, corrected, lperr, filters)
         };
-        let (p, method, corrected, mut filters) = judge(depth, count, &probs);
+        let (p, method, corrected, lperr, mut filters) = judge(depth, count, &probs);
         // DP/AD/AF describe scored molecules only. Unscored molecules matter to
         // this allele only if completing their evidence in the least or most
         // favourable way would change whether it passes: contradicting
@@ -2514,8 +2540,8 @@ fn process_indel_site(
             let passes = filters.is_empty();
             let mut worst_probs = probs.clone();
             worst_probs.resize(probs.len() + may_contradict, 1.0);
-            let worst = judge(depth + may_contradict, count, &worst_probs).3;
-            let best = judge(depth + relevant, count + may_support, &probs).3;
+            let worst = judge(depth + may_contradict, count, &worst_probs).4;
+            let best = judge(depth + relevant, count + may_support, &probs).4;
             if worst.is_empty() != passes || best.is_empty() != passes {
                 filters.push("INDEL_QUALITY_INCOMPLETE");
             }
@@ -2565,6 +2591,7 @@ fn process_indel_site(
             reverse,
             p,
             corrected,
+            lperr,
             method,
             strand_p,
             mean_indel_q: avg(|o| o.indel_quality as f64),

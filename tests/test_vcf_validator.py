@@ -27,7 +27,7 @@ class SemanticValidation(unittest.TestCase):
                         ("DP", "1", "Integer"), ("AD", "R", "Integer"),
                         ("OD", "1", "Integer"),
                         ("AF", "A", "Float"), ("PERR", "A", "Float"),
-                        ("PCORR", "A", "Float"), ("PMETHOD", "A", "String"),
+                        ("PCORR", "A", "Float"), ("LPERR", "A", "Float"), ("PMETHOD", "A", "String"),
                         ("SBP", "A", "Float"), ("SAF", "A", "Integer"),
                         ("SAR", "A", "Integer"), ("MBQ", "A", "Float"), ("SOR", "A", "Float"),
                         ("MMQ", "A", "Float"), ("MAQ", "A", "Float"),
@@ -40,7 +40,7 @@ class SemanticValidation(unittest.TestCase):
                 )
                 + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n"
             )
-            info = "DP=10;AD=9,1;OD=0;AF=0.1;PERR=0.1;PCORR=0.9;PMETHOD=EXACT;SBP=1;SAF=1;SAR=0;MBQ=40;MMQ=60;MAQ=30;SOR=1.2;AS_FILTER=PASS"
+            info = "DP=10;AD=9,1;OD=0;AF=0.1;PERR=0.1;PCORR=0.9;LPERR=1.5;PMETHOD=EXACT;SBP=1;SAF=1;SAR=0;MBQ=40;MMQ=60;MAQ=30;SOR=1.2;AS_FILTER=PASS"
             valid = f"v\t2\t.\tC\tT\t.\tPASS\t{info}\tDP:AD:OD:AF\t10:9,1:0:0.1\n"
             vcf.write_text(header + valid)
             self.assertEqual(validate(vcf, reference), 1)
@@ -48,6 +48,10 @@ class SemanticValidation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate(vcf, reference)
             vcf.write_text(header + valid.replace("AD=9,1", "AD=8,1"))
+            with self.assertRaises(ValueError):
+                validate(vcf, reference)
+            # LPERR is unfloored, so it cannot be less significant than PERR.
+            vcf.write_text(header + valid.replace("LPERR=1.5", "LPERR=0.5"))
             with self.assertRaises(ValueError):
                 validate(vcf, reference)
             vcf.write_text(header.replace("ID=AF,Number=A", "ID=AF,Number=1") + valid)

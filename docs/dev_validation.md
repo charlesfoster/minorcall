@@ -124,6 +124,18 @@ Context factors remove motif noise at no recall cost; dispersion removes site-le
 
 Independent check on public data: 40 MiSeq runs of synthetic influenza mixtures (`PRJNA865369`; wild-type and variant RNA at 0.4-50% variant frequency and 10^3-10^7 copies; 43 truth SNVs per run in PB2, HA and NA, 5,391 bp). At default settings the context model leaves recall at 0.983 (calibrated 0.984; LoFreq 0.946; iVar 0.753) and cuts SNV false positives from 1,502 to 124 and total false positives from 3,438 to 1,797. Indel false positives (1,673) remain, 98% of them 1 bp and 63% in homopolymers of 4 or more. One replicate per cell; amplification errors cannot be separated from sequencing errors, so false positives are an upper bound.
 
+**`LPERR` as a ranking score.** `PERR` is floored at 1e-30, so on the influenza runs above 1,942 of the candidates tie at the top score (precision 0.855) and sweeping `PERR` reaches best F1 0.907 against 0.964 for ranking the same candidates by allele fraction. `LPERR` is the unfloored `-log10` of the same tail, computed from the linear Poisson-binomial tail while it is above 1e-250 and by an exponentially tilted exact recomputation below that (checked against closed binomial tails from 1e-5 to below 1e-1000 to relative 1e-9; the 1,000x and 3,000x benchmark BAMs reach `LPERR` 527 and 1,568). It leaves `PERR`, `PCORR`, and every filter unchanged (20,930 records of the 1,000x BAM identical apart from the new field) and does not change calling time measurably (2.34 s against 2.27 s, 4 threads, minimum of 5). On 9 of the 40 influenza runs (copy numbers 3, 5, 7 at expected frequencies 0.5, 0.0313, 0.0039; every candidate swept, 387 truth instances, default PASS point recall 0.977, precision 0.503):
+
+| Ranking | best F1 | recall at precision >= 0.90 |
+|---|---|---|
+| `PERR` | 0.854 | not reached |
+| `LPERR` | 0.877 | 0.824 |
+| `LPERR`, AF >= 0.005 | 0.944 | 0.979 |
+| `PERR`, AF >= 0.005 | 0.944 | 0.979 |
+| AF | 0.955 | 0.995 |
+
+`LPERR` separates the 364 candidates tied at the `PERR` floor (316 true) and lifts the best F1 from 0.854 to 0.877, but the dominant false positives are significant, low-fraction recurrent artefacts, so an allele-fraction floor does more than any significance score; once one is applied the floor in `PERR` no longer matters on these data. Where the context model's dispersion applies, `LPERR` multiplies the exact tail by the negative-binomial to Poisson ratio even below the floor, where `PERR` uses the (more conservative) negative-binomial tail alone.
+
 Indel calibration by base. On `nCoV_714_psg_0` with BI/BD stripped (3.4k depth), the length-only calibration passes 185 SNVs and 315 indels; 213 of the 228 one-base deletions delete a G. With `--snv-model context` (which also bins BI/BD by the deleted base and cross-fits) the totals are 44 SNVs and 175 indels, G deletions fall from 213 to 67, and `persistence_check.py` finds 64% of SNVs and 40% of indels persisting in the other passages (excess over chance 0.62 and 0.37) against 51% and 22% (0.48 and 0.19) before. Flanking-base context for indels, and the other passages, are not yet checked.
 
 ## Calling speed
