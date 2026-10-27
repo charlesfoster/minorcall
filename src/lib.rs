@@ -14,6 +14,7 @@ pub mod alignment_prep;
 pub mod alignment_quality;
 pub mod calibration;
 pub mod indel;
+mod read_identity;
 pub mod report;
 mod snv_model;
 pub mod stats;
@@ -21,11 +22,12 @@ pub mod stats;
 pub use snv_model::{SnvCalibrationSummary, SnvErrorModel};
 
 use anyhow::{anyhow, bail, Context, Result};
+use read_identity::{molecule_key, read_key, KeyMap, SiteMolecules};
 use rust_htslib::bam::pileup::{Indel, Pileup};
 use rust_htslib::bam::record::{Aux, Cigar, Record};
 use rust_htslib::{bam, bam::Read, bcf, bcf::Read as BcfRead};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{btree_map, hash_map, BTreeMap, HashMap};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -281,7 +283,7 @@ impl CallSummary {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Observation {
     base: u8,
     bq: u8,
@@ -325,43 +327,49 @@ impl Observation {
 }
 
 fn phred_error(q: u8) -> f64 {
-    10f64.powf(-(q as f64) / 10.0)
+    static TABLE: std::sync::OnceLock<[f64; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|q| 10f64.powf(-(q as f64) / 10.0)))[q as usize]
 }
 
-#[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
-struct ReadKey {
-    qname: Vec<u8>,
-    pos: i64,
-    flags: u16,
-    tid: i32,
-    cigar: String,
+/// Marks a base with no usable alignment-quality estimate.
+const NO_ALIGNMENT_ERROR: u16 = u16::MAX;
+
+/// What the pileup loop needs to remember about one read: the per-base
+/// alignment-error estimate, held as two quality bytes per base (16 times
+/// smaller than one `f64` plus a tag), and the molecule the read belongs to.
+struct CachedAlignment {
+    errors: Box<[u16]>,
+    molecule: u32,
 }
-#[derive(Clone, Hash, PartialEq, Eq)]
-struct MoleculeKey {
-    qname: Vec<u8>,
-    read_group: Option<Vec<u8>>,
-    unpaired_start: Option<i64>,
-}
-impl ReadKey {
-    fn from_record(r: &Record) -> Self {
-        Self {
-            qname: r.qname().to_vec(),
-            pos: r.pos(),
-            flags: r.flags(),
-            tid: r.tid(),
-            cigar: r.cigar().to_string(),
+
+impl CachedAlignment {
+    /// Alignment error at read offset `qpos`, `None` if it is missing.
+    fn error_at(&self, qpos: usize, mode: AlignmentMode) -> Option<f64> {
+        let code = *self.errors.get(qpos)?;
+        if code == NO_ALIGNMENT_ERROR {
+            return None;
         }
+        Some(match mode {
+            AlignmentMode::LofreqLb => phred_error(code as u8),
+            AlignmentMode::HtslibBaq => {
+                let pb = phred_error((code >> 8) as u8);
+                let pj = phred_error(code as u8);
+                if pb >= 1.0 {
+                    0.0
+                } else {
+                    ((pj - pb) / (1.0 - pb)).clamp(0.0, 1.0)
+                }
+            }
+        })
     }
 }
 
-struct CachedAlignment {
-    errors: Vec<Option<f64>>,
-    end: u64,
-}
 #[derive(Default)]
 struct AlignmentCache {
-    by_read: HashMap<ReadKey, CachedAlignment>,
-    by_end: BTreeMap<u64, Vec<ReadKey>>,
+    by_read: KeyMap<CachedAlignment>,
+    by_end: BTreeMap<u64, Vec<u128>>,
+    molecules: KeyMap<u32>,
+    scratch: Vec<u8>,
 }
 impl AlignmentCache {
     fn expire(&mut self, pos: u64) {
@@ -376,26 +384,34 @@ impl AlignmentCache {
             }
         }
     }
-    fn error(
+    /// The cached alignment of `r`, estimated on first sight.
+    fn get(
         &mut self,
         r: &Record,
-        qpos: usize,
         reference: &CString,
         reference_len: usize,
         mode: AlignmentMode,
-    ) -> Result<Option<f64>> {
-        let key = ReadKey::from_record(r);
-        if !self.by_read.contains_key(&key) {
-            let errors = alignment_errors(r, reference, reference_len, mode)?;
-            let end = r.cigar().end_pos().max(r.pos()) as u64;
-            self.by_end.entry(end).or_default().push(key.clone());
-            self.by_read
-                .insert(key.clone(), CachedAlignment { errors, end });
+    ) -> Result<&CachedAlignment> {
+        let key = read_key(&mut self.scratch, r);
+        match self.by_read.entry(key) {
+            hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+            hash_map::Entry::Vacant(slot) => {
+                let errors = alignment_errors(r, reference, reference_len, mode)?;
+                let end = r.cigar().end_pos().max(r.pos()) as u64;
+                let next_id = self.molecules.len() as u32;
+                let molecule = *self
+                    .molecules
+                    .entry(molecule_key(&mut self.scratch, r))
+                    .or_insert(next_id);
+                match self.by_end.entry(end) {
+                    btree_map::Entry::Occupied(mut o) => o.get_mut().push(key),
+                    btree_map::Entry::Vacant(v) => {
+                        v.insert(vec![key]);
+                    }
+                }
+                Ok(slot.insert(CachedAlignment { errors, molecule }))
+            }
         }
-        Ok(self.by_read.get(&key).and_then(|x| {
-            debug_assert!(x.end >= r.pos() as u64);
-            x.errors.get(qpos).copied().flatten()
-        }))
     }
 }
 
@@ -404,26 +420,27 @@ fn alignment_errors(
     reference: &CString,
     reference_len: usize,
     mode: AlignmentMode,
-) -> Result<Vec<Option<f64>>> {
+) -> Result<Box<[u16]>> {
+    let missing = || Ok(vec![NO_ALIGNMENT_ERROR; r.seq_len()].into_boxed_slice());
     match mode {
         AlignmentMode::LofreqLb => {
             let Aux::String(s) = (match r.aux(b"lb") {
                 Ok(x) => x,
-                Err(_) => return Ok(vec![None; r.seq_len()]),
+                Err(_) => return missing(),
             }) else {
-                return Ok(vec![None; r.seq_len()]);
+                return missing();
             };
             let bytes = s.as_bytes();
             if bytes.len() != r.seq_len() {
-                return Ok(vec![None; r.seq_len()]);
+                return missing();
             }
             Ok(bytes
                 .iter()
                 .map(|&b| {
                     if !(33..=126).contains(&b) {
-                        None
+                        NO_ALIGNMENT_ERROR
                     } else {
-                        Some(phred_error(b - 33))
+                        (b - 33) as u16
                     }
                 })
                 .collect())
@@ -441,35 +458,28 @@ fn alignment_errors(
                 )
             };
             if rc != 0 && rc != -3 {
-                return Ok(vec![None; r.seq_len()]);
+                return missing();
             }
             let Aux::String(s) = (match copy.aux(b"BQ") {
                 Ok(x) => x,
-                Err(_) => return Ok(vec![None; r.seq_len()]),
+                Err(_) => return missing(),
             }) else {
-                return Ok(vec![None; r.seq_len()]);
+                return missing();
             };
             let offsets = s.as_bytes();
             let qualities = copy.qual();
             if offsets.len() != r.seq_len() || qualities.len() != r.seq_len() {
-                return Ok(vec![None; r.seq_len()]);
+                return missing();
             }
             Ok(offsets
                 .iter()
                 .zip(qualities)
                 .map(|(&offset, &raw_q)| {
                     if raw_q == 255 || offset < 64 {
-                        return None;
+                        return NO_ALIGNMENT_ERROR;
                     }
                     let adjusted = raw_q.saturating_sub(offset - 64);
-                    let pb = phred_error(raw_q);
-                    let pj = phred_error(adjusted);
-                    let pa = if pb >= 1.0 {
-                        0.0
-                    } else {
-                        ((pj - pb) / (1.0 - pb)).clamp(0.0, 1.0)
-                    };
-                    Some(pa)
+                    (raw_q as u16) << 8 | adjusted as u16
                 })
                 .collect())
         }
@@ -1354,6 +1364,9 @@ fn process_chunk(
     let mut pileups = bam.pileup();
     pileups.set_max_depth(cfg.max_depth as u32);
     let mut cache = AlignmentCache::default();
+    let mut sites = SiteMolecules::default();
+    let mut observations: Vec<Observation> = Vec::new();
+    let mut probs: Vec<f64> = Vec::new();
     let mut summary = CallSummary::default();
     let mut out = Vec::new();
     let mut records: Vec<(u64, String, String, String)> = Vec::new();
@@ -1397,8 +1410,7 @@ fn process_chunk(
             continue;
         }
         summary.visited_sites += 1;
-        let mut molecules: HashMap<MoleculeKey, Observation> = HashMap::new();
-        let mut conflicts: HashSet<MoleculeKey> = HashSet::new();
+        sites.begin();
         for aln in pileup.alignments() {
             let Some(qpos) = aln.qpos() else {
                 continue;
@@ -1444,57 +1456,38 @@ fn process_chunk(
                 summary.skipped_quality_observations += 1;
                 continue;
             }
-            let Some(alignment_error) =
-                cache.error(&rec, qpos, &reference_c, seq.len(), cfg.alignment_mode)?
-            else {
+            let alignment = cache.get(&rec, &reference_c, seq.len(), cfg.alignment_mode)?;
+            let Some(alignment_error) = alignment.error_at(qpos, cfg.alignment_mode) else {
                 summary.missing_alignment_qualities += 1;
                 summary.skipped_quality_observations += 1;
                 continue;
             };
-            let molecule = MoleculeKey {
-                qname: rec.qname().to_vec(),
-                read_group: match rec.aux(b"RG") {
-                    Ok(Aux::String(group)) => Some(group.as_bytes().to_vec()),
-                    _ => None,
+            let molecule = alignment.molecule;
+            sites.add(
+                molecule,
+                Observation {
+                    base,
+                    bq,
+                    mq: rec.mapq(),
+                    alignment_error,
+                    reverse: rec.is_reverse(),
                 },
-                unpaired_start: if rec.is_paired() {
-                    None
-                } else {
-                    Some(rec.pos())
-                },
-            };
-            if conflicts.contains(&molecule) {
-                continue;
-            }
-            let observation = Observation {
-                base,
-                bq,
-                mq: rec.mapq(),
-                alignment_error,
-                reverse: rec.is_reverse(),
-            };
-            if let Some(existing) = molecules.get_mut(&molecule) {
-                if existing.base != observation.base {
-                    molecules.remove(&molecule);
-                    conflicts.insert(molecule);
-                    summary.discordant_overlaps += 1;
-                } else if observation.error_probability() < existing.error_probability() {
-                    *existing = observation;
-                }
-            } else {
-                molecules.insert(molecule, observation);
-            }
+                &mut summary.discordant_overlaps,
+            );
         }
-        if molecules.is_empty() {
+        sites.collect(&mut observations);
+        if observations.is_empty() {
             continue;
         }
-        let observations: Vec<_> = molecules.into_values().collect();
         let depth = observations.len();
         summary.usable_observations += depth as u64;
         let ref_index = snv_model::base_index(ref_base);
-        let ref_observations: Vec<_> = observations.iter().filter(|o| o.base == ref_base).collect();
-        let ref_fw = ref_observations.iter().filter(|o| !o.reverse).count();
-        let ref_rv = ref_observations.len() - ref_fw;
+        let ref_count = observations.iter().filter(|o| o.base == ref_base).count();
+        let ref_fw = observations
+            .iter()
+            .filter(|o| o.base == ref_base && !o.reverse)
+            .count();
+        let ref_rv = ref_count - ref_fw;
         // Each ALT gets its own biallelic record so a low-support noise
         // allele cannot filter a valid allele at the same position.
         // OD keeps total DP explicit when other alleles are present.
@@ -1502,19 +1495,27 @@ fn process_chunk(
             .into_iter()
             .filter(|&a| a != ref_base)
         {
-            let support: Vec<_> = observations.iter().filter(|o| o.base == alt).collect();
-            if support.is_empty() {
+            let (mut count, mut forward) = (0usize, 0usize);
+            let (mut sum_bq, mut sum_mq, mut sum_aq) = (0f64, 0f64, 0f64);
+            for o in observations.iter().filter(|o| o.base == alt) {
+                count += 1;
+                forward += !o.reverse as usize;
+                sum_bq += o.bq as f64;
+                sum_mq += o.mq as f64;
+                sum_aq += o.alignment_phred();
+            }
+            if count == 0 {
                 continue;
             }
             summary.candidate_alleles += 1;
-            let count = support.len();
-            let forward = support.iter().filter(|o| !o.reverse).count();
             let reverse = count - forward;
             let alt_index = snv_model::base_index(alt);
-            let probs: Vec<f64> = observations
-                .iter()
-                .map(|o| o.error_probability_for(snv_model, ref_index, alt_index))
-                .collect();
+            probs.clear();
+            probs.extend(
+                observations
+                    .iter()
+                    .map(|o| o.error_probability_for(snv_model, ref_index, alt_index)),
+            );
             let (p, method) = candidate_test(&probs, count);
             let corrected = (p * ntests as f64).min(1.0);
             let strand_p = stats::fisher_two_sided(ref_fw, ref_rv, forward, reverse);
@@ -1536,22 +1537,19 @@ fn process_chunk(
             if filters.is_empty() {
                 summary.pass_alleles += 1;
             }
-            let avg = |f: fn(&Observation) -> f64| {
-                support.iter().map(|o| f(o)).sum::<f64>() / count as f64
-            };
             filters.sort_unstable();
             let filter = if filters.is_empty() {
                 "PASS".to_owned()
             } else {
                 filters.join(";")
             };
-            let other_depth = depth - ref_observations.len() - count;
+            let other_depth = depth - ref_count - count;
             let allele_fraction = format!("{:.8e}", count as f64 / depth as f64);
             let info = format!(
                     "DP={depth};AD={},{};OD={other_depth};AF={allele_fraction};PERR={:.8e};PCORR={:.8e};PMETHOD={method};SBP={:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};AS_FILTER={}",
-                    ref_observations.len(), count, p, corrected, strand_p,
-                    avg(|o| o.bq as f64), avg(|o| o.mq as f64),
-                    avg(Observation::alignment_phred),
+                    ref_count, count, p, corrected, strand_p,
+                    sum_bq / count as f64, sum_mq / count as f64,
+                    sum_aq / count as f64,
                     if filter == "PASS" { "PASS".to_owned() } else { filter.replace(';', "&") }
                 );
             if cfg.emit_filtered || filter == "PASS" {
@@ -1560,7 +1558,7 @@ fn process_chunk(
                 (ref_base as char).to_string(),
                 (alt as char).to_string(),
                 format!("{id}\t{}\t.\t{}\t{}\t.\t{filter}\t{info}\tDP:AD:OD:AF\t{depth}:{},{}:{other_depth}:{allele_fraction}",
-                    pos + 1, ref_base as char, alt as char, ref_observations.len(), count),
+                    pos + 1, ref_base as char, alt as char, ref_count, count),
                 ));
             }
         }
@@ -1875,8 +1873,8 @@ impl IndelCandidate {
 /// Report events that several molecules showed but that could not be scored,
 /// so a missed allele is visible in the audit rather than silently absent.
 fn record_abstained_events(
-    unscored: &HashMap<MoleculeKey, Unscored>,
-    molecules: &HashMap<MoleculeKey, IndelMolecule>,
+    unscored: &KeyMap<Unscored>,
+    molecules: &KeyMap<IndelMolecule>,
     contig: &str,
     pos: u64,
     summary: &mut CallSummary,
@@ -1941,10 +1939,11 @@ fn process_indel_site(
     if !pileup.alignments().any(|a| a.indel() != Indel::None) {
         return Ok(Vec::new());
     }
-    let mut molecules: HashMap<MoleculeKey, IndelMolecule> = HashMap::new();
-    let mut unscored: HashMap<MoleculeKey, Unscored> = HashMap::new();
+    let mut molecules: KeyMap<IndelMolecule> = KeyMap::default();
+    let mut unscored: KeyMap<Unscored> = KeyMap::default();
+    let mut scratch = Vec::new();
     // Alignments with unscorable evidence, reconciled with scored mates below.
-    let mut deferred: Vec<(MoleculeKey, Shown, usize, bool, Reason)> = Vec::new();
+    let mut deferred: Vec<(u128, Shown, usize, bool, Reason)> = Vec::new();
     for aln in pileup.alignments() {
         let Some(qpos) = aln.qpos() else {
             continue;
@@ -1969,21 +1968,10 @@ fn process_indel_site(
             Indel::Ins(n) => n as i32,
             Indel::Del(n) => -(n as i32),
         };
-        let molecule = MoleculeKey {
-            qname: rec.qname().to_vec(),
-            read_group: match rec.aux(b"RG") {
-                Ok(Aux::String(group)) => Some(group.as_bytes().to_vec()),
-                _ => None,
-            },
-            unpaired_start: if rec.is_paired() {
-                None
-            } else {
-                Some(rec.pos())
-            },
-        };
+        let molecule = molecule_key(&mut scratch, &rec);
         let defer = |deferred: &mut Vec<_>, reason: Reason| {
             deferred.push((
-                molecule.clone(),
+                molecule,
                 Shown::from_alignment(
                     &rec,
                     chunk.seq,
