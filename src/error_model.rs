@@ -609,38 +609,37 @@ impl ErrorModel {
         SiteContext::new(seq, tid, pos)
     }
 
-    /// Error probability of each molecule showing `alt` without a real variant,
-    /// and the part of their sum that is scaled by site-level variation.
+    /// Fill `probs` with the error probability of each molecule showing `alt`
+    /// without a real variant; returns the part of their sum that is scaled by
+    /// site-level variation.
     pub(crate) fn probabilities(
         &self,
         site: &SiteContext,
         observations: &[Observation],
         alt: usize,
-    ) -> (Vec<f64>, f64) {
+        probs: &mut Vec<f64>,
+    ) -> f64 {
         let mut scaled = 0.0;
-        let probs = observations
-            .iter()
-            .map(|o| {
-                let base = match self {
-                    ErrorModel::Simple(m) => m.rate(o.bq, site.reference as usize, alt),
-                    ErrorModel::Context(c) => c.base_rate(
-                        site,
-                        &ReadBase {
-                            quality: o.bq,
-                            base: 0,
-                            reverse: o.reverse,
-                            second: o.second,
-                            cycle: o.cycle,
-                        },
-                        alt,
-                    ),
-                };
-                let p = o.error_probability_with(base);
-                scaled += base * (1.0 - o.other_error());
-                p
-            })
-            .collect();
-        (probs, scaled)
+        probs.clear();
+        probs.extend(observations.iter().map(|o| {
+            let base = match self {
+                ErrorModel::Simple(m) => m.rate(o.bq, site.reference as usize, alt),
+                ErrorModel::Context(c) => c.base_rate(
+                    site,
+                    &ReadBase {
+                        quality: o.bq,
+                        base: 0,
+                        reverse: o.reverse,
+                        second: o.second,
+                        cycle: o.cycle,
+                    },
+                    alt,
+                ),
+            };
+            scaled += base * (1.0 - o.other_error());
+            o.error_probability_with(base)
+        }));
+        scaled
     }
 
     /// Widen a Poisson-binomial tail for site-level over-dispersion. `p` is the

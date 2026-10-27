@@ -7,6 +7,8 @@
 //! Existing BI/BD values are preserved. This module does not infer ai/ad
 //! alignment-quality tags.
 
+use crate::alignment_prep::{self, Annotator};
+use crate::bam_io::{self, BamIo};
 use anyhow::{anyhow, bail, Context, Result};
 use rust_htslib::bam::pileup::Indel;
 use rust_htslib::bam::record::{Aux, Cigar, Record};
@@ -15,6 +17,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const BINS: usize = 9; // homopolymer run lengths 1..=8, with 9 meaning >=9
 /// With `CalibrationConfig::context`, bins are also split by the base after the
@@ -23,6 +26,9 @@ const BASES: usize = 4;
 const CELLS: usize = BINS * BASES;
 const TILE: usize = 65_536;
 const FLANK: usize = 16;
+/// Reference positions per estimation task. Tasks are independent, so the
+/// estimate does not depend on how many threads run them.
+const TASK: usize = 2_048;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CalibrationConfig {
@@ -36,6 +42,7 @@ pub struct CalibrationConfig {
     /// Split bins by base identity and cross-fit over genome blocks, so a
     /// locus never sets its own error rate; sparse cells shrink to their
     /// homopolymer-length bin.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub context: bool,
 }
 
@@ -69,7 +76,9 @@ pub struct CalibrationSummary {
     pub deletion_bins: [BinSummary; BINS],
     /// With `context`: (base after the anchor, homopolymer length) cells,
     /// indexed `base * 9 + (length - 1)` with A, C, G, T; otherwise empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub insertion_cells: Vec<BinSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deletion_cells: Vec<BinSummary>,
     pub excluded_high_alt_loci: u64,
     pub excluded_depth_loci: u64,
@@ -214,95 +223,173 @@ fn allele_at(r: &Record, qpos: usize, indel: Indel) -> Option<Allele> {
     }
 }
 
-fn estimate(
+/// Exclusive reference end of an alignment, from the raw CIGAR (no allocation).
+fn reference_end(r: &Record) -> i64 {
+    r.pos()
+        + r.raw_cigar()
+            .iter()
+            .map(|&op| match op & 0xf {
+                // M, D, N, =, X consume the reference.
+                0 | 2 | 3 | 7 | 8 => (op >> 4) as i64,
+                _ => 0,
+            })
+            .sum::<i64>()
+}
+
+/// Count indel opportunities over reference positions `[start, end)` of one
+/// contig. A position's counts depend only on the reads covering it.
+fn estimate_task(
     fa: &faidx::Reader,
+    reader: &mut bam::IndexedReader,
+    (tid, start, end): (usize, usize, usize),
+    targets: &[(String, usize)],
+    config: &CalibrationConfig,
+    total: &mut CalibrationEstimate,
+) -> Result<()> {
+    let (name, len) = &targets[tid];
+    let (ins, del, high_alt, high_depth, loci) = total;
+    let ref_start = start.saturating_sub(FLANK);
+    let ref_end = (end + FLANK).min(*len);
+    let sequence = fetched_tile(fa, name, *len, ref_start, ref_end)?;
+    reader
+        .fetch((tid as u32, start as i64, end as i64))
+        .with_context(|| format!("fetching BAM {name}:{start}-{end}"))?;
+    let mut pileups = reader.pileup();
+    pileups.set_max_depth(config.max_depth);
+    for p in pileups {
+        let p = p?;
+        let pos = p.pos() as usize;
+        if pos < start || pos >= end || pos + 1 >= *len {
+            continue;
+        }
+        if p.depth() >= config.max_depth {
+            *high_depth += 1;
+            continue;
+        }
+        let (Some(bin), Some(base)) = (
+            context_bin(&sequence, ref_start, pos),
+            context_base(&sequence, ref_start, pos),
+        ) else {
+            continue;
+        };
+        let cell = base * BINS + bin;
+        let fold = crate::error_model::fold_of(tid as u32, pos as u64);
+        let mut support: HashMap<Allele, u32> = HashMap::new();
+        let (mut n, mut i_count, mut d_count) = (0u32, 0u32, 0u32);
+        for a in p.alignments() {
+            let r = a.record();
+            if !record_eligible(&r, config) {
+                continue;
+            }
+            let Some(qpos) = a.qpos() else {
+                continue;
+            };
+            let end_pos = reference_end(&r);
+            if qpos >= r.seq_len() || end_pos <= (pos + 1) as i64 {
+                continue;
+            }
+            let event = a.indel();
+            if let Indel::Del(length) = event {
+                if end_pos <= (pos + 1 + length as usize) as i64 {
+                    continue;
+                }
+            }
+            n += 1;
+            if let Some(allele) = allele_at(&r, qpos, event) {
+                match allele {
+                    Allele::Insertion(_) => i_count += 1,
+                    Allele::Deletion(_) => d_count += 1,
+                }
+                *support.entry(allele).or_default() += 1;
+            }
+        }
+        if n == 0 {
+            continue;
+        }
+        if support.values().any(|&count| {
+            count >= config.min_alt_count && (count as f64 / n as f64) >= config.min_alt_fraction
+        }) {
+            *high_alt += 1;
+            continue;
+        }
+        ins[fold][cell].observations += n as u64;
+        ins[fold][cell].indels += i_count as u64;
+        del[fold][cell].observations += n as u64;
+        del[fold][cell].indels += d_count as u64;
+        *loci += 1;
+    }
+    Ok(())
+}
+
+fn empty_estimate() -> CalibrationEstimate {
+    (
+        vec![[Counts::default(); CELLS]; crate::error_model::FOLDS],
+        vec![[Counts::default(); CELLS]; crate::error_model::FOLDS],
+        0,
+        0,
+        0,
+    )
+}
+
+/// Count indel opportunities over the whole BAM on `threads` workers. The
+/// counts are integers summed over fixed-size position tasks, so the result
+/// does not depend on the thread count.
+fn estimate(
+    reference_path: &Path,
     bam_path: &Path,
     targets: &[(String, usize)],
     config: &CalibrationConfig,
+    threads: usize,
 ) -> Result<CalibrationEstimate> {
-    let mut reader = bam::IndexedReader::from_path(bam_path)
-        .context("indel calibration requires an indexed BAM")?;
-    let (mut ins, mut del) = (
-        vec![[Counts::default(); CELLS]; crate::error_model::FOLDS],
-        vec![[Counts::default(); CELLS]; crate::error_model::FOLDS],
-    );
-    let (mut high_alt, mut high_depth, mut loci) = (0, 0, 0);
-    for (tid, (name, len)) in targets.iter().enumerate() {
-        for start in (0..*len).step_by(TILE) {
-            let end = (start + TILE).min(*len);
-            let ref_start = start.saturating_sub(FLANK);
-            let ref_end = (end + FLANK).min(*len);
-            let sequence = fetched_tile(fa, name, *len, ref_start, ref_end)?;
-            reader
-                .fetch((tid as u32, start as i64, end as i64))
-                .with_context(|| format!("fetching BAM {name}:{start}-{end}"))?;
-            let mut pileups = reader.pileup();
-            pileups.set_max_depth(config.max_depth);
-            for p in pileups {
-                let p = p?;
-                let pos = p.pos() as usize;
-                if pos < start || pos >= end || pos + 1 >= *len {
-                    continue;
-                }
-                if p.depth() >= config.max_depth {
-                    high_depth += 1;
-                    continue;
-                }
-                let (Some(bin), Some(base)) = (
-                    context_bin(&sequence, ref_start, pos),
-                    context_base(&sequence, ref_start, pos),
-                ) else {
-                    continue;
-                };
-                let cell = base * BINS + bin;
-                let fold = crate::error_model::fold_of(tid as u32, pos as u64);
-                let mut support: HashMap<Allele, u32> = HashMap::new();
-                let (mut n, mut i_count, mut d_count) = (0u32, 0u32, 0u32);
-                for a in p.alignments() {
-                    let r = a.record();
-                    if !record_eligible(&r, config) {
-                        continue;
-                    }
-                    let Some(qpos) = a.qpos() else {
-                        continue;
-                    };
-                    if qpos >= r.seq_len() || r.cigar().end_pos() <= (pos + 1) as i64 {
-                        continue;
-                    }
-                    let event = a.indel();
-                    if let Indel::Del(length) = event {
-                        if r.cigar().end_pos() <= (pos + 1 + length as usize) as i64 {
-                            continue;
-                        }
-                    }
-                    n += 1;
-                    if let Some(allele) = allele_at(&r, qpos, event) {
-                        match allele {
-                            Allele::Insertion(_) => i_count += 1,
-                            Allele::Deletion(_) => d_count += 1,
-                        }
-                        *support.entry(allele).or_default() += 1;
-                    }
-                }
-                if n == 0 {
-                    continue;
-                }
-                if support.values().any(|&count| {
-                    count >= config.min_alt_count
-                        && (count as f64 / n as f64) >= config.min_alt_fraction
-                }) {
-                    high_alt += 1;
-                    continue;
-                }
-                ins[fold][cell].observations += n as u64;
-                ins[fold][cell].indels += i_count as u64;
-                del[fold][cell].observations += n as u64;
-                del[fold][cell].indels += d_count as u64;
-                loci += 1;
+    let tasks: Vec<(usize, usize, usize)> = targets
+        .iter()
+        .enumerate()
+        .flat_map(|(tid, (_, len))| {
+            (0..*len)
+                .step_by(TASK)
+                .map(move |start| (tid, start, (start + TASK).min(*len)))
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let work = || -> Result<CalibrationEstimate> {
+        let fa = faidx::Reader::from_path(reference_path).context("opening indexed FASTA")?;
+        let mut reader = bam::IndexedReader::from_path(bam_path)
+            .context("indel calibration requires an indexed BAM")?;
+        let mut total = empty_estimate();
+        loop {
+            let Some(&task) = tasks.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                return Ok(total);
+            };
+            estimate_task(&fa, &mut reader, task, targets, config, &mut total)?;
+        }
+    };
+    let workers = threads.clamp(1, tasks.len().max(1));
+    let parts: Vec<CalibrationEstimate> = if workers == 1 {
+        vec![work()?]
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("calibration worker panicked"))
+                .collect::<Result<_>>()
+        })?
+    };
+    let mut total = empty_estimate();
+    for (ins, del, high_alt, high_depth, loci) in parts {
+        for fold in 0..crate::error_model::FOLDS {
+            for cell in 0..CELLS {
+                total.0[fold][cell].observations += ins[fold][cell].observations;
+                total.0[fold][cell].indels += ins[fold][cell].indels;
+                total.1[fold][cell].observations += del[fold][cell].observations;
+                total.1[fold][cell].indels += del[fold][cell].indels;
             }
         }
+        total.2 += high_alt;
+        total.3 += high_depth;
+        total.4 += loci;
     }
-    Ok((ins, del, high_alt, high_depth, loci))
+    Ok(total)
 }
 
 /// Posterior mean plus two standard deviations is an intentionally cautious
@@ -329,6 +416,10 @@ fn phred_table(counts: &[Counts; BINS], config: &CalibrationConfig) -> [BinSumma
     })
 }
 
+const NO_BIN: u8 = u8::MAX;
+
+/// Context bin of every anchor in the current reference tile, computed once
+/// per tile rather than once per aligned base.
 /// Sum over folds, optionally leaving one out.
 fn pooled(folded: &FoldedCounts, leave_out: Option<usize>) -> [Counts; CELLS] {
     let mut total = [Counts::default(); CELLS];
@@ -426,24 +517,24 @@ impl PhredTables {
 }
 
 struct ReferenceTile<'a> {
-    fa: &'a faidx::Reader,
+    fa: faidx::Reader,
     targets: &'a [(String, usize)],
     tid: i32,
     start: usize,
     end: usize,
-    seq: Vec<u8>,
+    bins: Vec<u8>,
 }
 
 impl<'a> ReferenceTile<'a> {
-    fn new(fa: &'a faidx::Reader, targets: &'a [(String, usize)]) -> Self {
-        Self {
-            fa,
+    fn new(reference: &Path, targets: &'a [(String, usize)]) -> Result<Self> {
+        Ok(Self {
+            fa: faidx::Reader::from_path(reference).context("opening indexed FASTA")?,
             targets,
             tid: -1,
             start: 0,
             end: 0,
-            seq: Vec::new(),
-        }
+            bins: Vec::new(),
+        })
     }
 
     /// (fold, cell) of the interbase site after `anchor`.
@@ -455,25 +546,32 @@ impl<'a> ReferenceTile<'a> {
         if anchor + 1 >= *len {
             return Ok(None);
         }
-        if self.tid != tid || anchor < self.start + FLANK || anchor + FLANK >= self.end {
+        if self.tid != tid || anchor < self.start || anchor >= self.end {
             let tile_start = anchor / TILE * TILE;
-            self.start = tile_start.saturating_sub(FLANK);
-            self.end = (tile_start + TILE + FLANK).min(*len);
-            self.seq = fetched_tile(self.fa, name, *len, self.start, self.end)?;
+            let seq_start = tile_start.saturating_sub(FLANK);
+            let seq_end = (tile_start + TILE + FLANK).min(*len);
+            let seq = fetched_tile(&self.fa, name, *len, seq_start, seq_end)?;
+            self.start = tile_start;
+            self.end = (tile_start + TILE).min(*len);
+            self.bins.clear();
+            self.bins.extend((self.start..self.end).map(|a| {
+                match (
+                    context_bin(&seq, seq_start, a),
+                    context_base(&seq, seq_start, a),
+                ) {
+                    (Some(bin), Some(base)) if a + 1 < *len => (base * BINS + bin) as u8,
+                    _ => NO_BIN,
+                }
+            }));
             self.tid = tid;
         }
-        Ok(
-            match (
-                context_bin(&self.seq, self.start, anchor),
-                context_base(&self.seq, self.start, anchor),
-            ) {
-                (Some(run), Some(base)) => Some((
-                    crate::error_model::fold_of(tid as u32, anchor as u64),
-                    base * BINS + run,
-                )),
-                _ => None,
-            },
-        )
+        Ok(match self.bins[anchor - self.start] {
+            NO_BIN => None,
+            cell => Some((
+                crate::error_model::fold_of(tid as u32, anchor as u64),
+                cell as usize,
+            )),
+        })
     }
 }
 
@@ -498,6 +596,14 @@ fn tag_valid(r: &Record, tag: &[u8]) -> Result<bool> {
         Err(rust_htslib::errors::Error::BamAuxTagNotFound) => Ok(false),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Per-thread state of the rewriting pass.
+struct TagWorker<'a, 'r> {
+    tile: ReferenceTile<'a>,
+    annotator: Option<Annotator<'r>>,
+    /// Records, BI tags added, BD tags added.
+    counts: [u64; 3],
 }
 
 fn add_tags(
@@ -567,6 +673,29 @@ pub fn calibrate_bam(
     output: &Path,
     config: &CalibrationConfig,
 ) -> Result<CalibrationSummary> {
+    calibrate_bam_with(reference, bam_path, output, config, &BamIo::default(), None)
+}
+
+/// Alignment-quality annotation applied to every record in the same pass that
+/// adds BI/BD, so that preparing a BAM in several steps writes only one
+/// working copy.
+pub struct FusedPass<'a, 'r> {
+    /// Called once the BI/BD tables are estimated and rewriting begins.
+    pub on_rewrite: &'a (dyn Fn() + Sync),
+    /// Adds the alignment tags and receives their summary.
+    pub annotator: &'a mut Annotator<'r>,
+}
+
+/// [`calibrate_bam`] with BGZF threads, estimation on `io.threads` workers,
+/// and optionally a further per-record step in the same rewriting pass.
+pub fn calibrate_bam_with(
+    reference: &Path,
+    bam_path: &Path,
+    output: &Path,
+    config: &CalibrationConfig,
+    io: &BamIo,
+    mut fused: Option<FusedPass<'_, '_>>,
+) -> Result<CalibrationSummary> {
     validate_config(config)?;
     if bam_path == output {
         bail!("input and output BAM paths must differ");
@@ -575,7 +704,6 @@ pub fn calibrate_bam(
     if !fai.is_file() {
         bail!("indel calibration requires FASTA index {}", fai.display());
     }
-    let fa = faidx::Reader::from_path(reference).context("opening indexed FASTA")?;
     let reader = bam::IndexedReader::from_path(bam_path)
         .context("indel calibration requires an indexed BAM")?;
     let header = reader.header().clone();
@@ -604,7 +732,7 @@ pub fn calibrate_bam(
         bail!("BAM has a reference with zero or unknown length");
     }
     let (ins, del, excluded_high_alt_loci, excluded_depth_loci, training_loci) =
-        estimate(&fa, bam_path, &targets, config)?;
+        estimate(reference, bam_path, &targets, config, io.threads)?;
     if training_loci == 0 {
         bail!("no usable reference observations for indel calibration");
     }
@@ -623,33 +751,59 @@ pub fn calibrate_bam(
         config.min_mapq, config.max_depth, config.min_alt_count, config.min_alt_fraction,
         config.prior_error_rate, config.prior_observations, config.max_phred, config.context
     ).as_bytes());
-    let mut writer = bam::Writer::from_path(output, &out_header, bam::Format::Bam)
-        .with_context(|| format!("creating {}", output.display()))?;
-    let mut reference_tile = ReferenceTile::new(&fa, &targets);
-    let (mut records_written, mut bi_added, mut bd_added) = (0, 0, 0);
+    if let Some(fused) = &fused {
+        out_header.push_comment(alignment_prep::HEADER_COMMENT);
+        (fused.on_rewrite)();
+    }
+    let mut writer = io.writer(output, &out_header)?;
     // IndexedReader is positioned for random access, so use a fresh sequential
     // reader to guarantee that unmapped and trailing records are retained.
-    let mut sequential = bam::Reader::from_path(bam_path)?;
-    for record in sequential.records() {
-        let mut record = record?;
-        let (i, d) = add_tags(
-            &mut record,
-            &mut reference_tile,
-            &insertion_tables,
-            &deletion_tables,
-        )?;
-        writer.write(&record)?;
-        records_written += 1;
-        bi_added += u64::from(i);
-        bd_added += u64::from(d);
-    }
+    let mut sequential = io.reader(bam_path)?;
+    let template = fused.as_ref().map(|f| &*f.annotator);
+    let parts = bam_io::rewrite(
+        &mut sequential,
+        &mut writer,
+        io.threads,
+        || {
+            Ok(TagWorker {
+                tile: ReferenceTile::new(reference, &targets)?,
+                annotator: template.map(Annotator::fork),
+                counts: [0; 3],
+            })
+        },
+        |worker, record| {
+            let (i, d) = add_tags(
+                record,
+                &mut worker.tile,
+                &insertion_tables,
+                &deletion_tables,
+            )?;
+            worker.counts[0] += 1;
+            worker.counts[1] += u64::from(i);
+            worker.counts[2] += u64::from(d);
+            if let Some(annotator) = &mut worker.annotator {
+                annotator.annotate(record)?;
+            }
+            Ok(())
+        },
+        |worker| (worker.counts, worker.annotator),
+    )?;
     drop(writer);
+    let (mut records_written, mut bi_added, mut bd_added) = (0, 0, 0);
+    for (counts, annotator) in parts {
+        records_written += counts[0];
+        bi_added += counts[1];
+        bd_added += counts[2];
+        if let (Some(fused), Some(part)) = (&mut fused, annotator) {
+            fused.annotator.absorb(part);
+        }
+    }
     let index_type = if targets.iter().any(|(_, len)| *len >= 1 << 29) {
         bam::index::Type::Csi(14)
     } else {
         bam::index::Type::Bai
     };
-    bam::index::build(output, None, index_type, 1).context("indexing calibrated BAM")?;
+    io.index(output, index_type)?;
     let output_index = PathBuf::from(format!(
         "{}{}",
         output.display(),
@@ -696,22 +850,6 @@ mod tests {
     }
 
     #[test]
-    fn sparse_data_stays_conservative() {
-        let config = CalibrationConfig::default();
-        let empty = phred_table(&[Counts::default(); BINS], &config);
-        assert!(empty.iter().all(|b| b.phred <= 20));
-        let mut counts = [Counts::default(); BINS];
-        counts[0] = Counts {
-            observations: 1_000_000,
-            indels: 50,
-        };
-        let estimated = phred_table(&counts, &config);
-        assert!(estimated[0].phred <= config.max_phred);
-        assert!(estimated[0].phred > empty[0].phred);
-        assert!(estimated[1].phred < estimated[0].phred);
-    }
-
-    #[test]
     fn base_identity_splits_cells_and_leaves_one_fold_out() {
         assert_eq!(context_base(b"ACGT", 0, 1), Some(2));
         assert_eq!(context_base(b"ACNT", 0, 1), None);
@@ -746,7 +884,23 @@ mod tests {
     }
 
     #[test]
-    fn bam_round_trip_preserves_tags_and_writes_index() -> Result<()> {
+    fn sparse_data_stays_conservative() {
+        let config = CalibrationConfig::default();
+        let empty = phred_table(&[Counts::default(); BINS], &config);
+        assert!(empty.iter().all(|b| b.phred <= 20));
+        let mut counts = [Counts::default(); BINS];
+        counts[0] = Counts {
+            observations: 1_000_000,
+            indels: 50,
+        };
+        let estimated = phred_table(&counts, &config);
+        assert!(estimated[0].phred <= config.max_phred);
+        assert!(estimated[0].phred > empty[0].phred);
+        assert!(estimated[1].phred < estimated[0].phred);
+    }
+
+    /// Four reads on an 80 bp reference: one clean, three with a 1 bp insertion.
+    fn fixture() -> Result<(PathBuf, PathBuf, PathBuf)> {
         let suffix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let dir = std::env::temp_dir().join(format!(
             "minorcall-calibration-{}-{suffix}",
@@ -755,7 +909,6 @@ mod tests {
         fs::create_dir_all(&dir)?;
         let reference = dir.join("ref.fa");
         let bam_path = dir.join("reads.bam");
-        let output = dir.join("calibrated.bam");
         let seq = b"ACGT".repeat(20);
         fs::write(&reference, [b">chr1\n".as_slice(), &seq, b"\n"].concat())?;
         fs::write(
@@ -808,6 +961,13 @@ mod tests {
         }
         drop(writer);
         bam::index::build(&bam_path, None, bam::index::Type::Bai, 1)?;
+        Ok((dir, reference, bam_path))
+    }
+
+    #[test]
+    fn bam_round_trip_preserves_tags_and_writes_index() -> Result<()> {
+        let (dir, reference, bam_path) = fixture()?;
+        let output = dir.join("calibrated.bam");
         let summary = calibrate_bam(
             &reference,
             &bam_path,
@@ -832,6 +992,165 @@ mod tests {
             if i == 0 {
                 assert!(matches!(r.aux(b"BI")?, Aux::String("????????????????????")));
             }
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// Reads tiled along a 9 kb contig (several estimation tasks), a few of
+    /// them with a deletion, so that tasks and threads actually matter.
+    fn tiled_fixture() -> Result<(PathBuf, PathBuf, PathBuf)> {
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall-calibration-tiled-{}-{suffix}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let reference = dir.join("ref.fa");
+        let bam_path = dir.join("reads.bam");
+        let seq: Vec<u8> = (0..9_000usize)
+            .map(|i| b"ACGTTGCAAC"[(i * 7 + i / 13) % 10])
+            .collect();
+        fs::write(&reference, [b">chr1\n".as_slice(), &seq, b"\n"].concat())?;
+        fs::write(
+            format!("{}.fai", reference.display()),
+            "chr1\t9000\t6\t9000\t9001\n",
+        )?;
+        let mut header = bam::Header::new();
+        header.push_record(
+            HeaderRecord::new(b"HD")
+                .push_tag(b"VN", "1.6")
+                .push_tag(b"SO", "coordinate"),
+        );
+        header.push_record(
+            HeaderRecord::new(b"SQ")
+                .push_tag(b"SN", "chr1")
+                .push_tag(b"LN", 9000),
+        );
+        let mut writer = bam::Writer::from_path(&bam_path, &header, bam::Format::Bam)?;
+        for i in 0..350usize {
+            let start = i * 25;
+            let mut r = Record::new();
+            let name = format!("read{i}");
+            if i % 7 == 3 {
+                let read_seq = [&seq[start..start + 20], &seq[start + 22..start + 52]].concat();
+                r.set(
+                    name.as_bytes(),
+                    Some(&CigarString(vec![
+                        Cigar::Match(20),
+                        Cigar::Del(2),
+                        Cigar::Match(30),
+                    ])),
+                    &read_seq,
+                    &[30; 50],
+                );
+            } else {
+                r.set(
+                    name.as_bytes(),
+                    Some(&CigarString(vec![Cigar::Match(50)])),
+                    &seq[start..start + 50],
+                    &[30; 50],
+                );
+            }
+            r.set_tid(0);
+            r.set_pos(start as i64);
+            r.set_mapq(60);
+            writer.write(&r)?;
+        }
+        drop(writer);
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1)?;
+        Ok((dir, reference, bam_path))
+    }
+
+    fn tags(path: &Path) -> Result<Vec<Vec<Option<String>>>> {
+        let mut reader = bam::Reader::from_path(path)?;
+        reader
+            .records()
+            .map(|r| {
+                let r = r?;
+                Ok([&b"BI"[..], b"BD", b"lb", b"ai", b"ad"]
+                    .iter()
+                    .map(|tag| match r.aux(tag) {
+                        Ok(Aux::String(s)) => Some(s.to_owned()),
+                        _ => None,
+                    })
+                    .collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn estimate_does_not_depend_on_thread_count() -> Result<()> {
+        let (dir, reference, bam_path) = tiled_fixture()?;
+        let targets = vec![("chr1".to_owned(), 9_000usize)];
+        let config = CalibrationConfig::default();
+        let single = estimate(&reference, &bam_path, &targets, &config, 1)?;
+        let parallel = estimate(&reference, &bam_path, &targets, &config, 4)?;
+        assert!(single.4 > 1_000, "loci {}", single.4);
+        assert_eq!(single.2, parallel.2);
+        assert_eq!(single.3, parallel.3);
+        assert_eq!(single.4, parallel.4);
+        for fold in 0..crate::error_model::FOLDS {
+            for cell in 0..CELLS {
+                for (a, b) in [(&single.0, &parallel.0), (&single.1, &parallel.1)] {
+                    assert_eq!(a[fold][cell].observations, b[fold][cell].observations);
+                    assert_eq!(a[fold][cell].indels, b[fold][cell].indels);
+                }
+            }
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fused_pass_matches_calibrating_then_annotating() -> Result<()> {
+        use crate::alignment_prep::{annotate_bam, AlignmentPrepConfig, Annotator};
+        let (dir, reference, bam_path) = tiled_fixture()?;
+        let config = CalibrationConfig::default();
+        let prep = AlignmentPrepConfig {
+            redo: false,
+            include_lb: true,
+            max_event: 16,
+        };
+        let calibrated = dir.join("calibrated.bam");
+        let two_step = dir.join("two_step.bam");
+        let first = calibrate_bam(&reference, &bam_path, &calibrated, &config)?;
+        let second = annotate_bam(&reference, &calibrated, &two_step, &prep)?;
+        let (_, sequences) = crate::read_fasta(&reference)?;
+        for threads in [1, 3] {
+            let fused_bam = dir.join(format!("fused{threads}.bam"));
+            let header = bam::Reader::from_path(&bam_path)?.header().clone();
+            let mut annotator = Annotator::new(&sequences, header, &prep)?;
+            let fused_first = calibrate_bam_with(
+                &reference,
+                &bam_path,
+                &fused_bam,
+                &config,
+                &BamIo {
+                    threads,
+                    fast_compression: true,
+                },
+                Some(FusedPass {
+                    on_rewrite: &|| (),
+                    annotator: &mut annotator,
+                }),
+            )?;
+            let fused_second = annotator.finish(&fused_bam);
+            assert_eq!(first.bi_added, fused_first.bi_added);
+            assert_eq!(first.bd_added, fused_first.bd_added);
+            assert_eq!(first.records_written, fused_first.records_written);
+            assert_eq!(first.training_loci, fused_first.training_loci);
+            assert_eq!(second.ai_added, fused_second.ai_added);
+            assert_eq!(second.ad_added, fused_second.ad_added);
+            assert_eq!(second.lb_added, fused_second.lb_added);
+            assert_eq!(second.records_written, fused_second.records_written);
+            assert_eq!(
+                second.unsupported_indel_records,
+                fused_second.unsupported_indel_records
+            );
+            assert!(second.ad_added > 0 && second.lb_added > 0);
+            assert_eq!(tags(&two_step)?, tags(&fused_bam)?);
+            assert!(fused_first.output_index.exists());
         }
         fs::remove_dir_all(dir)?;
         Ok(())

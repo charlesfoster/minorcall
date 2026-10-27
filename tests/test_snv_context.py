@@ -91,7 +91,7 @@ class SnvContextModel(unittest.TestCase):
             directory = pathlib.Path(name)
             _write_fixture(directory)
             calibrated, audit = self.call(directory, "calibrated")
-            self.assertIsNone(audit["snv_context_model"])
+            self.assertNotIn("snv_context_model", audit)
             # One error rate per quality hides the motif: its noise looks real.
             self.assertIn(MOTIF_SITE, calibrated)
             self.assertIn(PLAIN_SITE, calibrated)

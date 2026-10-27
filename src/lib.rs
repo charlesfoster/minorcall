@@ -12,9 +12,12 @@
 
 pub mod alignment_prep;
 pub mod alignment_quality;
+pub mod artifact;
+pub mod bam_io;
 pub mod calibration;
 mod error_model;
 pub mod indel;
+mod read_identity;
 pub mod report;
 mod snv_model;
 pub mod stats;
@@ -23,12 +26,14 @@ pub use error_model::{ContextSummary, FactorSummary};
 pub use snv_model::{SnvCalibrationSummary, SnvErrorModel};
 
 use anyhow::{anyhow, bail, Context, Result};
+use bam_io::BamIo;
 use error_model::ErrorModel;
+use read_identity::{molecule_key, read_key, KeyMap, SiteMolecules};
 use rust_htslib::bam::pileup::{Indel, Pileup};
 use rust_htslib::bam::record::{Aux, Cigar, Record};
 use rust_htslib::{bam, bam::Read, bcf, bcf::Read as BcfRead};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{btree_map, hash_map, BTreeMap, HashMap};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -155,6 +160,8 @@ pub struct CallerConfig {
     /// With `snv_calibration`, also model sequence context, cycle, strand and
     /// site-to-site variation (see the `error_model` module).
     pub context_model: bool,
+    /// Strand test, independent-support, read-position and amplicon evidence.
+    pub artifact: artifact::ArtifactConfig,
 }
 
 impl Default for CallerConfig {
@@ -183,6 +190,7 @@ impl Default for CallerConfig {
             indel_calibration_max_phred: calibration::CalibrationConfig::default().max_phred,
             snv_calibration: true,
             context_model: false,
+            artifact: artifact::ArtifactConfig::default(),
         }
     }
 }
@@ -244,7 +252,15 @@ pub struct CallSummary {
     /// Events that repeatedly appeared only in unscored molecules.
     pub abstained_indel_events: Vec<AbstainedIndelEvent>,
     pub abstained_indel_events_omitted: u64,
+    /// Alleles carrying each artefact filter, and those it alone filtered.
+    pub artifact_filtered: BTreeMap<String, u64>,
+    pub artifact_sole_filter: BTreeMap<String, u64>,
+    /// Alleles whose artefact evidence was computed (statistically significant).
+    pub artifact_assessed_alleles: u64,
+    pub amplicons_loaded: u64,
+    pub amplicon_unpaired_primers: u64,
     pub snv_calibration: Option<snv_model::SnvCalibrationSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub snv_context_model: Option<ContextSummary>,
     pub auto_indel_calibration: Option<calibration::CalibrationSummary>,
     pub auto_alignment_preparation: Option<alignment_prep::AlignmentPrepSummary>,
@@ -279,6 +295,13 @@ impl CallSummary {
         self.cigar_only_indel_alleles += other.cigar_only_indel_alleles;
         self.cigar_only_review_alleles += other.cigar_only_review_alleles;
         self.abstained_indel_events_omitted += other.abstained_indel_events_omitted;
+        self.artifact_assessed_alleles += other.artifact_assessed_alleles;
+        for (name, count) in &other.artifact_filtered {
+            *self.artifact_filtered.entry(name.clone()).or_default() += count;
+        }
+        for (name, count) in &other.artifact_sole_filter {
+            *self.artifact_sole_filter.entry(name.clone()).or_default() += count;
+        }
         for event in &other.abstained_indel_events {
             if self.abstained_indel_events.len() < MAX_ABSTAINED_EVENTS {
                 self.abstained_indel_events.push(event.clone());
@@ -289,7 +312,7 @@ impl CallSummary {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Observation {
     base: u8,
     bq: u8,
@@ -300,6 +323,7 @@ struct Observation {
     cycle: u16,
     /// Read 2 of a pair.
     second: bool,
+    evidence: artifact::ReadEvidence,
 }
 
 impl Observation {
@@ -316,7 +340,12 @@ impl Observation {
     /// Probability that this read shows an alternate through the given base-call
     /// error `base` or through mapping or alignment error.
     fn error_probability_with(&self, base: f64) -> f64 {
-        1.0 - (1.0 - base) * (1.0 - self.other_error())
+        let mapping = if self.mq == 0 {
+            0.5
+        } else {
+            phred_error(self.mq)
+        };
+        1.0 - (1.0 - base) * (1.0 - mapping) * (1.0 - self.alignment_error)
     }
 
     fn error_probability(&self) -> f64 {
@@ -340,43 +369,49 @@ impl Observation {
 }
 
 fn phred_error(q: u8) -> f64 {
-    10f64.powf(-(q as f64) / 10.0)
+    static TABLE: std::sync::OnceLock<[f64; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|q| 10f64.powf(-(q as f64) / 10.0)))[q as usize]
 }
 
-#[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
-struct ReadKey {
-    qname: Vec<u8>,
-    pos: i64,
-    flags: u16,
-    tid: i32,
-    cigar: String,
+/// Marks a base with no usable alignment-quality estimate.
+const NO_ALIGNMENT_ERROR: u16 = u16::MAX;
+
+/// What the pileup loop needs to remember about one read: the per-base
+/// alignment-error estimate, held as two quality bytes per base (16 times
+/// smaller than one `f64` plus a tag), and the molecule the read belongs to.
+struct CachedAlignment {
+    errors: Box<[u16]>,
+    molecule: u32,
 }
-#[derive(Clone, Hash, PartialEq, Eq)]
-struct MoleculeKey {
-    qname: Vec<u8>,
-    read_group: Option<Vec<u8>>,
-    unpaired_start: Option<i64>,
-}
-impl ReadKey {
-    fn from_record(r: &Record) -> Self {
-        Self {
-            qname: r.qname().to_vec(),
-            pos: r.pos(),
-            flags: r.flags(),
-            tid: r.tid(),
-            cigar: r.cigar().to_string(),
+
+impl CachedAlignment {
+    /// Alignment error at read offset `qpos`, `None` if it is missing.
+    fn error_at(&self, qpos: usize, mode: AlignmentMode) -> Option<f64> {
+        let code = *self.errors.get(qpos)?;
+        if code == NO_ALIGNMENT_ERROR {
+            return None;
         }
+        Some(match mode {
+            AlignmentMode::LofreqLb => phred_error(code as u8),
+            AlignmentMode::HtslibBaq => {
+                let pb = phred_error((code >> 8) as u8);
+                let pj = phred_error(code as u8);
+                if pb >= 1.0 {
+                    0.0
+                } else {
+                    ((pj - pb) / (1.0 - pb)).clamp(0.0, 1.0)
+                }
+            }
+        })
     }
 }
 
-struct CachedAlignment {
-    errors: Vec<Option<f64>>,
-    end: u64,
-}
 #[derive(Default)]
 struct AlignmentCache {
-    by_read: HashMap<ReadKey, CachedAlignment>,
-    by_end: BTreeMap<u64, Vec<ReadKey>>,
+    by_read: KeyMap<CachedAlignment>,
+    by_end: BTreeMap<u64, Vec<u128>>,
+    molecules: KeyMap<u32>,
+    scratch: Vec<u8>,
 }
 impl AlignmentCache {
     fn expire(&mut self, pos: u64) {
@@ -391,26 +426,34 @@ impl AlignmentCache {
             }
         }
     }
-    fn error(
+    /// The cached alignment of `r`, estimated on first sight.
+    fn get(
         &mut self,
         r: &Record,
-        qpos: usize,
         reference: &CString,
         reference_len: usize,
         mode: AlignmentMode,
-    ) -> Result<Option<f64>> {
-        let key = ReadKey::from_record(r);
-        if !self.by_read.contains_key(&key) {
-            let errors = alignment_errors(r, reference, reference_len, mode)?;
-            let end = r.cigar().end_pos().max(r.pos()) as u64;
-            self.by_end.entry(end).or_default().push(key.clone());
-            self.by_read
-                .insert(key.clone(), CachedAlignment { errors, end });
+    ) -> Result<&CachedAlignment> {
+        let key = read_key(&mut self.scratch, r);
+        match self.by_read.entry(key) {
+            hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+            hash_map::Entry::Vacant(slot) => {
+                let errors = alignment_errors(r, reference, reference_len, mode)?;
+                let end = r.cigar().end_pos().max(r.pos()) as u64;
+                let next_id = self.molecules.len() as u32;
+                let molecule = *self
+                    .molecules
+                    .entry(molecule_key(&mut self.scratch, r))
+                    .or_insert(next_id);
+                match self.by_end.entry(end) {
+                    btree_map::Entry::Occupied(mut o) => o.get_mut().push(key),
+                    btree_map::Entry::Vacant(v) => {
+                        v.insert(vec![key]);
+                    }
+                }
+                Ok(slot.insert(CachedAlignment { errors, molecule }))
+            }
         }
-        Ok(self.by_read.get(&key).and_then(|x| {
-            debug_assert!(x.end >= r.pos() as u64);
-            x.errors.get(qpos).copied().flatten()
-        }))
     }
 }
 
@@ -419,26 +462,27 @@ fn alignment_errors(
     reference: &CString,
     reference_len: usize,
     mode: AlignmentMode,
-) -> Result<Vec<Option<f64>>> {
+) -> Result<Box<[u16]>> {
+    let missing = || Ok(vec![NO_ALIGNMENT_ERROR; r.seq_len()].into_boxed_slice());
     match mode {
         AlignmentMode::LofreqLb => {
             let Aux::String(s) = (match r.aux(b"lb") {
                 Ok(x) => x,
-                Err(_) => return Ok(vec![None; r.seq_len()]),
+                Err(_) => return missing(),
             }) else {
-                return Ok(vec![None; r.seq_len()]);
+                return missing();
             };
             let bytes = s.as_bytes();
             if bytes.len() != r.seq_len() {
-                return Ok(vec![None; r.seq_len()]);
+                return missing();
             }
             Ok(bytes
                 .iter()
                 .map(|&b| {
                     if !(33..=126).contains(&b) {
-                        None
+                        NO_ALIGNMENT_ERROR
                     } else {
-                        Some(phred_error(b - 33))
+                        (b - 33) as u16
                     }
                 })
                 .collect())
@@ -456,35 +500,28 @@ fn alignment_errors(
                 )
             };
             if rc != 0 && rc != -3 {
-                return Ok(vec![None; r.seq_len()]);
+                return missing();
             }
             let Aux::String(s) = (match copy.aux(b"BQ") {
                 Ok(x) => x,
-                Err(_) => return Ok(vec![None; r.seq_len()]),
+                Err(_) => return missing(),
             }) else {
-                return Ok(vec![None; r.seq_len()]);
+                return missing();
             };
             let offsets = s.as_bytes();
             let qualities = copy.qual();
             if offsets.len() != r.seq_len() || qualities.len() != r.seq_len() {
-                return Ok(vec![None; r.seq_len()]);
+                return missing();
             }
             Ok(offsets
                 .iter()
                 .zip(qualities)
                 .map(|(&offset, &raw_q)| {
                     if raw_q == 255 || offset < 64 {
-                        return None;
+                        return NO_ALIGNMENT_ERROR;
                     }
                     let adjusted = raw_q.saturating_sub(offset - 64);
-                    let pb = phred_error(raw_q);
-                    let pj = phred_error(adjusted);
-                    let pa = if pb >= 1.0 {
-                        0.0
-                    } else {
-                        ((pj - pb) / (1.0 - pb)).clamp(0.0, 1.0)
-                    };
-                    Some(pa)
+                    (raw_q as u16) << 8 | adjusted as u16
                 })
                 .collect())
         }
@@ -675,6 +712,36 @@ fn write_header(
     writeln!(out, "##minorcall_strand_alpha={}", cfg.strand_alpha)?;
     writeln!(
         out,
+        "##minorcall_strand_test={}",
+        cfg.artifact.strand_test.name()
+    )?;
+    if cfg.artifact.strand_test != artifact::StrandTest::Fisher {
+        writeln!(out, "##minorcall_sor_max={}", cfg.artifact.sor_max)?;
+    }
+    let art = &cfg.artifact;
+    if art.independence_filter {
+        writeln!(
+            out,
+            "##minorcall_independence_alpha={}",
+            art.independence_alpha
+        )?;
+    }
+    if art.position_filter {
+        writeln!(out, "##minorcall_position_alpha={}", art.position_alpha)?;
+        writeln!(out, "##minorcall_position_ratio={}", art.position_ratio)?;
+    }
+    if art.amplicon_filter {
+        writeln!(out, "##minorcall_amplicon_alpha={}", art.amplicon_alpha)?;
+        writeln!(out, "##minorcall_amplicon_ratio={}", art.amplicon_ratio)?;
+        writeln!(
+            out,
+            "##minorcall_amplicon_min_molecules={}",
+            art.amplicon_min_molecules
+        )?;
+        writeln!(out, "##minorcall_amplicon_max_af={}", art.amplicon_max_af)?;
+    }
+    writeln!(
+        out,
         "##minorcall_overlap_policy=collapse_agreeing_mates_discard_discordant"
     )?;
     for id in order {
@@ -771,7 +838,7 @@ fn write_header(
             "Per-alternate filters joined with ampersands; PASS means all tests passed",
         ),
     ];
-    for (id, number, typ, description) in infos {
+    for (id, number, typ, description) in infos.iter().chain(artifact::INFO_HEADER) {
         writeln!(
             out,
             "##INFO=<ID={id},Number={number},Type={typ},Description=\"{description}\">"
@@ -813,7 +880,7 @@ fn write_header(
         ),
         (
             "STRAND_BIAS",
-            "Two-sided Fisher strand-bias p-value is below strand alpha",
+            "Strand imbalance: two-sided Fisher p-value below strand alpha and, unless the strand test is fisher, SOR above sor_max",
         ),
         (
             "STAT_UNRESOLVED",
@@ -823,7 +890,7 @@ fn write_header(
         ("NO_ALIGNMENT_QUALITY", "Supported only by events beyond the ai/ad limit, scored from CIGAR, BI/BD and MAPQ without alignment quality"),
         ("ALIGNMENT_AMBIGUITY", "Equivalent normalized indel appears at multiple raw alignment anchors"),
     ];
-    for (id, description) in filters {
+    for (id, description) in filters.iter().chain(artifact::FILTER_HEADER) {
         writeln!(out, "##FILTER=<ID={id},Description=\"{description}\">")?;
     }
     writeln!(
@@ -893,8 +960,14 @@ impl Drop for TemporaryWorkspace {
     }
 }
 
-fn missing_indel_tags(bam_path: &Path, min_mapq: u8, exclude_duplicates: bool) -> Result<bool> {
-    let mut reader = bam::Reader::from_path(bam_path)
+fn missing_indel_tags(
+    bam_path: &Path,
+    min_mapq: u8,
+    exclude_duplicates: bool,
+    io: &BamIo,
+) -> Result<bool> {
+    let mut reader = io
+        .reader(bam_path)
         .with_context(|| format!("opening {} to inspect BI/BD", bam_path.display()))?;
     for record in reader.records() {
         let record = record?;
@@ -1041,7 +1114,19 @@ pub fn call_to_vcf_with_progress(
         .map(|p| Intervals::read(p, &reference))
         .transpose()?
         .unwrap_or_default();
-    let mut summary = CallSummary::default();
+    cfg.artifact.validate()?;
+    let amplicons = cfg
+        .artifact
+        .amplicons
+        .as_deref()
+        .map(|p| artifact::Amplicons::read(p, &reference))
+        .transpose()?
+        .unwrap_or_default();
+    let mut summary = CallSummary {
+        amplicons_loaded: amplicons.len() as u64,
+        amplicon_unpaired_primers: amplicons.unpaired_primers as u64,
+        ..Default::default()
+    };
     for id in &order {
         for (pos, &base) in reference[id].iter().enumerate() {
             let pos = pos as u64;
@@ -1062,58 +1147,105 @@ pub fn call_to_vcf_with_progress(
         .ok_or_else(|| anyhow!("too many tests"))?;
     let mut calibration_workspace = None;
     let mut effective_bam_path = bam_path.to_path_buf();
-    if cfg.call_indels
+    // Whole-file passes decompress on the worker threads; working copies are
+    // deleted after the run, so they are written with fast compression.
+    let scan_io = BamIo {
+        threads: cfg.threads,
+        fast_compression: false,
+    };
+    let temp_io = BamIo {
+        threads: cfg.threads,
+        fast_compression: true,
+    };
+    let need_indel_quality = cfg.call_indels
         && cfg.auto_indelqual
-        && missing_indel_tags(bam_path, cfg.min_mapq, cfg.exclude_duplicates)?
-    {
+        && missing_indel_tags(bam_path, cfg.min_mapq, cfg.exclude_duplicates, &scan_io)?;
+    // BI/BD tags do not affect which alignment tags are missing, so this can be
+    // decided on the input even when BI/BD are about to be added.
+    let need_alignment_quality = cfg.auto_alnqual
+        && (cfg.call_indels || cfg.alignment_mode == AlignmentMode::LofreqLb)
+        && alignment_prep::bam_has_missing_tags_with(
+            bam_path,
+            cfg.alignment_mode == AlignmentMode::LofreqLb,
+            cfg.max_aligned_event,
+            &scan_io,
+        )?;
+    let calibration_config = calibration::CalibrationConfig {
+        min_mapq: cfg.min_mapq,
+        max_depth: cfg.max_depth as u32,
+        max_phred: cfg.indel_calibration_max_phred,
+        context: cfg.context_model,
+        ..Default::default()
+    };
+    let prep_config = alignment_prep::AlignmentPrepConfig {
+        redo: false,
+        include_lb: cfg.alignment_mode == AlignmentMode::LofreqLb,
+        max_event: cfg.max_aligned_event,
+    };
+    if need_indel_quality {
         if let Some(report) = progress {
             report(ProgressEvent::stage(Stage::CalibratingIndelQualities));
         }
         let workspace = TemporaryWorkspace::create()?;
         let staged_reference = workspace.stage_reference(&order, &reference)?;
-        let calibrated_bam = workspace.0.join("calibrated.bam");
-        let mut calibration = calibration::calibrate_bam(
-            &staged_reference,
-            bam_path,
-            &calibrated_bam,
-            &calibration::CalibrationConfig {
-                min_mapq: cfg.min_mapq,
-                max_depth: cfg.max_depth as u32,
-                max_phred: cfg.indel_calibration_max_phred,
-                context: cfg.context_model,
-                ..Default::default()
-            },
-        )?;
-        calibration.temporary_output_removed = true;
-        summary.auto_indel_calibration = Some(calibration);
-        effective_bam_path = calibrated_bam;
+        if need_alignment_quality {
+            // One rewriting pass adds BI/BD and the alignment-quality tags,
+            // so only a single working BAM is written.
+            let aligned_bam = workspace.0.join("aligned.bam");
+            let header = bam::Reader::from_path(bam_path)
+                .with_context(|| format!("opening {}", bam_path.display()))?
+                .header()
+                .clone();
+            let mut annotator = alignment_prep::Annotator::new(&reference, header, &prep_config)?;
+            let start_aligning = || {
+                if let Some(report) = progress {
+                    report(ProgressEvent::stage(Stage::AligningReads));
+                }
+            };
+            let mut calibration = calibration::calibrate_bam_with(
+                &staged_reference,
+                bam_path,
+                &aligned_bam,
+                &calibration_config,
+                &temp_io,
+                Some(calibration::FusedPass {
+                    on_rewrite: &start_aligning,
+                    annotator: &mut annotator,
+                }),
+            )?;
+            calibration.temporary_output_removed = true;
+            summary.auto_indel_calibration = Some(calibration);
+            let mut preparation = annotator.finish(&aligned_bam);
+            preparation.temporary_output_removed = true;
+            summary.auto_alignment_preparation = Some(preparation);
+            effective_bam_path = aligned_bam;
+        } else {
+            let calibrated_bam = workspace.0.join("calibrated.bam");
+            let mut calibration = calibration::calibrate_bam_with(
+                &staged_reference,
+                bam_path,
+                &calibrated_bam,
+                &calibration_config,
+                &temp_io,
+                None,
+            )?;
+            calibration.temporary_output_removed = true;
+            summary.auto_indel_calibration = Some(calibration);
+            effective_bam_path = calibrated_bam;
+        }
         calibration_workspace = Some(workspace);
-    }
-    if cfg.auto_alnqual
-        && (cfg.call_indels || cfg.alignment_mode == AlignmentMode::LofreqLb)
-        && alignment_prep::bam_has_missing_tags(
-            &effective_bam_path,
-            cfg.alignment_mode == AlignmentMode::LofreqLb,
-            cfg.max_aligned_event,
-        )?
-    {
+    } else if need_alignment_quality {
         if let Some(report) = progress {
             report(ProgressEvent::stage(Stage::AligningReads));
         }
-        let workspace = match calibration_workspace.take() {
-            Some(existing) => existing,
-            None => TemporaryWorkspace::create()?,
-        };
+        let workspace = TemporaryWorkspace::create()?;
         let aligned_bam = workspace.0.join("aligned.bam");
-        let mut preparation = alignment_prep::annotate_bam(
+        let mut preparation = alignment_prep::annotate_bam_with(
             reference_path,
-            &effective_bam_path,
+            bam_path,
             &aligned_bam,
-            &alignment_prep::AlignmentPrepConfig {
-                redo: false,
-                include_lb: cfg.alignment_mode == AlignmentMode::LofreqLb,
-                max_event: cfg.max_aligned_event,
-            },
+            &prep_config,
+            &temp_io,
         )?;
         preparation.temporary_output_removed = true;
         summary.auto_alignment_preparation = Some(preparation);
@@ -1226,6 +1358,7 @@ pub fn call_to_vcf_with_progress(
             let chunks = &chunks;
             let targets = targets.as_ref();
             let primers = &primers;
+            let amplicons = &amplicons;
             let snv_model = &snv_model;
             scope.spawn(move || {
                 let mut reader = match bam::IndexedReader::from_path(bam_path) {
@@ -1245,6 +1378,7 @@ pub fn call_to_vcf_with_progress(
                         chunks[index],
                         targets,
                         primers,
+                        amplicons,
                         cfg,
                         ntests,
                         snv_model,
@@ -1354,11 +1488,39 @@ struct Chunk<'a> {
     end: u64,
 }
 
+/// Exclusive end of the pileup range a chunk must scan for indel anchors.
+///
+/// An indel is reported at its left-normalized position, so one anchored at or
+/// beyond `end` can still belong to a chunk ending at `end`. Normalizing an
+/// event of length `L` that starts at interbase `s` left by at least `s - end`
+/// bases needs `ref[i] == ref[i + L]` for every `i` in `[end, s)` for a
+/// deletion, and for every `i` in `[end, s - L)` for an insertion (insertions
+/// up to `L` bases past `end` can shift on their own sequence). So no event of
+/// any length up to `max_indel_len` can reach back into the chunk from beyond
+/// the largest `p_L + L`, where `p_L` is the first `i >= end` with
+/// `ref[i] != ref[i + L]`. The result never exceeds the `max_indel_shift`
+/// window, which bounds every allowed shift.
+fn indel_fetch_end(seq: &[u8], end: u64, cfg: &CallerConfig) -> u64 {
+    let end = end as usize;
+    let limit = end.saturating_add(cfg.max_indel_shift + 1).min(seq.len());
+    let mut reach = end;
+    for length in 1..=cfg.max_indel_len {
+        let mut i = end;
+        while i < limit && i + length < seq.len() && seq[i].eq_ignore_ascii_case(&seq[i + length]) {
+            i += 1;
+        }
+        reach = reach.max(i + length);
+    }
+    reach.min(limit) as u64
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_chunk(
     bam: &mut bam::IndexedReader,
     chunk: Chunk<'_>,
     targets: Option<&Intervals>,
     primers: &Intervals,
+    amplicons: &artifact::Amplicons,
     cfg: &CallerConfig,
     ntests: u64,
     snv_model: &ErrorModel,
@@ -1366,10 +1528,7 @@ fn process_chunk(
     let Chunk { id, seq, tid, .. } = chunk;
     let reference_c = CString::new(seq).context("NUL byte in reference")?;
     let fetch_end = if cfg.call_indels {
-        chunk
-            .end
-            .saturating_add(cfg.max_indel_shift as u64 + 1)
-            .min(seq.len() as u64)
+        indel_fetch_end(seq, chunk.end, cfg)
     } else {
         chunk.end
     };
@@ -1378,6 +1537,9 @@ fn process_chunk(
     let mut pileups = bam.pileup();
     pileups.set_max_depth(cfg.max_depth as u32);
     let mut cache = AlignmentCache::default();
+    let mut sites = SiteMolecules::default();
+    let mut observations: Vec<Observation> = Vec::new();
+    let mut probs: Vec<f64> = Vec::new();
     let mut summary = CallSummary::default();
     let mut out = Vec::new();
     let mut records: Vec<(u64, String, String, String)> = Vec::new();
@@ -1406,6 +1568,7 @@ fn process_chunk(
                 chunk,
                 targets,
                 primers,
+                amplicons,
                 cfg,
                 ntests,
                 &mut summary,
@@ -1421,8 +1584,7 @@ fn process_chunk(
             continue;
         }
         summary.visited_sites += 1;
-        let mut molecules: HashMap<MoleculeKey, Observation> = HashMap::new();
-        let mut conflicts: HashSet<MoleculeKey> = HashSet::new();
+        sites.begin();
         for aln in pileup.alignments() {
             let Some(qpos) = aln.qpos() else {
                 continue;
@@ -1468,64 +1630,46 @@ fn process_chunk(
                 summary.skipped_quality_observations += 1;
                 continue;
             }
-            let Some(alignment_error) =
-                cache.error(&rec, qpos, &reference_c, seq.len(), cfg.alignment_mode)?
-            else {
+            let alignment = cache.get(&rec, &reference_c, seq.len(), cfg.alignment_mode)?;
+            let Some(alignment_error) = alignment.error_at(qpos, cfg.alignment_mode) else {
                 summary.missing_alignment_qualities += 1;
                 summary.skipped_quality_observations += 1;
                 continue;
             };
-            let molecule = MoleculeKey {
-                qname: rec.qname().to_vec(),
-                read_group: match rec.aux(b"RG") {
-                    Ok(Aux::String(group)) => Some(group.as_bytes().to_vec()),
-                    _ => None,
+            let molecule = alignment.molecule;
+            sites.add(
+                molecule,
+                Observation {
+                    base,
+                    bq,
+                    mq: rec.mapq(),
+                    alignment_error,
+                    reverse: rec.is_reverse(),
+                    cycle: (if rec.is_reverse() {
+                        read_seq.len() - 1 - qpos
+                    } else {
+                        qpos
+                    })
+                    .min(u16::MAX as usize) as u16,
+                    second: rec.is_last_in_template(),
+                    evidence: artifact::ReadEvidence::from_record(&rec, qpos),
                 },
-                unpaired_start: if rec.is_paired() {
-                    None
-                } else {
-                    Some(rec.pos())
-                },
-            };
-            if conflicts.contains(&molecule) {
-                continue;
-            }
-            let observation = Observation {
-                base,
-                bq,
-                mq: rec.mapq(),
-                alignment_error,
-                reverse: rec.is_reverse(),
-                cycle: (if rec.is_reverse() {
-                    read_seq.len() - 1 - qpos
-                } else {
-                    qpos
-                })
-                .min(u16::MAX as usize) as u16,
-                second: rec.is_last_in_template(),
-            };
-            if let Some(existing) = molecules.get_mut(&molecule) {
-                if existing.base != observation.base {
-                    molecules.remove(&molecule);
-                    conflicts.insert(molecule);
-                    summary.discordant_overlaps += 1;
-                } else if observation.error_probability() < existing.error_probability() {
-                    *existing = observation;
-                }
-            } else {
-                molecules.insert(molecule, observation);
-            }
+                &mut summary.discordant_overlaps,
+            );
         }
-        if molecules.is_empty() {
+        sites.collect(&mut observations);
+        if observations.is_empty() {
             continue;
         }
-        let observations: Vec<_> = molecules.into_values().collect();
         let depth = observations.len();
         summary.usable_observations += depth as u64;
         let site = snv_model.site(seq, tid, pos);
-        let ref_observations: Vec<_> = observations.iter().filter(|o| o.base == ref_base).collect();
-        let ref_fw = ref_observations.iter().filter(|o| !o.reverse).count();
-        let ref_rv = ref_observations.len() - ref_fw;
+        let ref_count = observations.iter().filter(|o| o.base == ref_base).count();
+        let ref_fw = observations
+            .iter()
+            .filter(|o| o.base == ref_base && !o.reverse)
+            .count();
+        let ref_rv = ref_count - ref_fw;
         // Each ALT gets its own biallelic record so a low-support noise
         // allele cannot filter a valid allele at the same position.
         // OD keeps total DP explicit when other alleles are present.
@@ -1533,20 +1677,27 @@ fn process_chunk(
             .into_iter()
             .filter(|&a| a != ref_base)
         {
-            let support: Vec<_> = observations.iter().filter(|o| o.base == alt).collect();
-            if support.is_empty() {
+            let (mut count, mut forward) = (0usize, 0usize);
+            let (mut sum_bq, mut sum_mq, mut sum_aq) = (0f64, 0f64, 0f64);
+            for o in observations.iter().filter(|o| o.base == alt) {
+                count += 1;
+                forward += !o.reverse as usize;
+                sum_bq += o.bq as f64;
+                sum_mq += o.mq as f64;
+                sum_aq += o.alignment_phred();
+            }
+            if count == 0 {
                 continue;
             }
             summary.candidate_alleles += 1;
-            let count = support.len();
-            let forward = support.iter().filter(|o| !o.reverse).count();
             let reverse = count - forward;
             let alt_index = snv_model::base_index(alt);
-            let (probs, site_scaled) = snv_model.probabilities(&site, &observations, alt_index);
+            let site_scaled = snv_model.probabilities(&site, &observations, alt_index, &mut probs);
             let (p, method) = candidate_test(&probs, count);
             let p = snv_model.widen(p, count, probs.iter().sum(), site_scaled);
             let corrected = (p * ntests as f64).min(1.0);
             let strand_p = stats::fisher_two_sided(ref_fw, ref_rv, forward, reverse);
+            let sor = artifact::strand_odds_ratio(ref_fw, ref_rv, forward, reverse);
             let mut filters = Vec::new();
             if depth < cfg.min_depth {
                 filters.push("LOW_DEPTH");
@@ -1559,28 +1710,52 @@ fn process_chunk(
             } else if corrected > cfg.alpha {
                 filters.push("ERROR_TEST");
             }
-            if strand_p < cfg.strand_alpha {
+            if cfg.artifact.strand_flag(strand_p, sor, cfg.strand_alpha) {
                 filters.push("STRAND_BIAS");
             }
+            let mut artifact_info = format!("SOR={sor:.3}");
+            if is_significant(&filters) {
+                let alt_evidence: Vec<_> = observations
+                    .iter()
+                    .filter(|o| o.base == alt)
+                    .map(|o| &o.evidence)
+                    .collect();
+                let pool: Vec<_> = observations
+                    .iter()
+                    .filter(|o| o.base != alt)
+                    .map(|o| &o.evidence)
+                    .collect();
+                let assessment = artifact::assess(
+                    &cfg.artifact,
+                    amplicons,
+                    id,
+                    pos,
+                    &[alt],
+                    &alt_evidence,
+                    &pool,
+                );
+                filters.extend(assessment.filters(&cfg.artifact));
+                artifact_info.push(';');
+                artifact_info.push_str(&assessment.info(!amplicons.is_empty()));
+                summary.artifact_assessed_alleles += 1;
+            }
+            tally_artifact_filters(&mut summary, &filters);
             if filters.is_empty() {
                 summary.pass_alleles += 1;
             }
-            let avg = |f: fn(&Observation) -> f64| {
-                support.iter().map(|o| f(o)).sum::<f64>() / count as f64
-            };
             filters.sort_unstable();
             let filter = if filters.is_empty() {
                 "PASS".to_owned()
             } else {
                 filters.join(";")
             };
-            let other_depth = depth - ref_observations.len() - count;
+            let other_depth = depth - ref_count - count;
             let allele_fraction = format!("{:.8e}", count as f64 / depth as f64);
             let info = format!(
-                    "DP={depth};AD={},{};OD={other_depth};AF={allele_fraction};PERR={:.8e};PCORR={:.8e};PMETHOD={method};SBP={:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};AS_FILTER={}",
-                    ref_observations.len(), count, p, corrected, strand_p,
-                    avg(|o| o.bq as f64), avg(|o| o.mq as f64),
-                    avg(Observation::alignment_phred),
+                    "DP={depth};AD={},{};OD={other_depth};AF={allele_fraction};PERR={:.8e};PCORR={:.8e};PMETHOD={method};SBP={:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};{artifact_info};AS_FILTER={}",
+                    ref_count, count, p, corrected, strand_p,
+                    sum_bq / count as f64, sum_mq / count as f64,
+                    sum_aq / count as f64,
                     if filter == "PASS" { "PASS".to_owned() } else { filter.replace(';', "&") }
                 );
             if cfg.emit_filtered || filter == "PASS" {
@@ -1589,7 +1764,7 @@ fn process_chunk(
                 (ref_base as char).to_string(),
                 (alt as char).to_string(),
                 format!("{id}\t{}\t.\t{}\t{}\t.\t{filter}\t{info}\tDP:AD:OD:AF\t{depth}:{},{}:{other_depth}:{allele_fraction}",
-                    pos + 1, ref_base as char, alt as char, ref_observations.len(), count),
+                    pos + 1, ref_base as char, alt as char, ref_count, count),
                 ));
             }
         }
@@ -1637,6 +1812,7 @@ fn process_chunk(
                 summary.cigar_only_review_alleles += 1;
             }
         }
+        tally_artifact_filters(&mut summary, &candidate.filters);
         if candidate.filters.contains(&"INDEL_QUALITY_INCOMPLETE") {
             summary.incomplete_indel_alleles += 1;
         }
@@ -1654,6 +1830,35 @@ fn process_chunk(
     Ok((out, summary))
 }
 
+/// True when a candidate's statistical tests all passed, so it is worth the
+/// extra artefact assessment.
+fn is_significant(filters: &[&str]) -> bool {
+    !filters.iter().any(|f| {
+        matches!(
+            *f,
+            "LOW_DEPTH" | "LOW_ALT" | "ERROR_TEST" | "STAT_UNRESOLVED"
+        )
+    })
+}
+
+/// Count artefact-filter hits, and those where it is the allele's only filter.
+fn tally_artifact_filters(summary: &mut CallSummary, filters: &[&'static str]) {
+    for &f in filters {
+        if matches!(
+            f,
+            "STRAND_BIAS" | "LOW_INDEPENDENT_SUPPORT" | "READ_POSITION_BIAS" | "AMPLICON_BIAS"
+        ) {
+            *summary.artifact_filtered.entry(f.to_owned()).or_default() += 1;
+            if filters.len() == 1 {
+                *summary
+                    .artifact_sole_filter
+                    .entry(f.to_owned())
+                    .or_default() += 1;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct IndelMolecule {
     event: Option<indel::Event>,
@@ -1663,6 +1868,7 @@ struct IndelMolecule {
     reverse: bool,
     /// Number of consecutively aligned reference bases after this anchor.
     right_ref_span: usize,
+    evidence: artifact::ReadEvidence,
 }
 
 fn right_reference_span(record: &Record, anchor: u64) -> usize {
@@ -1861,6 +2067,7 @@ struct IndelCandidate {
     /// Unscored molecules that could have supported or contradicted this allele.
     unscored: usize,
     filters: Vec<&'static str>,
+    artifact_info: String,
 }
 
 impl IndelCandidate {
@@ -1875,11 +2082,12 @@ impl IndelCandidate {
             .mean_alignment_q
             .map_or_else(|| ".".to_owned(), |q| format!("{q:.2}"));
         let info = format!(
-            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};MIQ={:.2};MIAQ={};RAWPOS={};VARIANT_TYPE={};UNSCORED={};AS_FILTER={}",
+            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};MIQ={:.2};MIAQ={};RAWPOS={};VARIANT_TYPE={};UNSCORED={};{};AS_FILTER={}",
             self.depth, self.ref_depth, self.count, self.other_depth,
             self.p, self.corrected, self.method, self.strand_p,
             self.forward, self.reverse, self.mean_mapping_q,
             self.mean_indel_q, miaq, self.raw_pos, self.kind, self.unscored,
+            self.artifact_info,
             if filter == "PASS" { "PASS".to_owned() } else { filter.replace(';', "&") }
         );
         let line = format!(
@@ -1904,8 +2112,8 @@ impl IndelCandidate {
 /// Report events that several molecules showed but that could not be scored,
 /// so a missed allele is visible in the audit rather than silently absent.
 fn record_abstained_events(
-    unscored: &HashMap<MoleculeKey, Unscored>,
-    molecules: &HashMap<MoleculeKey, IndelMolecule>,
+    unscored: &KeyMap<Unscored>,
+    molecules: &KeyMap<IndelMolecule>,
     contig: &str,
     pos: u64,
     summary: &mut CallSummary,
@@ -1955,11 +2163,13 @@ fn record_abstained_events(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_indel_site(
     pileup: &Pileup,
     chunk: Chunk<'_>,
     targets: Option<&Intervals>,
     primers: &Intervals,
+    amplicons: &artifact::Amplicons,
     cfg: &CallerConfig,
     snv_tests: u64,
     summary: &mut CallSummary,
@@ -1970,10 +2180,11 @@ fn process_indel_site(
     if !pileup.alignments().any(|a| a.indel() != Indel::None) {
         return Ok(Vec::new());
     }
-    let mut molecules: HashMap<MoleculeKey, IndelMolecule> = HashMap::new();
-    let mut unscored: HashMap<MoleculeKey, Unscored> = HashMap::new();
+    let mut molecules: KeyMap<IndelMolecule> = KeyMap::default();
+    let mut unscored: KeyMap<Unscored> = KeyMap::default();
+    let mut scratch = Vec::new();
     // Alignments with unscorable evidence, reconciled with scored mates below.
-    let mut deferred: Vec<(MoleculeKey, Shown, usize, bool, Reason)> = Vec::new();
+    let mut deferred: Vec<(u128, Shown, usize, bool, Reason)> = Vec::new();
     for aln in pileup.alignments() {
         let Some(qpos) = aln.qpos() else {
             continue;
@@ -1998,21 +2209,10 @@ fn process_indel_site(
             Indel::Ins(n) => n as i32,
             Indel::Del(n) => -(n as i32),
         };
-        let molecule = MoleculeKey {
-            qname: rec.qname().to_vec(),
-            read_group: match rec.aux(b"RG") {
-                Ok(Aux::String(group)) => Some(group.as_bytes().to_vec()),
-                _ => None,
-            },
-            unpaired_start: if rec.is_paired() {
-                None
-            } else {
-                Some(rec.pos())
-            },
-        };
+        let molecule = molecule_key(&mut scratch, &rec);
         let defer = |deferred: &mut Vec<_>, reason: Reason| {
             deferred.push((
-                molecule.clone(),
+                molecule,
                 Shown::from_alignment(
                     &rec,
                     chunk.seq,
@@ -2118,6 +2318,7 @@ fn process_indel_site(
             event_observation,
             reverse: rec.is_reverse(),
             right_ref_span,
+            evidence: artifact::ReadEvidence::from_record(&rec, qpos),
         };
         if let Some(old) = molecules.get_mut(&molecule) {
             if old.event != candidate.event {
@@ -2238,6 +2439,7 @@ fn process_indel_site(
                 }
             });
         let strand_p = stats::fisher_two_sided(other_fw, other_rv, forward, reverse);
+        let sor = artifact::strand_odds_ratio(other_fw, other_rv, forward, reverse);
         let insertion = event.deleted.is_empty();
         let probs: Vec<f64> = eligible
             .iter()
@@ -2270,7 +2472,7 @@ fn process_indel_site(
             } else if corrected > cfg.alpha {
                 filters.push("ERROR_TEST");
             }
-            if strand_p < cfg.strand_alpha {
+            if cfg.artifact.strand_flag(strand_p, sor, cfg.strand_alpha) {
                 filters.push("STRAND_BIAS");
             }
             if label {
@@ -2301,6 +2503,28 @@ fn process_indel_site(
             if worst.is_empty() != passes || best.is_empty() != passes {
                 filters.push("INDEL_QUALITY_INCOMPLETE");
             }
+        }
+        let mut artifact_info = format!("SOR={sor:.3}");
+        if is_significant(&filters) {
+            let alt_evidence: Vec<_> = support.iter().map(|o| &o.evidence).collect();
+            let pool: Vec<_> = eligible
+                .iter()
+                .filter(|o| o.event.as_ref() != Some(&event))
+                .map(|o| &o.evidence)
+                .collect();
+            let assessment = artifact::assess(
+                &cfg.artifact,
+                amplicons,
+                chunk.id,
+                output_pos0,
+                &vcf.alternate,
+                &alt_evidence,
+                &pool,
+            );
+            filters.extend(assessment.filters(&cfg.artifact));
+            artifact_info.push(';');
+            artifact_info.push_str(&assessment.info(!amplicons.is_empty()));
+            summary.artifact_assessed_alleles += 1;
         }
         let avg = |f: fn(&indel::Observation) -> f64| {
             support
@@ -2346,6 +2570,7 @@ fn process_indel_site(
             mean_mapping_q: avg(|o| o.mapping_quality as f64),
             unscored: relevant,
             filters,
+            artifact_info,
         });
     }
     Ok(output)
@@ -2429,5 +2654,76 @@ mod caller_tests {
             record.set_pos(0);
             assert_eq!(right_reference_span(&record, 2), expected);
         }
+    }
+
+    /// No indel anchored beyond the fetch window can normalize back into the
+    /// chunk, for every event of every allowed length in repetitive sequence.
+    #[test]
+    fn indel_fetch_window_covers_every_event_that_can_shift_into_the_chunk() {
+        let cfg = CallerConfig {
+            max_indel_len: 4,
+            ..Default::default()
+        };
+        let mut shifted_in = 0;
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..12 {
+            let alphabet: &[u8] = if round % 2 == 0 { b"AC" } else { b"ACGT" };
+            let seq: Vec<u8> = (0..120)
+                .map(|i| {
+                    // Runs of a repeat unit make long left shifts possible.
+                    if (i / 17) % 2 == 0 {
+                        alphabet[(i % (1 + round % 3)) % alphabet.len()]
+                    } else {
+                        alphabet[(next() % alphabet.len() as u64) as usize]
+                    }
+                })
+                .collect();
+            for end in [10usize, 30, 47, 80] {
+                let window = indel_fetch_end(&seq, end as u64, &cfg) as usize;
+                assert!(window >= end && window <= seq.len());
+                for start in end + 1..seq.len() - 7 {
+                    for length in 1..=cfg.max_indel_len {
+                        let mut events = vec![indel::Event {
+                            start,
+                            deleted: seq[start..start + length].to_vec(),
+                            inserted: vec![],
+                        }];
+                        for code in 0..(alphabet.len().pow(length as u32)) {
+                            let inserted = (0..length)
+                                .map(|k| {
+                                    alphabet[code / alphabet.len().pow(k as u32) % alphabet.len()]
+                                })
+                                .collect();
+                            events.push(indel::Event {
+                                start,
+                                deleted: vec![],
+                                inserted,
+                            });
+                        }
+                        for event in events {
+                            let Some(vcf) = indel::normalize(&event, &seq) else {
+                                continue;
+                            };
+                            let output_pos0 = vcf.pos - 1;
+                            if output_pos0 < end {
+                                shifted_in += 1;
+                                // Anchored at column start - 1, which must be scanned.
+                                assert!(
+                                    start - 1 < window,
+                                    "round {round} end {end} start {start} {event:?} window {window}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(shifted_in > 100, "only {shifted_in} events shifted in");
     }
 }
