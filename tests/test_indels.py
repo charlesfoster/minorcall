@@ -6,6 +6,7 @@ sees real CIGAR operations and BAM auxiliary tags, rather than mocked pileups.
 
 import pathlib
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -121,7 +122,8 @@ class IndelIntegration(unittest.TestCase):
         result = subprocess.run(
             [str(self.binary), "--reference", str(directory / "ref.fa"),
              "--bam", str(directory / "reads.bam"), "--output", str(vcf),
-             "--call-indels", "--min-alt-count", "3", *extra],
+             "--call-indels", "--min-alt-count", "3", "--require-indelqual",
+             "--no-default-filter", *extra],
             capture_output=True, text=True,
         )
         return result, vcf
@@ -194,6 +196,72 @@ class IndelIntegration(unittest.TestCase):
             self.assertEqual(expected, vcf.read_text())
             actual_summary = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())["summary"]
             self.assertEqual(expected_summary, actual_summary)
+
+    def test_automatic_bi_bd_calibration_is_audited(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            fasta, bam, _ = _write_fixture(directory)
+            vcf = directory / "auto.vcf"
+            proc = subprocess.run(
+                [str(self.binary), "call", "--reference", str(fasta),
+                 "--bam", str(bam), "--output", str(vcf), "--call-indels",
+                 "--min-alt-count", "3", "--no-default-filter"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertGreater(validate(vcf, fasta), 0)
+            audit = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())
+            calibration = audit["summary"]["auto_indel_calibration"]
+            self.assertIsNotNone(calibration)
+            self.assertGreater(calibration["bi_added"], 0)
+            self.assertGreater(calibration["bd_added"], 0)
+            self.assertTrue(calibration["temporary_output_removed"])
+            self.assertGreater(audit["summary"]["missing_indel_alignment_qualities"], 0)
+
+    def test_independent_calibration_adds_tags_and_index(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            fasta, bam, _ = _write_fixture(directory)
+            output = directory / "calibrated.bam"
+            result = subprocess.run(
+                [str(self.binary), "calibrate-indels", "--reference", str(fasta),
+                 "--bam", str(bam), "--output", str(output)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(output.with_suffix(".bam.bai").is_file())
+            calibration = json.loads(pathlib.Path(str(output) + ".calibration.json").read_text())
+            self.assertEqual(calibration["method"], "context_homopolymer_empirical_v1")
+            self.assertFalse(calibration["temporary_output_removed"])
+            self.assertGreater(calibration["bi_added"], 0)
+            records = subprocess.check_output(["samtools", "view", str(output)], text=True)
+            missing_group = [line for line in records.splitlines()
+                             if line.split("\t")[0].startswith("missing_")]
+            self.assertTrue(missing_group)
+            self.assertTrue(all("\tBI:Z:" in line and "\tBD:Z:" in line
+                                for line in missing_group))
+            self.assertTrue(all("\tai:Z:" not in line and "\tad:Z:" not in line
+                                for line in missing_group))
+
+    def test_missing_indel_alignment_quality_abstains(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            _write_fixture(directory)
+            sam = directory / "reads.sam"
+            sam.write_text(re.sub(r"\tai:Z:I+\tad:Z:I+", "", sam.read_text()))
+            bam = directory / "reads.bam"
+            subprocess.run(["samtools", "sort", "-o", str(bam), str(sam)], check=True)
+            pathlib.Path(str(bam) + ".bai").unlink()
+            subprocess.run(["samtools", "index", str(bam)], check=True)
+            output = directory / "no_alignment_quality.vcf"
+            result = subprocess.run(
+                [str(self.binary), "call", "--reference", str(directory / "ref.fa"),
+                 "--bam", str(bam), "--output", str(output), "--call-indels"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("no usable ai/ad", result.stderr)
+            self.assertFalse(output.exists())
 
     def test_target_edge_requires_full_padded_ref_span(self):
         with tempfile.TemporaryDirectory() as name:

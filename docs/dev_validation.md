@@ -1,6 +1,18 @@
 # Dev-branch validation: threads and short indels
 
-Checked 2026-10-27 with `minorcall 0.2.0-dev.1`, installed `lofreq 2.1.5` (2024-12-10 build; commit unknown), `samtools`/`bcftools 1.23.1`, and `rustc 1.95.0`. The canonical [VCFv4.5 PDF](https://samtools.github.io/hts-specs/VCFv4.5.pdf), revision `e821e4f` dated 2026-02-25, was checked again during this work. The `main` branch remains the SNV-only baseline described in [validation.md](validation.md). This document covers new dev behavior only.
+Checked 2026-10-27 with `minorcall 0.2.0-dev.1`, installed `lofreq 2.1.5` (2024-12-10 build; commit unknown), `samtools`/`bcftools 1.23.1`, and `rustc 1.95.0`. The canonical [VCFv4.5 PDF](https://samtools.github.io/hts-specs/VCFv4.5.pdf), revision `e821e4f` dated 2026-02-25, was checked again during this work. The `main` branch now includes the earlier multithreaded experimental indels; its SNV baseline is documented in [validation.md](validation.md). This document covers dev additions: CLI subcommands, internal empirical BI/BD calibration, terminal progress, native VCF.GZ/BCF/stdout output, and PASS-only default output.
+
+## Dev CLI and calibration behavior
+
+`minorcall call` runs the caller (the legacy no-subcommand form still aliases it). `minorcall calibrate-indels` estimates and writes BI/BD tags to a calibrated, indexed BAM and an `OUTPUT.calibration.json` evidence file (override with `--audit`). The explicit calibration command requires an indexed reference FASTA (`.fai`) and indexed coordinate-sorted BAM. During `call --call-indels`, absent BI/BD tags are estimated internally using context-homopolymer empirical calibration v1 and temporary working files; the estimates appear in the call audit JSON. `--require-indelqual` disables this behavior and requires supplied BI/BD. Calibration is deliberately conservative, has not been validated against LoFreq Dindel, and does not generate LoFreq `ai`/`ad` tags; those remain necessary for indel support and must be supplied separately.
+
+File output defaults to PASS records and a sibling `OUTPUT.audit.json`. `--no-default-filter` includes filtered candidates. VCF, BGZF VCF, and BCF are selected by `.vcf`, `.vcf.gz`, and `.bcf` suffix or explicitly with `--output-format`. Omitting `--output` (or using `--output -`) writes the selected encoding to stdout and does not create an audit file unless `--audit PATH` is provided. Progress and summaries use stderr; interactive progress is enabled on terminal stderr and suppressed by `--quiet`.
+
+```sh
+minorcall call --reference ref.fa --bam sorted.bam --output calls.vcf.gz --call-indels
+minorcall calibrate-indels --reference ref.fa --bam sorted.bam --output calibrated.bam
+minorcall call --reference ref.fa --bam sorted.aq.bam --output - --output-format bcf --audit calls.audit.json --call-indels --require-indelqual
+```
 
 ## Reproduce
 
@@ -15,7 +27,7 @@ The [differential script](../benchmarks/dev_indel_differential.py) generates rea
 
 ## Indel differential result
 
-After reference-aware `bcftools norm`, LoFreq raw output contains 5 indel alleles. Minorcall emits 6 candidate alleles: all 5 LoFreq alleles plus one filtered G insertion candidate (`ctg:61 C>CG`) at a multiallelic raw anchor. Minorcall marks 1 of its 6 candidates `PASS` (`ctg:104 AC>A`). LoFreq raw `--no-default-filter` records show `PASS`, so the two FILTER columns do not implement the same policy.
+This differential harness explicitly supplies BI/BD and `ai`/`ad`, sets `--require-indelqual`, and requests `--no-default-filter`; its candidate counts describe that permissive diagnostic run, not the default CLI output or automatic calibration. After reference-aware `bcftools norm`, LoFreq raw output contains 5 indel alleles. Minorcall emits 6 candidate alleles: all 5 LoFreq alleles plus one filtered G insertion candidate (`ctg:61 C>CG`) at a multiallelic raw anchor. Minorcall marks 1 of its 6 candidates `PASS` (`ctg:104 AC>A`). LoFreq raw `--no-default-filter` records show `PASS`, so the two FILTER columns do not implement the same policy.
 
 | Normalized allele | LoFreq raw QUAL | Minorcall decision | Main discrepancy |
 | --- | ---: | --- | --- |
@@ -42,6 +54,6 @@ The first one-worker run was a cold-cache outlier (0.526 s). These small local r
 
 ## Remaining validation and method limits
 
-Indel calls require BI/BD and event-read `ai`/`ad` tags; no base quality is substituted. Missing values exclude observations and can force `INDEL_QUALITY_INCOMPLETE`. The method tests an upper bound for any event of the same type at the raw anchor. This preserves a defensible family-wise correction after choosing among observed alleles, but can reject a high-quality allele when another allele has low alignment quality. The caller does not perform local assembly or realignment, does not merge denominators from distinct raw placements of one normalized allele, and filters such placement ambiguity. It skips events longer than `--max-indel-len` and errors when a required left-shift search exceeds `--max-indel-shift`.
+Indel calls use BI/BD and event-read `ai`/`ad` tags; no base quality is substituted. Automatic calibration fills missing BI/BD only, never `ai`/`ad`. Missing values exclude observations and can force `INDEL_QUALITY_INCOMPLETE`. The method tests an upper bound for any event of the same type at the raw anchor. This preserves a defensible family-wise correction after choosing among observed alleles, but can reject a high-quality allele when another allele has low alignment quality. The caller does not perform local assembly or realignment, does not merge denominators from distinct raw placements of one normalized allele, and filters such placement ambiguity. It skips events longer than `--max-indel-len` and errors when a required left-shift search exceeds `--max-indel-shift`.
 
-No independently characterized real mixture, technology-specific BI/BD calibration series, or broad indel precision/recall benchmark was available here. The synthetic fixture proves execution and exposes differences; it does not validate indel sensitivity, specificity, or calibration. The independent non-htslib VCFv4.5 validator gap described in [validation.md](validation.md) also remains. The dev branch should stay separate from `main` and from viralhap until these gaps are addressed.
+No independently characterized real mixture, technology-specific BI/BD calibration series, or broad indel precision/recall benchmark was available here. The synthetic fixture proves execution and exposes differences; it does not validate indel sensitivity, specificity, or calibration. The [supplied real-sample agreement check](real_sample_comparison.md) uses the same prepared BAM for both callers, but has no independent truth labels and does not validate the new BI/BD calibration because that BAM already contained BI/BD. The independent non-htslib VCFv4.5 validator gap described in [validation.md](validation.md) also remains. The new dev features stay separate from the merged main baseline and from viralhap until these gaps are addressed.

@@ -1,21 +1,31 @@
 # minorcall
 
-`minorcall` is a standalone Rust library and CLI for **single-sample, low-frequency SNV and short-indel calling** from a reference FASTA and a coordinate-sorted, indexed BAM. It writes a plain VCFv4.5 and an audit JSON file. It does not infer haplotypes or alter `viralhap`.
+`minorcall` is a standalone Rust library and CLI for **single-sample, low-frequency SNV and short-indel calling** from a reference FASTA and a coordinate-sorted, indexed BAM. The dev CLI writes VCF, BGZF VCF (`.vcf.gz`), or BCF and an optional audit JSON file. It does not infer haplotypes or alter `viralhap`.
 
-The `main` branch preserves the validated SNV-only 0.1.0 baseline. The `dev` branch adds bounded chunk-parallel calling and experimental indels. Its SNV null model follows the central LoFreq 2.1.5 construction, with explicit differences in read handling, alignment quality, multiple testing, output semantics, and filters. The indel method is intentionally more conservative and has limited validation. Neither branch claims LoFreq equivalence or improved biological performance.
+The `main` branch retains the validated SNV baseline and now includes multithreaded experimental indels. `dev` adds CLI subcommands, context-homopolymer empirical v1 BI/BD calibration, terminal progress, native compressed VCF/BCF and stdout output, and PASS-only output by default. Internal calling automatically calibrates BI/BD when missing unless `--require-indelqual` is set; calibration does not create LoFreq `ai`/`ad` tags. Its SNV null model follows the central LoFreq 2.1.5 construction, with explicit differences in read handling, alignment quality, multiple testing, output semantics, and filters. Indel calling and calibration are conservative prototypes, not validated against LoFreq Dindel or biological performance. Neither branch claims LoFreq equivalence.
 
 ## Run
 
 ```sh
 cargo build --release
-./target/release/minorcall \
+./target/release/minorcall call \
   --reference ref.fa \
   --bam sorted.bam \
   --output calls.vcf \
   --sample SAMPLE
 ```
 
-The BAM must have `.bai` or `.csi` and a `SO:coordinate` header. The FASTA need not have a `.fai`; the library reads and validates it directly. Contig names and lengths must agree. Contig IDs are restricted to ASCII letters, digits, underscore, dot, and hyphen so the VCF header needs no ambiguous escaping. `calls.vcf.audit.json` records the settings, number of tests, candidate and PASS counts, and excluded observations by reason. The output VCF has a sample column with `DP:AD:OD:AF`, without a diploid `GT` or a phase set.
+The BAM must have `.bai` or `.csi` and a `SO:coordinate` header. For calling, the FASTA need not have a `.fai`; the library reads and validates it directly. Contig names and lengths must agree. Contig IDs are restricted to ASCII letters, digits, underscore, dot, and hyphen. File output defaults to a sibling `calls.vcf.audit.json`, recording settings, test counts, candidate and PASS counts, and excluded observations. Standard output (`--output -`) has no audit by default; use `--audit audit.json` to request one. The output has `DP:AD:OD:AF`, without diploid `GT` or a phase set.
+
+The CLI commands are `minorcall call` and `minorcall calibrate-indels`. Legacy invocation without a subcommand still means `call`. If `--output` is omitted, plain VCF streams to stdout. Output encoding is inferred from `.vcf.gz` or `.bcf`, otherwise plain VCF is used; `--output-format` can select `vcf`, `vcf-gz`, or `bcf` explicitly. For example:
+
+```sh
+minorcall call --reference ref.fa --bam sorted.bam --output calls.vcf.gz --threads 4
+minorcall call --reference ref.fa --bam sorted.bam --output - --output-format bcf --audit calls.audit.json
+minorcall call --reference ref.fa --bam sorted.bam --output candidates.vcf --no-default-filter
+```
+
+The default CLI emits PASS records only. `--no-default-filter` also emits filtered candidate records. Progress and summaries go to stderr; terminal progress appears when stderr is a terminal. `--quiet` hides progress and summaries.
 
 Use `--targets targets.bed` to restrict calling and `--primers primer-mask.bed` to mask bases. Both are zero-based, half-open BED3 files. Primer intervals are masks, not inferred trimming. Use `--max-depth` to set a hard pileup limit; the command errors when this limit could truncate a column. Other options are shown by `minorcall --help`.
 
@@ -33,7 +43,7 @@ samtools index sorted.lb.bam
 
 If no usable `lb` qualities exist in this mode, the command fails and removes its partial VCF. A BAM with missing base or mapping qualities has those observations excluded; the audit JSON counts them.
 
-For experimental short indels, prepare both `BI`/`BD` indel qualities and LoFreq `ai`/`ad` indel-alignment qualities, then enable `--call-indels`:
+For experimental short indels, enable `--call-indels`. The caller automatically estimates and fills missing `BI`/`BD` tags internally. This context-homopolymer empirical v1 calibration is conservative, but has not been validated against LoFreq Dindel and is not a substitute for technology-specific validation. It does not make `ai`/`ad` alignment-quality tags, which still need to come from `lofreq alnqual` for event reads:
 
 ```sh
 samtools faidx ref.fa
@@ -45,7 +55,15 @@ samtools index sorted.iq.aq.bam
   --call-indels --alignment-mode lofreq-lb --threads 4
 ```
 
-`--dindel` is LoFreq's Illumina-specific indel-quality estimator; for other data, supply independently calibrated BI/BD tags or an explicitly chosen `lofreq indelqual --uniform` value. `lofreq alnqual` computes `ai`/`ad` only for reads containing indels. Do not realign after these steps. The caller uses BI/BD at the base preceding a CIGAR I/D event, never substitutes base quality, and excludes events without usable `ai`/`ad`. Missing qualities are counted in audit JSON; a candidate with incomplete evidence receives `INDEL_QUALITY_INCOMPLETE`. If no usable BI/BD observations exist, the command fails. `--max-indel-len` defaults to 50 and `--max-indel-shift` to 1000; longer events are skipped with an audit count, while a left shift beyond the configured window fails explicitly.
+For explicit standalone calibration, use `calibrate-indels`; it requires an indexed reference (`.fai`) and indexed coordinate-sorted BAM and writes a calibrated, indexed BAM plus `OUTPUT.calibration.json` with context-bin counts and estimates (`--audit` overrides the JSON path). Internal calibration uses temporary indexed reference/BAM copies when needed and includes the estimates in the call audit. Use `--require-indelqual` with `call --call-indels` to require existing BI/BD and disable automatic filling. The caller uses BI/BD at the base preceding a CIGAR I/D event, never substitutes base quality, and excludes events without usable `ai`/`ad`. Missing values are counted in the audit JSON; a candidate with incomplete evidence receives `INDEL_QUALITY_INCOMPLETE`. `--max-indel-len` defaults to 50 and `--max-indel-shift` to 1000; longer events are skipped with an audit count, while a left shift beyond the configured window fails explicitly.
+
+```sh
+samtools faidx ref.fa
+minorcall calibrate-indels --reference ref.fa --bam sorted.bam --output calibrated.bam
+lofreq alnqual -b calibrated.bam ref.fa > calibrated.aq.bam
+samtools index calibrated.aq.bam
+minorcall call --reference ref.fa --bam calibrated.aq.bam --output indels.vcf.gz --call-indels
+```
 
 ## Rust API
 
@@ -55,7 +73,8 @@ use std::path::Path;
 
 let mut config = CallerConfig::default();
 config.threads = 4;
-config.call_indels = true; // requires BI/BD and ai/ad as above
+config.call_indels = true; // missing BI/BD auto-calibrated; ai/ad still required
+config.emit_filtered = false; // match the CLI's PASS-only default
 let summary = call_to_vcf(
     Path::new("ref.fa"),
     Path::new("sorted.iq.aq.bam"), // prepared as above
@@ -69,7 +88,7 @@ println!("{} passing SNVs; {} passing indels", summary.pass_alleles, summary.ind
 # Ok::<(), anyhow::Error>(())
 ```
 
-The API has no external process dependency. The CLI uses `samtools` and `lofreq` only in example preprocessing and tests. Memory is proportional to the loaded reference, the capped pileup depth, each worker's active-read BAQ cache, and bounded chunk results. It does not accumulate every read or every site. At the configured depth limit it errors rather than downsampling.
+The API has no external process dependency. The CLI uses `samtools` and `lofreq` only in example preprocessing and tests. Memory is proportional to the loaded reference, the capped pileup depth, each worker's active-read BAQ cache, and bounded chunk results. BCF output uses a temporary VCF on disk during conversion. It does not accumulate every read or every site. At the configured depth limit it errors rather than downsampling.
 
 ## Statistical and output policy
 
@@ -79,7 +98,7 @@ For each usable molecule at a site, the caller separately retains base-call erro
 
 For each ALT, its observed molecule count is tested against the Poisson-binomial tail of **all** usable molecules' individual `Pe` values. This matches LoFreq's conservative specific-base test construction, which uses the full merged error per trial rather than silently dividing it by three. The usual case is an exact dynamic-programming tail. When depth times ALT count exceeds 20 million updates, the caller reports a conservative Chernoff upper bound and marks an undecidable result `STAT_UNRESOLVED`.
 
-The SNV Bonferroni factor is three times the number of callable A/C/G/T reference bases after target and primer masking. The indel factor is twice that number, for insertion and deletion event-type families. For each observed indel allele, the test uses the probability of **any** insertion or deletion event at its raw anchor, an upper bound for selecting that allele. BI/BD, mapping, and `ai`/`ad` alignment uncertainty contribute separately. This is conservative in multiallelic contexts and is **not** LoFreq's exact indel test. `PERR` is the null-tail probability or stated upper bound; it is conservatively floored at `1e-30` so BCF Float conversion does not underflow to zero. `PCORR` is its corrected value. The strand test is a two-sided Fisher exact test with a separate configurable `--strand-alpha` (default 0.001). `LOW_DEPTH`, `LOW_ALT`, `ERROR_TEST`, `STRAND_BIAS`, and `STAT_UNRESOLVED` are distinct filters. Every observed ALT has a VCF record, including filtered candidates.
+The SNV Bonferroni factor is three times the number of callable A/C/G/T reference bases after target and primer masking. The indel factor is twice that number, for insertion and deletion event-type families. For each observed indel allele, the test uses the probability of **any** insertion or deletion event at its raw anchor, an upper bound for selecting that allele. BI/BD, mapping, and `ai`/`ad` alignment uncertainty contribute separately. This is conservative in multiallelic contexts and is **not** LoFreq's exact indel test. `PERR` is the null-tail probability or stated upper bound; it is conservatively floored at `1e-30` so BCF Float conversion does not underflow to zero. `PCORR` is its corrected value. The strand test is a two-sided Fisher exact test with a separate configurable `--strand-alpha` (default 0.001). `LOW_DEPTH`, `LOW_ALT`, `ERROR_TEST`, `STRAND_BIAS`, and `STAT_UNRESOLVED` are distinct filters. The CLI emits PASS records by default; `--no-default-filter` also emits filtered candidates.
 
 The VCF uses one biallelic record per observed ALT, including when several ALTs occur at the same position. This lets a strong allele remain `PASS` when a separate noise allele fails. `DP` counts all usable molecules; `AD` (`Number=R`) counts REF and the listed ALT; `OD` counts other observed alleles, so `sum(AD)+OD=DP`; `AF` (`Number=A`) is ALT/DP. `AS_FILTER` repeats the allele-specific decision. `QUAL` is `.` because a sequencing-error null p-value is not the VCF probability that the variant assertion is wrong. `FILTER=PASS` means filters were applied and passed; `FILTER=.` is never emitted. `REF` is checked against the FASTA and `POS` is one-based. Ambiguous reference positions are skipped.
 
@@ -87,7 +106,7 @@ Indels are left normalized against the FASTA and padded with the preceding base;
 
 ## Compatibility and intentional differences
 
-| Area | LoFreq 2.1.5 | minorcall 0.1.0 |
+| Area | LoFreq 2.1.5 | minorcall dev |
 | --- | --- | --- |
 | SNV evidence | Base, mapping, LoFreq BAQ; optional source quality | Base, mapping, htslib BAQ by default or LoFreq `lb`; no source quality |
 | Error test | Poisson-binomial with early stopping/approximations | Exact tail under work budget, conservative bound beyond it |
@@ -96,9 +115,9 @@ Indels are left normalized against the FASTA and padded with the preceding base;
 | Overlapping mates | Native pileup counts both in tested fixture | Same-QNAME/read-group overlapping mates count once; disagreement abstains |
 | Missing base Q=255 | Installed LoFreq warned and capped it to Q93 in tested fixture | Observation excluded and counted |
 | Output | Historically puts null-test Phred in QUAL; may use `FILTER=.` for raw calls | VCFv4.5, `QUAL=.`, null test in INFO, explicit PASS/failed filters |
-| Indels | Optional when BI/BD and alignment qualities are available | Experimental, BI/BD plus `ai`/`ad` required for support; event-type test; left-normalized VCF |
+| Indels | Optional when BI/BD and alignment qualities are available | Experimental, internal empirical BI/BD calibration or supplied values plus `ai`/`ad` required for support; event-type test; left-normalized VCF |
 
-The default thresholds also differ: `minorcall` uses minimum MAPQ 20, base Q 10, depth 10, ALT molecules 2, and family-wise alpha 0.05. Differential runs set matching LoFreq thresholds and a fixed Bonferroni factor. See [baseline validation evidence](docs/validation.md), [dev validation evidence](docs/dev_validation.md), and [source/licensing provenance](docs/provenance.md).
+The default thresholds also differ: `minorcall` uses minimum MAPQ 20, base Q 10, depth 10, ALT molecules 2, and family-wise alpha 0.05. Differential runs set matching LoFreq thresholds and a fixed Bonferroni factor where stated. See [baseline validation evidence](docs/validation.md), [dev validation evidence](docs/dev_validation.md), the [supplied real-sample comparison](docs/real_sample_comparison.md), and [source/licensing provenance](docs/provenance.md).
 
 `viralhap` remains separate. The inspected `viralhap` 0.1.0 currently discovers its own candidates and does not expose an external VCF input; no behavior there was replaced. A generic downstream VCF consumer can use `minorcall` PASS records. Adding VCF input to `viralhap` would require a separate validation step for any caller's VCF.
 

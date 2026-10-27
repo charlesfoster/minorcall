@@ -62,7 +62,7 @@ def main():
     commands.append(run(["samtools", "index", str(out / "prepared.bam")]))
     commands.append(run(["cargo", "build", "--offline"], stdout=out / "cargo-build.stdout"))
     caller = ROOT / "target" / "debug" / "minorcall"
-    commands.append(run([str(caller), "--reference", str(fasta), "--bam", str(out / "prepared.bam"), "--output", str(out / "minorcall.vcf"), "--call-indels", "--min-alt-count", "3", "--alignment-mode", "lofreq-lb", "--threads", "4", "--chunk-size", "37"]))
+    commands.append(run([str(caller), "--reference", str(fasta), "--bam", str(out / "prepared.bam"), "--output", str(out / "minorcall.vcf"), "--call-indels", "--require-indelqual", "--no-default-filter", "--min-alt-count", "3", "--alignment-mode", "lofreq-lb", "--threads", "4", "--chunk-size", "37"]))
     commands.append(run(["lofreq", "call", "--call-indels", "--no-default-filter", "-f", str(fasta), "-o", str(out / "lofreq.vcf"), str(out / "prepared.bam")]))
     validated = validate(out / "minorcall.vcf", fasta)
     # LoFreq 2.1.5 omits ##contig, which bcftools norm needs for writing.

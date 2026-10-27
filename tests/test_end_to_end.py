@@ -34,7 +34,8 @@ class EndToEnd(unittest.TestCase):
             directory = pathlib.Path(name)
             make(directory)
             proc, vcf = self.call(directory, "--targets", str(directory / "targets.bed"),
-                                  "--primers", str(directory / "primer-mask.bed"))
+                                  "--primers", str(directory / "primer-mask.bed"),
+                                  "--no-default-filter")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(validate(vcf, directory / "ref.fa"), 2)
             record = [line for line in vcf.read_text().splitlines() if not line.startswith("#")][0].split("\t")
@@ -64,7 +65,7 @@ class EndToEnd(unittest.TestCase):
             directory = pathlib.Path(name)
             make(directory, depth=200, alt_reads=20, second_alt_reads=12,
                  alt_one_strand=True, include_edges=False)
-            proc, vcf = self.call(directory)
+            proc, vcf = self.call(directory, "--no-default-filter")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(validate(vcf, directory / "ref.fa"), 2)
             records = [line.split("\t") for line in vcf.read_text().splitlines() if not line.startswith("#")]
@@ -119,10 +120,54 @@ class EndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)
             make(directory, include_edges=True)
-            proc, vcf = self.call(directory, "--call-indels")
+            proc, vcf = self.call(directory, "--call-indels", "--require-indelqual")
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("no usable BI/BD", proc.stderr)
             self.assertFalse(vcf.exists())
+
+    def test_default_pass_filter_and_native_output_formats(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            make(directory)
+            proc, vcf = self.call(directory)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(validate(vcf, directory / "ref.fa"), 1)
+            self.assertIn("##minorcall_filter_policy=pass_only", vcf.read_text())
+            audit = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())
+            self.assertGreater(audit["summary"]["candidate_alleles"],
+                               audit["summary"]["pass_alleles"])
+            expected = subprocess.check_output(["bcftools", "view", "-H", str(vcf)])
+            for suffix in ["vcf.gz", "bcf"]:
+                output = directory / f"calls.{suffix}"
+                command = [str(self.binary), "call", "--reference", str(directory / "ref.fa"),
+                           "--bam", str(directory / "reads.bam"), "--output", str(output),
+                           "--quiet"]
+                result = subprocess.run(command, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(expected,
+                                 subprocess.check_output(["bcftools", "view", "-H", str(output)]))
+                subprocess.run(["bcftools", "norm", "-f", str(directory / "ref.fa"),
+                                "-c", "e", str(output), "-Ov", "-o", str(directory / "norm.vcf")],
+                               check=True, capture_output=True)
+            for fmt in ["vcf", "vcf-gz", "bcf"]:
+                command = [str(self.binary), "call", "--reference", str(directory / "ref.fa"),
+                           "--bam", str(directory / "reads.bam"), "--output", "-",
+                           "--output-format", fmt, "--quiet"]
+                result = subprocess.run(command, cwd=directory, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                stream = directory / f"stream.{fmt}"
+                stream.write_bytes(result.stdout)
+                self.assertEqual(expected,
+                                 subprocess.check_output(["bcftools", "view", "-H", str(stream)]))
+                self.assertFalse((directory / "minorcall.audit.json").exists())
+            result = subprocess.run(
+                [str(self.binary), "call", "--reference", str(directory / "ref.fa"),
+                 "--bam", str(directory / "reads.bam"), "--quiet"],
+                cwd=directory, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(expected, subprocess.check_output(
+                ["bcftools", "view", "-H", "-"], input=result.stdout))
 
 
 if __name__ == "__main__":

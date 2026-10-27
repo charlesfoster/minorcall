@@ -9,20 +9,22 @@
 //! ai/ad qualities; their conservative event-type test differs from LoFreq.
 //! See README for preparation and differences.
 
+pub mod calibration;
 pub mod indel;
 pub mod stats;
 
 use anyhow::{anyhow, bail, Context, Result};
 use rust_htslib::bam::pileup::{Indel, Pileup};
 use rust_htslib::bam::record::{Aux, Cigar, Record};
-use rust_htslib::{bam, bam::Read};
+use rust_htslib::{bam, bam::Read, bcf, bcf::Read as BcfRead};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 type Reference = HashMap<String, Vec<u8>>;
 
@@ -35,6 +37,21 @@ pub enum AlignmentMode {
     /// Use the `lb:Z` phred alignment qualities made by `lofreq alnqual`.
     /// Reads lacking a valid tag are excluded and counted in the summary.
     LofreqLb,
+}
+
+/// Serialization format for variant output. VCF can also be streamed to stdout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputFormat {
+    Vcf,
+    VcfGz,
+    Bcf,
+}
+
+/// Ordered output progress, called after a chunk is written.
+#[derive(Clone, Copy, Debug)]
+pub struct ProgressEvent {
+    pub completed_chunks: usize,
+    pub total_chunks: usize,
 }
 
 /// Fixed policy for one run. All tests and thresholds are written in the VCF.
@@ -60,6 +77,13 @@ pub struct CallerConfig {
     pub max_indel_len: usize,
     /// Maximum left shift searched across worker-chunk boundaries.
     pub max_indel_shift: usize,
+    /// Candidate records failing filters remain in audit counters but are
+    /// omitted from output when false.
+    pub emit_filtered: bool,
+    pub output_format: OutputFormat,
+    /// Fill missing BI/BD tags with the internal empirical calibration before
+    /// indel calling. Existing valid tags are preserved.
+    pub auto_indelqual: bool,
 }
 
 impl Default for CallerConfig {
@@ -79,6 +103,9 @@ impl Default for CallerConfig {
             call_indels: false,
             max_indel_len: 50,
             max_indel_shift: 1_000,
+            emit_filtered: true,
+            output_format: OutputFormat::Vcf,
+            auto_indelqual: true,
         }
     }
 }
@@ -103,10 +130,12 @@ pub struct CallSummary {
     pub indel_candidate_alleles: u64,
     pub indel_pass_alleles: u64,
     pub indel_usable_observations: u64,
+    pub indel_event_quality_observations: u64,
     pub missing_indel_qualities: u64,
     pub missing_indel_alignment_qualities: u64,
     pub skipped_long_indels: u64,
     pub ambiguous_indel_alleles: u64,
+    pub auto_indel_calibration: Option<calibration::CalibrationSummary>,
 }
 
 impl CallSummary {
@@ -128,6 +157,7 @@ impl CallSummary {
         self.indel_candidate_alleles += other.indel_candidate_alleles;
         self.indel_pass_alleles += other.indel_pass_alleles;
         self.indel_usable_observations += other.indel_usable_observations;
+        self.indel_event_quality_observations += other.indel_event_quality_observations;
         self.missing_indel_qualities += other.missing_indel_qualities;
         self.missing_indel_alignment_qualities += other.missing_indel_alignment_qualities;
         self.skipped_long_indels += other.skipped_long_indels;
@@ -478,6 +508,15 @@ fn write_header(
         }
     )?;
     writeln!(out, "##minorcall_bonferroni_tests={ntests}")?;
+    writeln!(
+        out,
+        "##minorcall_filter_policy={}",
+        if cfg.emit_filtered {
+            "all_candidates"
+        } else {
+            "pass_only"
+        }
+    )?;
     if cfg.call_indels {
         writeln!(out, "##minorcall_indel_bonferroni_tests={}", ntests / 3 * 2)?;
         writeln!(out, "##minorcall_indel_quality=BI_BD_plus_ai_ad")?;
@@ -643,7 +682,142 @@ fn write_header(
     Ok(())
 }
 
-/// Call SNVs and optional short indels and write a plain VCFv4.5. `targets` and `primers` are BED3 files
+struct TemporaryVcf(PathBuf);
+
+struct TemporaryWorkspace(PathBuf);
+
+impl TemporaryWorkspace {
+    fn create() -> Result<Self> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock before UNIX epoch")?
+            .as_nanos();
+        for attempt in 0..100u32 {
+            let path = std::env::temp_dir().join(format!(
+                "minorcall-work-{}-{now}-{attempt}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).context("creating temporary calibration workspace"),
+            }
+        }
+        bail!("could not allocate a unique temporary workspace");
+    }
+
+    fn stage_reference(&self, order: &[String], reference: &Reference) -> Result<PathBuf> {
+        let path = self.0.join("reference.fa");
+        let mut fasta = BufWriter::new(File::create(&path)?);
+        let mut index = BufWriter::new(File::create(self.0.join("reference.fa.fai"))?);
+        let mut offset = 0u64;
+        for id in order {
+            let seq = &reference[id];
+            if seq.is_empty() {
+                bail!("zero-length contig {id} cannot be indexed for calibration");
+            }
+            let header = format!(">{id}\n");
+            fasta.write_all(header.as_bytes())?;
+            offset += header.len() as u64;
+            writeln!(
+                index,
+                "{id}\t{}\t{offset}\t{}\t{}",
+                seq.len(),
+                seq.len(),
+                seq.len() + 1
+            )?;
+            fasta.write_all(seq)?;
+            fasta.write_all(b"\n")?;
+            offset += seq.len() as u64 + 1;
+        }
+        fasta.flush()?;
+        index.flush()?;
+        Ok(path)
+    }
+}
+
+impl Drop for TemporaryWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn missing_indel_tags(bam_path: &Path, min_mapq: u8, exclude_duplicates: bool) -> Result<bool> {
+    let mut reader = bam::Reader::from_path(bam_path)
+        .with_context(|| format!("opening {} to inspect BI/BD", bam_path.display()))?;
+    for record in reader.records() {
+        let record = record?;
+        if record.is_unmapped()
+            || record.is_secondary()
+            || record.is_supplementary()
+            || record.is_quality_check_failed()
+            || (exclude_duplicates && record.is_duplicate())
+            || record.mapq() == 255
+            || record.mapq() < min_mapq
+        {
+            continue;
+        }
+        for tag in [b"BI", b"BD"] {
+            match record.aux(tag) {
+                Ok(Aux::String(s))
+                    if s.len() == record.seq_len()
+                        && s.as_bytes().iter().all(|b| (33..=126).contains(b)) => {}
+                Err(rust_htslib::errors::Error::BamAuxTagNotFound) => return Ok(true),
+                _ => bail!(
+                    "malformed {} indel quality on read {}",
+                    String::from_utf8_lossy(tag),
+                    String::from_utf8_lossy(record.qname())
+                ),
+            }
+        }
+    }
+    Ok(false)
+}
+
+impl TemporaryVcf {
+    fn create() -> Result<(Self, File)> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock before UNIX epoch")?
+            .as_nanos();
+        for attempt in 0..100u32 {
+            let path = std::env::temp_dir().join(format!(
+                "minorcall-{}-{now}-{attempt}.vcf",
+                std::process::id()
+            ));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => return Ok((Self(path), file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).context("creating temporary VCF for BCF output"),
+            }
+        }
+        bail!("could not allocate a unique temporary VCF path");
+    }
+}
+
+impl Drop for TemporaryVcf {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn convert_vcf_to_bcf(plain: &Path, output: &Path) -> Result<()> {
+    let mut reader = bcf::Reader::from_path(plain).context("reading temporary VCF")?;
+    let header = bcf::Header::from_template(reader.header());
+    let mut writer = if output == Path::new("-") {
+        bcf::Writer::from_stdout(&header, false, bcf::Format::Bcf)
+    } else {
+        bcf::Writer::from_path(output, &header, false, bcf::Format::Bcf)
+    }
+    .context("opening BCF output")?;
+    for record in reader.records() {
+        let record = record.context("parsing generated VCF record for BCF")?;
+        writer.write(&record).context("writing BCF record")?;
+    }
+    Ok(())
+}
+
+/// Call SNVs and optional short indels and write VCFv4.5 or BCF. `targets` and `primers` are BED3 files
 /// with zero-based half-open coordinates. Primers mask all listed positions.
 /// The BAM must be coordinate sorted and indexed. No genotype is inferred.
 pub fn call_to_vcf(
@@ -655,12 +829,31 @@ pub fn call_to_vcf(
     sample: &str,
     cfg: &CallerConfig,
 ) -> Result<CallSummary> {
-    if output_path
-        .extension()
-        .is_some_and(|x| x == "gz" || x == "bcf")
-    {
-        bail!("this CLI writes plain VCF; use bcftools view to convert to BGZF VCF or BCF");
-    }
+    call_to_vcf_with_progress(
+        reference_path,
+        bam_path,
+        output_path,
+        targets_path,
+        primers_path,
+        sample,
+        cfg,
+        None,
+    )
+}
+
+/// Call variants with an optional ordered-chunk progress callback. A path of
+/// `-` writes the configured format to stdout; diagnostics belong on stderr.
+#[allow(clippy::too_many_arguments)]
+pub fn call_to_vcf_with_progress(
+    reference_path: &Path,
+    bam_path: &Path,
+    output_path: &Path,
+    targets_path: Option<&Path>,
+    primers_path: Option<&Path>,
+    sample: &str,
+    cfg: &CallerConfig,
+    progress: Option<&(dyn Fn(ProgressEvent) + Send + Sync)>,
+) -> Result<CallSummary> {
     if !(cfg.alpha > 0.0 && cfg.alpha <= 1.0 && cfg.strand_alpha > 0.0 && cfg.strand_alpha <= 1.0)
         || cfg.min_depth == 0
         || cfg.min_alt_count == 0
@@ -709,6 +902,31 @@ pub fn call_to_vcf(
         .callable_reference_bases
         .checked_mul(3)
         .ok_or_else(|| anyhow!("too many tests"))?;
+    let mut calibration_workspace = None;
+    let mut effective_bam_path = bam_path.to_path_buf();
+    if cfg.call_indels
+        && cfg.auto_indelqual
+        && missing_indel_tags(bam_path, cfg.min_mapq, cfg.exclude_duplicates)?
+    {
+        let workspace = TemporaryWorkspace::create()?;
+        let staged_reference = workspace.stage_reference(&order, &reference)?;
+        let calibrated_bam = workspace.0.join("calibrated.bam");
+        let mut calibration = calibration::calibrate_bam(
+            &staged_reference,
+            bam_path,
+            &calibrated_bam,
+            &calibration::CalibrationConfig {
+                min_mapq: cfg.min_mapq,
+                max_depth: cfg.max_depth as u32,
+                ..Default::default()
+            },
+        )?;
+        calibration.temporary_output_removed = true;
+        summary.auto_indel_calibration = Some(calibration);
+        effective_bam_path = calibrated_bam;
+        calibration_workspace = Some(workspace);
+    }
+    let bam_path = effective_bam_path.as_path();
     let bam = bam::IndexedReader::from_path(bam_path)
         .with_context(|| format!("opening indexed BAM {}", bam_path.display()))?;
     let header = bam.header().to_owned();
@@ -728,9 +946,43 @@ pub fn call_to_vcf(
             bail!("BAM and FASTA lengths differ for {id}");
         }
     }
-    let mut out = BufWriter::new(
-        File::create(output_path).with_context(|| format!("creating {}", output_path.display()))?,
-    );
+    let stdout = output_path == Path::new("-");
+    if !stdout
+        && ((cfg.output_format == OutputFormat::Vcf
+            && output_path
+                .extension()
+                .is_some_and(|x| x == "gz" || x == "bcf"))
+            || (cfg.output_format == OutputFormat::VcfGz
+                && output_path.extension().is_some_and(|x| x == "bcf")))
+    {
+        bail!("output extension conflicts with requested format");
+    }
+    let mut temporary_bcf = None;
+    let mut out: Box<dyn Write> = match cfg.output_format {
+        OutputFormat::Vcf => {
+            if stdout {
+                Box::new(BufWriter::new(std::io::stdout()))
+            } else {
+                Box::new(BufWriter::new(File::create(output_path).with_context(
+                    || format!("creating {}", output_path.display()),
+                )?))
+            }
+        }
+        OutputFormat::VcfGz => {
+            let writer = if stdout {
+                rust_htslib::bgzf::Writer::from_stdout()
+            } else {
+                rust_htslib::bgzf::Writer::from_path(output_path)
+            }
+            .context("opening BGZF VCF output")?;
+            Box::new(writer)
+        }
+        OutputFormat::Bcf => {
+            let (temp, file) = TemporaryVcf::create()?;
+            temporary_bcf = Some(temp);
+            Box::new(BufWriter::new(file))
+        }
+    };
     write_header(&mut out, &order, &reference, ntests, sample, cfg)?;
     let mut chunks = Vec::new();
     for id in &order {
@@ -801,6 +1053,12 @@ pub fn call_to_vcf(
                     out.write_all(&records)?;
                     summary.absorb(&chunk_summary);
                     next += 1;
+                    if let Some(report) = progress {
+                        report(ProgressEvent {
+                            completed_chunks: next,
+                            total_chunks: chunks.len(),
+                        });
+                    }
                     if enqueued < chunks.len() {
                         job_tx.send(enqueued).context("dispatching BAM chunk")?;
                         enqueued += 1;
@@ -815,26 +1073,49 @@ pub fn call_to_vcf(
     });
     if let Err(error) = processing {
         drop(out);
-        let _ = std::fs::remove_file(output_path);
+        if !stdout && cfg.output_format != OutputFormat::Bcf {
+            let _ = std::fs::remove_file(output_path);
+        }
         return Err(error);
     }
-    out.flush()?;
-    if cfg.alignment_mode == AlignmentMode::LofreqLb
-        && summary.usable_observations == 0
-        && summary.missing_alignment_qualities > 0
-    {
-        drop(out);
-        let _ = std::fs::remove_file(output_path);
-        bail!("no usable lb alignment qualities found; run lofreq alnqual on the BAM or use --alignment-mode htslib");
+    let validation = (|| -> Result<()> {
+        out.flush()?;
+        if cfg.alignment_mode == AlignmentMode::LofreqLb
+            && summary.usable_observations == 0
+            && summary.missing_alignment_qualities > 0
+        {
+            bail!("no usable lb alignment qualities found; run lofreq alnqual on the BAM or use --alignment-mode htslib");
+        }
+        if cfg.call_indels
+            && summary.indel_usable_observations == 0
+            && summary.missing_indel_qualities > 0
+        {
+            bail!("no usable BI/BD indel qualities found; run indel calibration or omit --call-indels");
+        }
+        if cfg.call_indels
+            && summary.indel_event_quality_observations == 0
+            && summary.missing_indel_alignment_qualities > 0
+        {
+            bail!("no usable ai/ad indel alignment qualities found; BI/BD calibration does not create them; run lofreq alnqual on the BAM or omit --call-indels");
+        }
+        Ok(())
+    })();
+    drop(out);
+    if let Err(error) = validation {
+        if !stdout && cfg.output_format != OutputFormat::Bcf {
+            let _ = std::fs::remove_file(output_path);
+        }
+        return Err(error);
     }
-    if cfg.call_indels
-        && summary.indel_usable_observations == 0
-        && summary.missing_indel_qualities > 0
-    {
-        drop(out);
-        let _ = std::fs::remove_file(output_path);
-        bail!("no usable BI/BD indel qualities found; run lofreq indelqual, then lofreq alnqual, or omit --call-indels");
+    if let Some(temp) = temporary_bcf {
+        if let Err(error) = convert_vcf_to_bcf(&temp.0, output_path) {
+            if !stdout {
+                let _ = std::fs::remove_file(output_path);
+            }
+            return Err(error);
+        }
     }
+    drop(calibration_workspace);
     Ok(summary)
 }
 
@@ -1068,13 +1349,15 @@ fn process_chunk(
                     avg(Observation::alignment_phred),
                     if filter == "PASS" { "PASS".to_owned() } else { filter.replace(';', "&") }
                 );
-            records.push((
+            if cfg.emit_filtered || filter == "PASS" {
+                records.push((
                 pos + 1,
                 (ref_base as char).to_string(),
                 (alt as char).to_string(),
                 format!("{id}\t{}\t.\t{}\t{}\t.\t{filter}\t{info}\tDP:AD:OD:AF\t{depth}:{},{}:{other_depth}:{allele_fraction}",
                     pos + 1, ref_base as char, alt as char, ref_observations.len(), count),
-            ));
+                ));
+            }
         }
     }
     let mut by_allele: BTreeMap<(u64, String, String), IndelCandidate> = BTreeMap::new();
@@ -1112,7 +1395,9 @@ fn process_chunk(
         if candidate.filters.is_empty() {
             summary.indel_pass_alleles += 1;
         }
-        records.push(candidate.render(id));
+        if cfg.emit_filtered || candidate.filters.is_empty() {
+            records.push(candidate.render(id));
+        }
     }
     records.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
     for (_, _, _, line) in records {
@@ -1293,6 +1578,9 @@ fn process_indel_site(
                 }
             }
         };
+        if pos < chunk.end && event_observation.is_some() {
+            summary.indel_event_quality_observations += 1;
+        }
         let event = event_observation.as_ref().and_then(|o| o.event.clone());
         let molecule = MoleculeKey {
             qname: rec.qname().to_vec(),
