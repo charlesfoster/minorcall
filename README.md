@@ -36,6 +36,7 @@ If no usable `lb` qualities exist in this mode, the command fails and removes it
 For experimental short indels, prepare both `BI`/`BD` indel qualities and LoFreq `ai`/`ad` indel-alignment qualities, then enable `--call-indels`:
 
 ```sh
+samtools faidx ref.fa
 lofreq indelqual --dindel -f ref.fa -o sorted.iq.bam sorted.bam
 lofreq alnqual -b sorted.iq.bam ref.fa > sorted.iq.aq.bam
 samtools index sorted.iq.aq.bam
@@ -57,7 +58,7 @@ config.threads = 4;
 config.call_indels = true; // requires BI/BD and ai/ad as above
 let summary = call_to_vcf(
     Path::new("ref.fa"),
-    Path::new("sorted.bam"),
+    Path::new("sorted.iq.aq.bam"), // prepared as above
     Path::new("calls.vcf"),
     None, // target BED
     None, // primer mask BED
@@ -82,7 +83,7 @@ The SNV Bonferroni factor is three times the number of callable A/C/G/T referenc
 
 The VCF uses one biallelic record per observed ALT, including when several ALTs occur at the same position. This lets a strong allele remain `PASS` when a separate noise allele fails. `DP` counts all usable molecules; `AD` (`Number=R`) counts REF and the listed ALT; `OD` counts other observed alleles, so `sum(AD)+OD=DP`; `AF` (`Number=A`) is ALT/DP. `AS_FILTER` repeats the allele-specific decision. `QUAL` is `.` because a sequencing-error null p-value is not the VCF probability that the variant assertion is wrong. `FILTER=PASS` means filters were applied and passed; `FILTER=.` is never emitted. `REF` is checked against the FASTA and `POS` is one-based. Ambiguous reference positions are skipped.
 
-Indels are left normalized against the FASTA and padded with the preceding base; a leading event uses the following base. `RAWPOS` records the original one-based pileup anchor. If equivalent normalized events occur at several raw anchors, the representative record is filtered `ALIGNMENT_AMBIGUITY` rather than merging incomparable denominators. Terminal I/D events without a usable pileup anchor are not called. `DP` and `AF` for indels refer to the raw anchor's usable molecules, so equivalent normalized records can have different raw-depth semantics. Mixed viral populations do not receive synthetic diploid genotypes or phase sets. Local haplotypes belong in a separate inference output.
+Indels are left normalized against the FASTA and padded with the preceding base; a leading event uses the following base. `RAWPOS` records the original one-based pileup anchor. If equivalent normalized events occur at several raw anchors, the representative record is filtered `ALIGNMENT_AMBIGUITY` rather than merging incomparable denominators. Terminal I/D events without a usable pileup anchor are not called. For an indel candidate, reference molecules must align through its right flank; reads ending at the anchor or inside a proposed deletion are excluded from that candidate's `DP`. `DP` and `AF` refer to the raw anchor's eligible molecules, so equivalent normalized records can have different raw-depth semantics. Mixed viral populations do not receive synthetic diploid genotypes or phase sets. Local haplotypes belong in a separate inference output.
 
 ## Compatibility and intentional differences
 

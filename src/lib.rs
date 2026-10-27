@@ -14,7 +14,7 @@ pub mod stats;
 
 use anyhow::{anyhow, bail, Context, Result};
 use rust_htslib::bam::pileup::{Indel, Pileup};
-use rust_htslib::bam::record::{Aux, Record};
+use rust_htslib::bam::record::{Aux, Cigar, Record};
 use rust_htslib::{bam, bam::Read};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1128,6 +1128,41 @@ struct IndelMolecule {
     deletion_error: f64,
     event_observation: Option<indel::Observation>,
     reverse: bool,
+    /// Number of consecutively aligned reference bases after this anchor.
+    right_ref_span: usize,
+}
+
+fn right_reference_span(record: &Record, anchor: u64) -> usize {
+    let mut ref_pos = record.pos().max(0) as u64;
+    let mut found = false;
+    let mut span = 0usize;
+    for op in record.cigar().iter() {
+        match *op {
+            Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
+                let end = ref_pos + n as u64;
+                if !found && anchor >= ref_pos && anchor < end {
+                    found = true;
+                    span += (end - anchor - 1) as usize;
+                } else if found {
+                    span += n as usize;
+                }
+                ref_pos = end;
+            }
+            Cigar::Ins(_) | Cigar::Pad(_) => (),
+            Cigar::Del(n) | Cigar::RefSkip(n) => {
+                if found {
+                    break;
+                }
+                ref_pos += n as u64;
+            }
+            Cigar::SoftClip(_) | Cigar::HardClip(_) => {
+                if found {
+                    break;
+                }
+            }
+        }
+    }
+    span
 }
 
 struct IndelCandidate {
@@ -1288,14 +1323,21 @@ fn process_indel_site(
             },
             event_observation,
             reverse: rec.is_reverse(),
+            right_ref_span: right_reference_span(&rec, pos),
         };
         if let Some(old) = molecules.get_mut(&molecule) {
             if old.event != candidate.event {
                 molecules.remove(&molecule);
                 conflicts.insert(molecule);
                 incomplete = true;
-            } else if candidate.insertion_error + candidate.deletion_error
-                < old.insertion_error + old.deletion_error
+            } else if (old.event.is_some()
+                && candidate.insertion_error + candidate.deletion_error
+                    < old.insertion_error + old.deletion_error)
+                || (old.event.is_none()
+                    && (candidate.right_ref_span > old.right_ref_span
+                        || (candidate.right_ref_span == old.right_ref_span
+                            && candidate.insertion_error + candidate.deletion_error
+                                < old.insertion_error + old.deletion_error)))
             {
                 *old = candidate;
             }
@@ -1310,8 +1352,6 @@ fn process_indel_site(
         summary.indel_usable_observations += molecules.len() as u64;
     }
     let observations: Vec<_> = molecules.into_values().collect();
-    let depth = observations.len();
-    let ref_depth = observations.iter().filter(|o| o.event.is_none()).count();
     let mut events: BTreeMap<indel::Event, Vec<&IndelMolecule>> = BTreeMap::new();
     for observation in &observations {
         if let Some(event) = &observation.event {
@@ -1341,10 +1381,19 @@ fn process_indel_site(
         {
             continue;
         }
+        // A reference molecule must align through the event's right flank.
+        // Reads ending at the anchor (or inside a deletion) cannot refute it.
+        let required_span = event.deleted.len().max(1);
+        let eligible: Vec<_> = observations
+            .iter()
+            .filter(|o| o.event.as_ref() == Some(&event) || o.right_ref_span >= required_span)
+            .collect();
+        let depth = eligible.len();
+        let ref_depth = eligible.iter().filter(|o| o.event.is_none()).count();
         let count = support.len();
         let forward = support.iter().filter(|o| !o.reverse).count();
         let reverse = count - forward;
-        let (other_fw, other_rv) = observations
+        let (other_fw, other_rv) = eligible
             .iter()
             .filter(|o| o.event.as_ref() != Some(&event))
             .fold((0, 0), |(fw, rv), o| {
@@ -1356,7 +1405,7 @@ fn process_indel_site(
             });
         let strand_p = stats::fisher_two_sided(other_fw, other_rv, forward, reverse);
         let insertion = event.deleted.is_empty();
-        let probs: Vec<f64> = observations
+        let probs: Vec<f64> = eligible
             .iter()
             .map(|o| {
                 if insertion {
@@ -1420,4 +1469,44 @@ fn process_indel_site(
         });
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use super::*;
+    use rust_htslib::bam::record::CigarString;
+
+    #[test]
+    fn right_flank_requires_contiguous_reference_alignment() {
+        let mut record = Record::new();
+        let cases = [
+            (vec![Cigar::Match(3)], b"AAA".as_slice(), 0),
+            (vec![Cigar::Match(5)], b"AAAAA".as_slice(), 2),
+            (
+                vec![Cigar::Match(3), Cigar::RefSkip(2), Cigar::Match(4)],
+                b"AAAAAAA".as_slice(),
+                0,
+            ),
+            (
+                vec![Cigar::Match(3), Cigar::Del(2), Cigar::Match(4)],
+                b"AAAAAAA".as_slice(),
+                0,
+            ),
+            (
+                vec![Cigar::Match(3), Cigar::Ins(2), Cigar::Match(4)],
+                b"AAAAAAAAA".as_slice(),
+                4,
+            ),
+        ];
+        for (cigar, sequence, expected) in cases {
+            record.set(
+                b"read",
+                Some(&CigarString(cigar)),
+                sequence,
+                &vec![40; sequence.len()],
+            );
+            record.set_pos(0);
+            assert_eq!(right_reference_span(&record, 2), expected);
+        }
+    }
 }

@@ -211,6 +211,28 @@ class IndelIntegration(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(validate(vcf, fasta), 0)
 
+    def test_reads_ending_at_indel_anchor_are_not_reference_depth(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            _, bam, reference = _write_fixture(directory)
+            with (directory / "reads.sam").open("a") as handle:
+                for i in range(10):
+                    seq = reference[15:20]
+                    qualities = "I" * len(seq)
+                    handle.write(
+                        f"terminal_{i}\t0\tctg\t16\t60\t5M\t*\t0\t0\t{seq}\t{qualities}"
+                        f"\tBI:Z:{qualities}\tBD:Z:{qualities}\n"
+                    )
+            subprocess.run(["samtools", "sort", "-o", str(bam), str(directory / "reads.sam")], check=True)
+            pathlib.Path(str(bam) + ".bai").unlink()
+            subprocess.run(["samtools", "index", str(bam)], check=True)
+            proc, vcf = self.call(directory)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            records = [row.split("\t") for row in vcf.read_text().splitlines()
+                       if row and not row.startswith("#")]
+            insertion = next(row for row in records if row[1] == "19" and row[4] == "TC")
+            self.assertIn("DP=20;AD=12,8", insertion[7])
+
 
 if __name__ == "__main__":
     unittest.main()

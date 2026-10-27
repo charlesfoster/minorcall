@@ -48,6 +48,9 @@ def records(path):
 def main():
     out = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "benchmarks" / "dev_indel_validation")
     out.mkdir(parents=True, exist_ok=True)
+    # These two LoFreq commands refuse to replace their own prior results.
+    for name in ("indelqual.bam", "lofreq.vcf"):
+        (out / name).unlink(missing_ok=True)
     fasta, _, sequence = _write_fixture(out)
     commands = []
     with (out / "untagged.sam").open("w") as handle:
@@ -69,7 +72,7 @@ def main():
     )
     for name in ("minorcall", "lofreq"):
         source = out / ("minorcall.vcf" if name == "minorcall" else "lofreq.withcontig.vcf")
-        commands.append(run(["bcftools", "norm", "-f", str(fasta), "-c", "e", str(source), "-Ov", "-o", str(out / f"{name}.normalized.vcf")]))
+        commands.append(run(["bcftools", "norm", "--no-version", "-f", str(fasta), "-c", "e", str(source), "-Ov", "-o", str(out / f"{name}.normalized.vcf")]))
     minor = records(out / "minorcall.normalized.vcf")
     legacy = records(out / "lofreq.normalized.vcf")
     report = {

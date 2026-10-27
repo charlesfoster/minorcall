@@ -41,6 +41,13 @@ pub struct VcfAlleles {
 fn phred_error(q: u8) -> f64 {
     10f64.powf(-(q as f64) / 10.0)
 }
+fn mapping_error(q: u8) -> f64 {
+    if q == 0 {
+        0.5
+    } else {
+        phred_error(q)
+    }
+}
 fn acgt(b: &u8) -> bool {
     matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T')
 }
@@ -66,7 +73,7 @@ pub fn baseline_error(r: &Record, qpos: usize, kind: Kind) -> Option<(u8, f64)> 
         Kind::Deletion => b"BD",
     };
     let q = indel_qualities(r, tag)?.get(qpos).copied()?;
-    let p = 1.0 - (1.0 - phred_error(q)) * (1.0 - phred_error(r.mapq()));
+    let p = 1.0 - (1.0 - phred_error(q)) * (1.0 - mapping_error(r.mapq()));
     Some((q, p.clamp(0.0, 1.0)))
 }
 
@@ -111,7 +118,7 @@ pub fn observe_alignment(
         }
         (deleted.iter().map(u8::to_ascii_uppercase).collect(), vec![])
     };
-    let mapping_error = phred_error(r.mapq());
+    let mapping_error = mapping_error(r.mapq());
     let error_probability =
         1.0 - (1.0 - phred_error(iq)) * (1.0 - mapping_error) * (1.0 - phred_error(aq));
     Some(Observation {
@@ -264,6 +271,9 @@ mod tests {
         let o = observe_alignment(&r, b"ACGT", 0, 0, 1).unwrap();
         assert_eq!(o.event.unwrap().inserted, b"C");
         assert!((o.error_probability - (1.0 - 0.9999 * 0.999 * 0.9999)).abs() < 1e-9);
+        r.set_mapq(0);
+        let o = observe_alignment(&r, b"ACGT", 0, 0, 1).unwrap();
+        assert!((o.error_probability - (1.0 - 0.9999 * 0.5 * 0.9999)).abs() < 1e-9);
         r.remove_aux(b"ai").unwrap();
         assert!(observe_alignment(&r, b"ACGT", 0, 0, 1).is_none());
     }

@@ -16,7 +16,7 @@
         "benchmarks/dev_indel_validation/untagged.sam"
       ],
       "returncode": 0,
-      "elapsed_seconds": 0.012462708000000003,
+      "elapsed_seconds": 0.013267334000000006,
       "stderr": ""
     },
     {
@@ -30,7 +30,7 @@
         "benchmarks/dev_indel_validation/untagged.bam"
       ],
       "returncode": 0,
-      "elapsed_seconds": 0.021578874999999997,
+      "elapsed_seconds": 0.015545875,
       "stderr": ""
     },
     {
@@ -42,7 +42,7 @@
         "benchmarks/dev_indel_validation/ref.fa"
       ],
       "returncode": 0,
-      "elapsed_seconds": 0.018053749999999993,
+      "elapsed_seconds": 0.016617499999999993,
       "stderr": ""
     },
     {
@@ -52,7 +52,7 @@
         "benchmarks/dev_indel_validation/prepared.bam"
       ],
       "returncode": 0,
-      "elapsed_seconds": 0.0131415,
+      "elapsed_seconds": 0.012514167000000007,
       "stderr": ""
     },
     {
@@ -62,8 +62,8 @@
         "--offline"
       ],
       "returncode": 0,
-      "elapsed_seconds": 1.006667334,
-      "stderr": "   Compiling minorcall v0.2.0-dev.1 ()\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.97s\n"
+      "elapsed_seconds": 0.127313166,
+      "stderr": "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.10s\n"
     },
     {
       "command": [
@@ -85,7 +85,7 @@
         "37"
       ],
       "returncode": 0,
-      "elapsed_seconds": 0.6244386670000002,
+      "elapsed_seconds": 0.250738875,
       "stderr": "minorcall: 154 sites, SNVs 0 candidates/0 PASS, indels 6 candidates/1 PASS; skipped 0 unavailable SNV-quality observations -> benchmarks/dev_indel_validation/minorcall.vcf\n"
     },
     {
@@ -101,13 +101,14 @@
         "benchmarks/dev_indel_validation/prepared.bam"
       ],
       "returncode": 0,
-      "elapsed_seconds": 0.042029875000000105,
+      "elapsed_seconds": 0.05509624999999996,
       "stderr": "Number of substitution tests performed: 0\nNumber of indel tests performed: 6\n"
     },
     {
       "command": [
         "bcftools",
         "norm",
+        "--no-version",
         "-f",
         "benchmarks/dev_indel_validation/ref.fa",
         "-c",
@@ -118,13 +119,14 @@
         "benchmarks/dev_indel_validation/minorcall.normalized.vcf"
       ],
       "returncode": 0,
-      "elapsed_seconds": 0.020163042000000075,
+      "elapsed_seconds": 0.03749762499999998,
       "stderr": "Lines   total/split/joined/realigned/mismatch_removed/dup_removed/skipped:\t6/0/0/0/0/0/0\n"
     },
     {
       "command": [
         "bcftools",
         "norm",
+        "--no-version",
         "-f",
         "benchmarks/dev_indel_validation/ref.fa",
         "-c",
@@ -135,7 +137,7 @@
         "benchmarks/dev_indel_validation/lofreq.normalized.vcf"
       ],
       "returncode": 0,
-      "elapsed_seconds": 0.018957290999999987,
+      "elapsed_seconds": 0.025148625000000036,
       "stderr": "[W::bcf_hdr_check_sanity] AF should be declared as Number=A\n[W::bcf_hdr_check_sanity] SB should be declared as Number=4\nLines   total/split/joined/realigned/mismatch_removed/dup_removed/skipped:\t5/0/0/2/0/0/0\n"
     }
   ],
