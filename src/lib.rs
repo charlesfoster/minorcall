@@ -1395,6 +1395,32 @@ struct Chunk<'a> {
     end: u64,
 }
 
+/// Exclusive end of the pileup range a chunk must scan for indel anchors.
+///
+/// An indel is reported at its left-normalized position, so one anchored at or
+/// beyond `end` can still belong to a chunk ending at `end`. Normalizing an
+/// event of length `L` that starts at interbase `s` left by at least `s - end`
+/// bases needs `ref[i] == ref[i + L]` for every `i` in `[end, s)` for a
+/// deletion, and for every `i` in `[end, s - L)` for an insertion (insertions
+/// up to `L` bases past `end` can shift on their own sequence). So no event of
+/// any length up to `max_indel_len` can reach back into the chunk from beyond
+/// the largest `p_L + L`, where `p_L` is the first `i >= end` with
+/// `ref[i] != ref[i + L]`. The result never exceeds the `max_indel_shift`
+/// window, which bounds every allowed shift.
+fn indel_fetch_end(seq: &[u8], end: u64, cfg: &CallerConfig) -> u64 {
+    let end = end as usize;
+    let limit = end.saturating_add(cfg.max_indel_shift + 1).min(seq.len());
+    let mut reach = end;
+    for length in 1..=cfg.max_indel_len {
+        let mut i = end;
+        while i < limit && i + length < seq.len() && seq[i].eq_ignore_ascii_case(&seq[i + length]) {
+            i += 1;
+        }
+        reach = reach.max(i + length);
+    }
+    reach.min(limit) as u64
+}
+
 fn process_chunk(
     bam: &mut bam::IndexedReader,
     chunk: Chunk<'_>,
@@ -1407,10 +1433,7 @@ fn process_chunk(
     let Chunk { id, seq, tid, .. } = chunk;
     let reference_c = CString::new(seq).context("NUL byte in reference")?;
     let fetch_end = if cfg.call_indels {
-        chunk
-            .end
-            .saturating_add(cfg.max_indel_shift as u64 + 1)
-            .min(seq.len() as u64)
+        indel_fetch_end(seq, chunk.end, cfg)
     } else {
         chunk.end
     };
@@ -2443,5 +2466,76 @@ mod caller_tests {
             record.set_pos(0);
             assert_eq!(right_reference_span(&record, 2), expected);
         }
+    }
+
+    /// No indel anchored beyond the fetch window can normalize back into the
+    /// chunk, for every event of every allowed length in repetitive sequence.
+    #[test]
+    fn indel_fetch_window_covers_every_event_that_can_shift_into_the_chunk() {
+        let cfg = CallerConfig {
+            max_indel_len: 4,
+            ..Default::default()
+        };
+        let mut shifted_in = 0;
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..12 {
+            let alphabet: &[u8] = if round % 2 == 0 { b"AC" } else { b"ACGT" };
+            let seq: Vec<u8> = (0..120)
+                .map(|i| {
+                    // Runs of a repeat unit make long left shifts possible.
+                    if (i / 17) % 2 == 0 {
+                        alphabet[(i % (1 + round % 3)) % alphabet.len()]
+                    } else {
+                        alphabet[(next() % alphabet.len() as u64) as usize]
+                    }
+                })
+                .collect();
+            for end in [10usize, 30, 47, 80] {
+                let window = indel_fetch_end(&seq, end as u64, &cfg) as usize;
+                assert!(window >= end && window <= seq.len());
+                for start in end + 1..seq.len() - 7 {
+                    for length in 1..=cfg.max_indel_len {
+                        let mut events = vec![indel::Event {
+                            start,
+                            deleted: seq[start..start + length].to_vec(),
+                            inserted: vec![],
+                        }];
+                        for code in 0..(alphabet.len().pow(length as u32)) {
+                            let inserted = (0..length)
+                                .map(|k| {
+                                    alphabet[code / alphabet.len().pow(k as u32) % alphabet.len()]
+                                })
+                                .collect();
+                            events.push(indel::Event {
+                                start,
+                                deleted: vec![],
+                                inserted,
+                            });
+                        }
+                        for event in events {
+                            let Some(vcf) = indel::normalize(&event, &seq) else {
+                                continue;
+                            };
+                            let output_pos0 = vcf.pos - 1;
+                            if output_pos0 < end {
+                                shifted_in += 1;
+                                // Anchored at column start - 1, which must be scanned.
+                                assert!(
+                                    start - 1 < window,
+                                    "round {round} end {end} start {start} {event:?} window {window}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(shifted_in > 100, "only {shifted_in} events shifted in");
     }
 }
