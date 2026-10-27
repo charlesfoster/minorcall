@@ -1,3 +1,4 @@
 /target/
+.minorcall-git/
 **/__pycache__/
 *.pyc
