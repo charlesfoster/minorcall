@@ -12,6 +12,7 @@
 
 pub mod alignment_prep;
 pub mod alignment_quality;
+pub mod bam_io;
 pub mod calibration;
 pub mod indel;
 mod read_identity;
@@ -22,6 +23,7 @@ pub mod stats;
 pub use snv_model::{SnvCalibrationSummary, SnvErrorModel};
 
 use anyhow::{anyhow, bail, Context, Result};
+use bam_io::BamIo;
 use read_identity::{molecule_key, read_key, KeyMap, SiteMolecules};
 use rust_htslib::bam::pileup::{Indel, Pileup};
 use rust_htslib::bam::record::{Aux, Cigar, Record};
@@ -888,8 +890,14 @@ impl Drop for TemporaryWorkspace {
     }
 }
 
-fn missing_indel_tags(bam_path: &Path, min_mapq: u8, exclude_duplicates: bool) -> Result<bool> {
-    let mut reader = bam::Reader::from_path(bam_path)
+fn missing_indel_tags(
+    bam_path: &Path,
+    min_mapq: u8,
+    exclude_duplicates: bool,
+    io: &BamIo,
+) -> Result<bool> {
+    let mut reader = io
+        .reader(bam_path)
         .with_context(|| format!("opening {} to inspect BI/BD", bam_path.display()))?;
     for record in reader.records() {
         let record = record?;
@@ -1057,57 +1065,106 @@ pub fn call_to_vcf_with_progress(
         .ok_or_else(|| anyhow!("too many tests"))?;
     let mut calibration_workspace = None;
     let mut effective_bam_path = bam_path.to_path_buf();
-    if cfg.call_indels
+    // Whole-file passes decompress on the worker threads; working copies are
+    // deleted after the run, so they are written with fast compression.
+    let scan_io = BamIo {
+        threads: cfg.threads,
+        fast_compression: false,
+    };
+    let temp_io = BamIo {
+        threads: cfg.threads,
+        fast_compression: true,
+    };
+    let need_indel_quality = cfg.call_indels
         && cfg.auto_indelqual
-        && missing_indel_tags(bam_path, cfg.min_mapq, cfg.exclude_duplicates)?
-    {
+        && missing_indel_tags(bam_path, cfg.min_mapq, cfg.exclude_duplicates, &scan_io)?;
+    // BI/BD tags do not affect which alignment tags are missing, so this can be
+    // decided on the input even when BI/BD are about to be added.
+    let need_alignment_quality = cfg.auto_alnqual
+        && (cfg.call_indels || cfg.alignment_mode == AlignmentMode::LofreqLb)
+        && alignment_prep::bam_has_missing_tags_with(
+            bam_path,
+            cfg.alignment_mode == AlignmentMode::LofreqLb,
+            cfg.max_aligned_event,
+            &scan_io,
+        )?;
+    let calibration_config = calibration::CalibrationConfig {
+        min_mapq: cfg.min_mapq,
+        max_depth: cfg.max_depth as u32,
+        max_phred: cfg.indel_calibration_max_phred,
+        ..Default::default()
+    };
+    let prep_config = alignment_prep::AlignmentPrepConfig {
+        redo: false,
+        include_lb: cfg.alignment_mode == AlignmentMode::LofreqLb,
+        max_event: cfg.max_aligned_event,
+    };
+    if need_indel_quality {
         if let Some(report) = progress {
             report(ProgressEvent::stage(Stage::CalibratingIndelQualities));
         }
         let workspace = TemporaryWorkspace::create()?;
         let staged_reference = workspace.stage_reference(&order, &reference)?;
-        let calibrated_bam = workspace.0.join("calibrated.bam");
-        let mut calibration = calibration::calibrate_bam(
-            &staged_reference,
-            bam_path,
-            &calibrated_bam,
-            &calibration::CalibrationConfig {
-                min_mapq: cfg.min_mapq,
-                max_depth: cfg.max_depth as u32,
-                max_phred: cfg.indel_calibration_max_phred,
-                ..Default::default()
-            },
-        )?;
-        calibration.temporary_output_removed = true;
-        summary.auto_indel_calibration = Some(calibration);
-        effective_bam_path = calibrated_bam;
+        if need_alignment_quality {
+            // One rewriting pass adds BI/BD and the alignment-quality tags,
+            // so only a single working BAM is written.
+            let aligned_bam = workspace.0.join("aligned.bam");
+            let header = bam::Reader::from_path(bam_path)
+                .with_context(|| format!("opening {}", bam_path.display()))?
+                .header()
+                .clone();
+            let mut annotator = alignment_prep::Annotator::new(&reference, header, &prep_config)?;
+            let mut annotate = |record: &mut Record| annotator.annotate(record);
+            let start_aligning = || {
+                if let Some(report) = progress {
+                    report(ProgressEvent::stage(Stage::AligningReads));
+                }
+            };
+            let mut calibration = calibration::calibrate_bam_with(
+                &staged_reference,
+                bam_path,
+                &aligned_bam,
+                &calibration_config,
+                &temp_io,
+                Some(calibration::FusedPass {
+                    header_comment: alignment_prep::HEADER_COMMENT,
+                    on_rewrite: &start_aligning,
+                    record: &mut annotate,
+                }),
+            )?;
+            calibration.temporary_output_removed = true;
+            summary.auto_indel_calibration = Some(calibration);
+            let mut preparation = annotator.finish(&aligned_bam);
+            preparation.temporary_output_removed = true;
+            summary.auto_alignment_preparation = Some(preparation);
+            effective_bam_path = aligned_bam;
+        } else {
+            let calibrated_bam = workspace.0.join("calibrated.bam");
+            let mut calibration = calibration::calibrate_bam_with(
+                &staged_reference,
+                bam_path,
+                &calibrated_bam,
+                &calibration_config,
+                &temp_io,
+                None,
+            )?;
+            calibration.temporary_output_removed = true;
+            summary.auto_indel_calibration = Some(calibration);
+            effective_bam_path = calibrated_bam;
+        }
         calibration_workspace = Some(workspace);
-    }
-    if cfg.auto_alnqual
-        && (cfg.call_indels || cfg.alignment_mode == AlignmentMode::LofreqLb)
-        && alignment_prep::bam_has_missing_tags(
-            &effective_bam_path,
-            cfg.alignment_mode == AlignmentMode::LofreqLb,
-            cfg.max_aligned_event,
-        )?
-    {
+    } else if need_alignment_quality {
         if let Some(report) = progress {
             report(ProgressEvent::stage(Stage::AligningReads));
         }
-        let workspace = match calibration_workspace.take() {
-            Some(existing) => existing,
-            None => TemporaryWorkspace::create()?,
-        };
+        let workspace = TemporaryWorkspace::create()?;
         let aligned_bam = workspace.0.join("aligned.bam");
-        let mut preparation = alignment_prep::annotate_bam(
+        let mut preparation = alignment_prep::annotate_bam_with(
             reference_path,
-            &effective_bam_path,
+            bam_path,
             &aligned_bam,
-            &alignment_prep::AlignmentPrepConfig {
-                redo: false,
-                include_lb: cfg.alignment_mode == AlignmentMode::LofreqLb,
-                max_event: cfg.max_aligned_event,
-            },
+            &prep_config,
+            &temp_io,
         )?;
         preparation.temporary_output_removed = true;
         summary.auto_alignment_preparation = Some(preparation);

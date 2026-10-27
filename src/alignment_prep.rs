@@ -1,7 +1,8 @@
 //! Streaming BAM annotation with native base and indel alignment qualities.
 
 use crate::alignment_quality;
-use crate::read_fasta;
+use crate::bam_io::BamIo;
+use crate::{read_fasta, Reference};
 use anyhow::{bail, Context, Result};
 use rust_htslib::bam::record::{Aux, Record};
 use rust_htslib::{bam, bam::Read};
@@ -64,7 +65,18 @@ pub fn missing_tags(r: &Record, include_lb: bool, max_event: usize) -> bool {
 
 /// Scan an input BAM for requested missing tags without changing it.
 pub fn bam_has_missing_tags(bam_path: &Path, include_lb: bool, max_event: usize) -> Result<bool> {
-    let mut reader = bam::Reader::from_path(bam_path)
+    bam_has_missing_tags_with(bam_path, include_lb, max_event, &BamIo::default())
+}
+
+/// [`bam_has_missing_tags`] decompressing on `io.threads` threads.
+pub fn bam_has_missing_tags_with(
+    bam_path: &Path,
+    include_lb: bool,
+    max_event: usize,
+    io: &BamIo,
+) -> Result<bool> {
+    let mut reader = io
+        .reader(bam_path)
         .with_context(|| format!("opening {} to inspect alignment tags", bam_path.display()))?;
     for record in reader.records() {
         if missing_tags(&record?, include_lb, max_event) {
@@ -72,6 +84,107 @@ pub fn bam_has_missing_tags(bam_path: &Path, include_lb: bool, max_event: usize)
         }
     }
     Ok(false)
+}
+
+/// `@CO` comment marking a BAM that has been through native annotation.
+pub const HEADER_COMMENT: &[u8] = b"minorcall_alignment_quality=native_pair_hmm_v1; lb/ai/ad; LoFreq-inspired independent Rust implementation";
+
+/// Adds native lb/ai/ad tags to records one at a time and tallies the
+/// preparation summary. Used by [`annotate_bam`] and, as an extra step of the
+/// BI/BD rewriting pass, by the caller's automatic preparation.
+pub struct Annotator<'a> {
+    reference: &'a Reference,
+    header: bam::HeaderView,
+    config: AlignmentPrepConfig,
+    summary: AlignmentPrepSummary,
+}
+
+impl<'a> Annotator<'a> {
+    /// Check that the BAM and FASTA agree on contigs and lengths.
+    pub fn new(
+        reference: &'a Reference,
+        header: bam::HeaderView,
+        config: &AlignmentPrepConfig,
+    ) -> Result<Self> {
+        for tid in 0..header.target_count() {
+            let id = std::str::from_utf8(header.tid2name(tid))?;
+            let Some(seq) = reference.get(id) else {
+                bail!("BAM contig {id} absent from FASTA");
+            };
+            if header.target_len(tid) != Some(seq.len() as u64) {
+                bail!("BAM and FASTA lengths differ for {id}");
+            }
+        }
+        Ok(Self {
+            reference,
+            header,
+            config: *config,
+            summary: AlignmentPrepSummary {
+                method: "native_pair_hmm_v1",
+                config: Some(*config),
+                ..Default::default()
+            },
+        })
+    }
+
+    pub fn annotate(&mut self, record: &mut Record) -> Result<()> {
+        let summary = &mut self.summary;
+        let config = &self.config;
+        let before = [
+            valid_tag(record, b"lb"),
+            valid_tag(record, b"ai"),
+            valid_tag(record, b"ad"),
+        ];
+        if !record.is_unmapped() && record.tid() >= 0 {
+            let id = std::str::from_utf8(self.header.tid2name(record.tid() as u32))?;
+            let outcome = alignment_quality::annotate_record(
+                record,
+                &self.reference[id],
+                config.redo,
+                config.include_lb,
+                config.max_event,
+            )?;
+            summary.unsupported_events += outcome.unsupported_events;
+            summary.skipped_missing_base_qualities +=
+                u64::from(outcome.skipped_missing_base_qualities);
+            summary.skipped_unresolved_alignments +=
+                u64::from(outcome.skipped_unresolved_alignment);
+        }
+        let after = [
+            valid_tag(record, b"lb"),
+            valid_tag(record, b"ai"),
+            valid_tag(record, b"ad"),
+        ];
+        summary.lb_added += u64::from(after[0] && (!before[0] || config.redo));
+        summary.ai_added += u64::from(after[1] && (!before[1] || config.redo));
+        summary.ad_added += u64::from(after[2] && (!before[2] || config.redo));
+        if alignment_quality::longest_event(record) > config.max_event {
+            summary.unsupported_indel_records += 1;
+        }
+        summary.records_written += 1;
+        Ok(())
+    }
+
+    /// The summary, with the output BAM and its index recorded.
+    pub fn finish(mut self, output_path: &Path) -> AlignmentPrepSummary {
+        let extension = match index_type_for(&self.header) {
+            bam::index::Type::Csi(_) => ".csi",
+            bam::index::Type::Bai => ".bai",
+        };
+        self.summary.output_bam = output_path.to_path_buf();
+        self.summary.output_index = PathBuf::from(format!("{}{extension}", output_path.display()));
+        self.summary
+    }
+}
+
+/// Index type for an output BAM with this header: CSI when a contig is too
+/// long for BAI.
+pub fn index_type_for(header: &bam::HeaderView) -> bam::index::Type {
+    if (0..header.target_count()).any(|tid| header.target_len(tid).unwrap_or(0) >= 1 << 29) {
+        bam::index::Type::Csi(14)
+    } else {
+        bam::index::Type::Bai
+    }
 }
 
 /// Add native lb/ai/ad tags to an indexed, coordinate-sorted BAM and create a
@@ -82,6 +195,23 @@ pub fn annotate_bam(
     bam_path: &Path,
     output_path: &Path,
     config: &AlignmentPrepConfig,
+) -> Result<AlignmentPrepSummary> {
+    annotate_bam_with(
+        reference_path,
+        bam_path,
+        output_path,
+        config,
+        &BamIo::default(),
+    )
+}
+
+/// [`annotate_bam`] with BGZF threads and optional fast compression.
+pub fn annotate_bam_with(
+    reference_path: &Path,
+    bam_path: &Path,
+    output_path: &Path,
+    config: &AlignmentPrepConfig,
+    io: &BamIo,
 ) -> Result<AlignmentPrepSummary> {
     if bam_path == output_path {
         bail!("input and output BAM paths must differ");
@@ -97,75 +227,17 @@ pub fn annotate_bam(
     {
         bail!("alignment annotation requires @HD SO:coordinate");
     }
-    for tid in 0..header.target_count() {
-        let id = std::str::from_utf8(header.tid2name(tid))?;
-        let Some(seq) = reference.get(id) else {
-            bail!("BAM contig {id} absent from FASTA");
-        };
-        if header.target_len(tid) != Some(seq.len() as u64) {
-            bail!("BAM and FASTA lengths differ for {id}");
-        }
-    }
+    let mut annotator = Annotator::new(&reference, header.clone(), config)?;
     let mut out_header = bam::Header::from_template(&header);
-    out_header.push_comment(b"minorcall_alignment_quality=native_pair_hmm_v1; lb/ai/ad; LoFreq-inspired independent Rust implementation");
-    let mut writer = bam::Writer::from_path(output_path, &out_header, bam::Format::Bam)
-        .with_context(|| format!("creating {}", output_path.display()))?;
-    let mut reader = bam::Reader::from_path(bam_path)?;
-    let mut summary = AlignmentPrepSummary {
-        method: "native_pair_hmm_v1",
-        config: Some(*config),
-        output_bam: output_path.to_path_buf(),
-        ..Default::default()
-    };
+    out_header.push_comment(HEADER_COMMENT);
+    let mut writer = io.writer(output_path, &out_header)?;
+    let mut reader = io.reader(bam_path)?;
     for record in reader.records() {
         let mut record = record?;
-        let before = [
-            valid_tag(&record, b"lb"),
-            valid_tag(&record, b"ai"),
-            valid_tag(&record, b"ad"),
-        ];
-        if !record.is_unmapped() && record.tid() >= 0 {
-            let id = std::str::from_utf8(header.tid2name(record.tid() as u32))?;
-            let outcome = alignment_quality::annotate_record(
-                &mut record,
-                &reference[id],
-                config.redo,
-                config.include_lb,
-                config.max_event,
-            )?;
-            summary.unsupported_events += outcome.unsupported_events;
-            summary.skipped_missing_base_qualities +=
-                u64::from(outcome.skipped_missing_base_qualities);
-            summary.skipped_unresolved_alignments +=
-                u64::from(outcome.skipped_unresolved_alignment);
-        }
-        let after = [
-            valid_tag(&record, b"lb"),
-            valid_tag(&record, b"ai"),
-            valid_tag(&record, b"ad"),
-        ];
-        summary.lb_added += u64::from(after[0] && (!before[0] || config.redo));
-        summary.ai_added += u64::from(after[1] && (!before[1] || config.redo));
-        summary.ad_added += u64::from(after[2] && (!before[2] || config.redo));
-        if alignment_quality::longest_event(&record) > config.max_event {
-            summary.unsupported_indel_records += 1;
-        }
+        annotator.annotate(&mut record)?;
         writer.write(&record)?;
-        summary.records_written += 1;
     }
     drop(writer);
-    let long_contig =
-        (0..header.target_count()).any(|tid| header.target_len(tid).unwrap_or(0) >= 1 << 29);
-    let index_type = if long_contig {
-        bam::index::Type::Csi(14)
-    } else {
-        bam::index::Type::Bai
-    };
-    bam::index::build(output_path, None, index_type, 1).context("indexing annotated BAM")?;
-    summary.output_index = PathBuf::from(format!(
-        "{}{}",
-        output_path.display(),
-        if long_contig { ".csi" } else { ".bai" }
-    ));
-    Ok(summary)
+    io.index(output_path, index_type_for(&header))?;
+    Ok(annotator.finish(output_path))
 }
