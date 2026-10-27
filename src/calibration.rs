@@ -24,6 +24,11 @@ const BINS: usize = 9; // homopolymer run lengths 1..=8, with 9 meaning >=9
 /// anchor (the deleted base) and cross-fitted over reference blocks.
 const BASES: usize = 4;
 const CELLS: usize = BINS * BASES;
+/// Site-to-site variation of the indel error rate is fitted separately for
+/// these homopolymer-length classes (runs of 1, 2, 3-4 and 5 or more bases).
+pub(crate) const DISPERSION_CLASSES: usize = 4;
+/// Fewer fitted loci than this in a class borrow the class below it.
+const MIN_DISPERSION_LOCI: u64 = 100;
 const TILE: usize = 65_536;
 const FLANK: usize = 16;
 /// Reference positions per estimation task. Tasks are independent, so the
@@ -80,6 +85,14 @@ pub struct CalibrationSummary {
     pub insertion_cells: Vec<BinSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deletion_cells: Vec<BinSummary>,
+    /// With `context`: site-to-site variation of the error rate per
+    /// homopolymer-length class (`runs 1, 2, 3-4, 5+`), see [`IndelDispersion`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispersion: Option<IndelDispersion>,
+    /// Loci (with an expected count of at least 1e-3) behind each class's fit,
+    /// as `[insertion, deletion]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispersion_loci: Option<[[u64; DISPERSION_CLASSES]; 2]>,
     pub excluded_high_alt_loci: u64,
     pub excluded_depth_loci: u64,
     pub training_loci: u64,
@@ -101,7 +114,45 @@ struct Counts {
 
 /// Counts per cross-fitting fold and (base, run length) cell.
 type FoldedCounts = Vec<[Counts; CELLS]>;
-type CalibrationEstimate = (FoldedCounts, FoldedCounts, u64, u64, u64);
+/// Training loci grouped by (fold, cell, insertions, deletions, ln reads in
+/// tenths): their counts are compared with the cross-fitted rate to measure
+/// site-to-site variation. Insertion and deletion counts are capped.
+type SiteGroups = HashMap<(u8, u8, u8, u8, i16), u64>;
+type CalibrationEstimate = (FoldedCounts, FoldedCounts, u64, u64, u64, SiteGroups);
+
+/// Counts at or above this are pooled when grouping loci for the dispersion fit.
+const SITE_COUNT_CAP: u32 = 10;
+
+/// Homopolymer-length class of a run-length bin (0-based, 8 meaning 9 or more).
+pub(crate) fn dispersion_class(bin: usize) -> usize {
+    match bin {
+        0 => 0,
+        1 => 1,
+        2 | 3 => 2,
+        _ => 3,
+    }
+}
+
+/// Gamma variance of the site-varying indel error rate per homopolymer-length
+/// class, fitted on the sample's own non-variant anchors with cross-fitted
+/// expectations. Zero means no measurable over-dispersion.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct IndelDispersion {
+    pub insertion: [f64; DISPERSION_CLASSES],
+    pub deletion: [f64; DISPERSION_CLASSES],
+}
+
+impl IndelDispersion {
+    /// Variance for an event at an anchor whose reference run-length bin is `bin`.
+    pub(crate) fn phi(&self, insertion: bool, bin: usize) -> f64 {
+        let table = if insertion {
+            &self.insertion
+        } else {
+            &self.deletion
+        };
+        table[dispersion_class(bin)]
+    }
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Allele {
@@ -143,7 +194,7 @@ fn context_base(reference: &[u8], offset: usize, anchor: usize) -> Option<usize>
 
 /// Bin the homopolymer touching the interbase site immediately after `anchor`.
 /// A change of base at the site uses the longer adjacent run.
-fn context_bin(reference: &[u8], offset: usize, anchor: usize) -> Option<usize> {
+pub(crate) fn context_bin(reference: &[u8], offset: usize, anchor: usize) -> Option<usize> {
     let site = anchor.checked_add(1)?;
     let left = site
         .checked_sub(offset + 1)
@@ -247,7 +298,7 @@ fn estimate_task(
     total: &mut CalibrationEstimate,
 ) -> Result<()> {
     let (name, len) = &targets[tid];
-    let (ins, del, high_alt, high_depth, loci) = total;
+    let (ins, del, high_alt, high_depth, loci, groups) = total;
     let ref_start = start.saturating_sub(FLANK);
     let ref_end = (end + FLANK).min(*len);
     let sequence = fetched_tile(fa, name, *len, ref_start, ref_end)?;
@@ -312,6 +363,17 @@ fn estimate_task(
             *high_alt += 1;
             continue;
         }
+        if config.context {
+            *groups
+                .entry((
+                    fold as u8,
+                    cell as u8,
+                    i_count.min(SITE_COUNT_CAP) as u8,
+                    d_count.min(SITE_COUNT_CAP) as u8,
+                    ((n as f64).ln() * 10.0).round() as i16,
+                ))
+                .or_insert(0) += 1;
+        }
         ins[fold][cell].observations += n as u64;
         ins[fold][cell].indels += i_count as u64;
         del[fold][cell].observations += n as u64;
@@ -328,6 +390,7 @@ fn empty_estimate() -> CalibrationEstimate {
         0,
         0,
         0,
+        SiteGroups::default(),
     )
 }
 
@@ -376,7 +439,7 @@ fn estimate(
         })?
     };
     let mut total = empty_estimate();
-    for (ins, del, high_alt, high_depth, loci) in parts {
+    for (ins, del, high_alt, high_depth, loci, groups) in parts {
         for fold in 0..crate::error_model::FOLDS {
             for cell in 0..CELLS {
                 total.0[fold][cell].observations += ins[fold][cell].observations;
@@ -388,6 +451,9 @@ fn estimate(
         total.2 += high_alt;
         total.3 += high_depth;
         total.4 += loci;
+        for (key, n) in groups {
+            *total.5.entry(key).or_insert(0) += n;
+        }
     }
     Ok(total)
 }
@@ -414,6 +480,101 @@ fn phred_table(counts: &[Counts; BINS], config: &CalibrationConfig) -> [BinSumma
             phred,
         }
     })
+}
+
+/// Indel counts are sparse (a typical anchor expects far fewer than one event),
+/// so a handful of real low-frequency indels would otherwise drive the fit:
+/// counts above a few times the expectation count as "at least this many".
+fn indel_censor(mu: f64) -> u32 {
+    (3.0 + (2.0 * mu).ceil()).min(f64::from(SITE_COUNT_CAP)) as u32
+}
+/// Upper limit of the fitted gamma variance. Real indel errors are strongly
+/// clustered (fitted values reach the search limit of about 16), but on
+/// simulated reads with known truth an unbounded fit costs a fifth of the true
+/// 1-2% indels; 1 keeps almost all of them and removes most false positives.
+const INDEL_DISPERSION_MAX: f64 = 1.0;
+/// Assumed share of anchors carrying a real indel the exclusion rule missed.
+const INDEL_CONTAMINATION: f64 = 3e-3;
+
+/// Posterior mean error rate per cell, shrunk to the cell's run-length bin as
+/// in [`phred_cells`] but without the upper-bound margin.
+fn mean_cells(cells: &[Counts; CELLS], config: &CalibrationConfig) -> [f64; CELLS] {
+    let runs = by_run(cells);
+    let n: u64 = runs.iter().map(|c| c.observations).sum();
+    let e: u64 = runs.iter().map(|c| c.indels).sum();
+    let strength = config.prior_observations;
+    let global = (e as f64 + config.prior_error_rate * strength) / (n as f64 + strength);
+    let parent: Vec<f64> = runs
+        .iter()
+        .map(|c| (c.indels as f64 + global * strength) / (c.observations as f64 + strength))
+        .collect();
+    std::array::from_fn(|i| {
+        let c = cells[i];
+        (c.indels as f64 + parent[i % BINS] * strength) / (c.observations as f64 + strength)
+    })
+}
+
+/// Site-to-site variation of the insertion and deletion error rates. Each
+/// training locus's count is compared with the rate cross-fitted without its
+/// own fold, so a locus never sets its own expectation; a negative-binomial
+/// likelihood then gives the gamma variance per homopolymer-length class.
+fn fit_dispersion(
+    groups: &SiteGroups,
+    ins: &FoldedCounts,
+    del: &FoldedCounts,
+    config: &CalibrationConfig,
+) -> (IndelDispersion, [[u64; DISPERSION_CLASSES]; 2]) {
+    let rates = |folded: &FoldedCounts| -> Vec<[f64; CELLS]> {
+        (0..folded.len())
+            .map(|f| mean_cells(&pooled(folded, Some(f)), config))
+            .collect()
+    };
+    let (ins_rate, del_rate) = (rates(ins), rates(del));
+    // Sorted keys keep the floating-point sums independent of hash order.
+    let mut keys: Vec<_> = groups.iter().collect();
+    keys.sort_by_key(|(k, _)| **k);
+    let mut stats: [[Vec<(u32, f64, u64)>; DISPERSION_CLASSES]; 2] = Default::default();
+    let mut loci = [[0u64; DISPERSION_CLASSES]; 2];
+    for (&(fold, cell, ki, kd, ln_n), &count) in keys {
+        let n = (f64::from(ln_n) / 10.0).exp();
+        let class = dispersion_class(cell as usize % BINS);
+        for (t, k, rate) in [
+            (0, ki, ins_rate[fold as usize][cell as usize]),
+            (1, kd, del_rate[fold as usize][cell as usize]),
+        ] {
+            let mu = n * rate;
+            stats[t][class].push((u32::from(k), mu, count));
+            if mu >= 1e-3 {
+                loci[t][class] += count;
+            }
+        }
+    }
+    let mut out = IndelDispersion::default();
+    for t in 0..2 {
+        let mut previous = 0.0;
+        for class in 0..DISPERSION_CLASSES {
+            let phi = if loci[t][class] >= MIN_DISPERSION_LOCI {
+                crate::error_model::estimate_dispersion_censored(
+                    stats[t][class].iter().copied(),
+                    &crate::error_model::Censoring {
+                        cap: indel_censor,
+                        contamination: INDEL_CONTAMINATION,
+                    },
+                )
+            } else {
+                previous
+            };
+            let phi = phi.min(INDEL_DISPERSION_MAX);
+            previous = phi;
+            let table = if t == 0 {
+                &mut out.insertion
+            } else {
+                &mut out.deletion
+            };
+            table[class] = phi;
+        }
+    }
+    (out, loci)
 }
 
 const NO_BIN: u8 = u8::MAX;
@@ -658,7 +819,7 @@ fn add_tags(
 
 fn method(config: &CalibrationConfig) -> &'static str {
     if config.context {
-        "context_homopolymer_base_crossfit_v2"
+        "context_homopolymer_base_crossfit_dispersion_v3"
     } else {
         "context_homopolymer_empirical_v1"
     }
@@ -731,11 +892,14 @@ pub fn calibrate_bam_with(
     if targets.iter().any(|(_, len)| *len == 0) {
         bail!("BAM has a reference with zero or unknown length");
     }
-    let (ins, del, excluded_high_alt_loci, excluded_depth_loci, training_loci) =
+    let (ins, del, excluded_high_alt_loci, excluded_depth_loci, training_loci, groups) =
         estimate(reference, bam_path, &targets, config, io.threads)?;
     if training_loci == 0 {
         bail!("no usable reference observations for indel calibration");
     }
+    let dispersion = config
+        .context
+        .then(|| fit_dispersion(&groups, &ins, &del, config));
     let (insertion_tables, insertion_bins, insertion_cells) = PhredTables::new(&ins, config);
     let (deletion_tables, deletion_bins, deletion_cells) = PhredTables::new(&del, config);
     let mut out_header = bam::Header::from_template(&header);
@@ -823,6 +987,8 @@ pub fn calibrate_bam_with(
         deletion_bins,
         insertion_cells,
         deletion_cells,
+        dispersion: dispersion.map(|d| d.0),
+        dispersion_loci: dispersion.map(|d| d.1),
         excluded_high_alt_loci,
         excluded_depth_loci,
         training_loci,
@@ -881,6 +1047,45 @@ mod tests {
         assert!(PhredTables::new(&empty, &config).0.folds[0]
             .iter()
             .all(|&q| q <= 20));
+    }
+
+    #[test]
+    fn dispersion_is_fitted_only_where_site_counts_vary_more_than_poisson() {
+        let config = CalibrationConfig {
+            context: true,
+            ..Default::default()
+        };
+        // One cell (A, run of 5): 20 000 observations at 1e-3 in each of 5 folds.
+        let cell = 4;
+        let mut ins: FoldedCounts = vec![[Counts::default(); CELLS]; crate::error_model::FOLDS];
+        for fold in &mut ins {
+            fold[cell] = Counts {
+                observations: 20_000,
+                indels: 20,
+            };
+        }
+        let del = ins.clone();
+        // 200 loci of 100 reads: deletions 0 or 1 for a flat rate, but a tenth
+        // of the loci hold 5 (hot) and the rest none when clustered.
+        let key = |fold: usize, k: u8| (fold as u8, cell as u8, 0u8, k, 46i16);
+        let mut flat = SiteGroups::new();
+        let mut clustered = SiteGroups::new();
+        for fold in 0..crate::error_model::FOLDS {
+            flat.insert(key(fold, 0), 3_600);
+            flat.insert(key(fold, 1), 360);
+            flat.insert(key(fold, 2), 18);
+            clustered.insert(key(fold, 0), 3_700);
+            clustered.insert(key(fold, 3), 30);
+            clustered.insert(key(fold, 6), 10);
+        }
+        let (flat_fit, _) = fit_dispersion(&flat, &ins, &del, &config);
+        let (clustered_fit, loci) = fit_dispersion(&clustered, &ins, &del, &config);
+        let class = dispersion_class(cell);
+        assert!(flat_fit.deletion[class] < 0.2, "{flat_fit:?}");
+        assert!(clustered_fit.deletion[class] > 0.5, "{clustered_fit:?}");
+        assert!(loci[1][class] > 0);
+        let del_cell = |d: &IndelDispersion| d.phi(false, cell);
+        assert_eq!(del_cell(&clustered_fit), clustered_fit.deletion[class]);
     }
 
     #[test]

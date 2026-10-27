@@ -1345,6 +1345,11 @@ pub fn call_to_vcf_with_progress(
     } else {
         ErrorModel::Simple(SnvErrorModel::nominal())
     };
+    let indel_dispersion = summary
+        .auto_indel_calibration
+        .as_ref()
+        .and_then(|c| c.dispersion)
+        .unwrap_or_default();
     let workers = cfg.threads.min(chunks.len());
     let window = workers.saturating_mul(2);
     let processing = std::thread::scope(|scope| -> Result<()> {
@@ -1382,6 +1387,7 @@ pub fn call_to_vcf_with_progress(
                         cfg,
                         ntests,
                         snv_model,
+                        indel_dispersion,
                     );
                     let failed = result.is_err();
                     if tx.send((index, result)).is_err() || failed {
@@ -1524,6 +1530,7 @@ fn process_chunk(
     cfg: &CallerConfig,
     ntests: u64,
     snv_model: &ErrorModel,
+    indel_dispersion: calibration::IndelDispersion,
 ) -> Result<(Vec<u8>, CallSummary)> {
     let Chunk { id, seq, tid, .. } = chunk;
     let reference_c = CString::new(seq).context("NUL byte in reference")?;
@@ -1571,6 +1578,7 @@ fn process_chunk(
                 amplicons,
                 cfg,
                 ntests,
+                indel_dispersion,
                 &mut summary,
             )?);
         }
@@ -2172,6 +2180,7 @@ fn process_indel_site(
     amplicons: &artifact::Amplicons,
     cfg: &CallerConfig,
     snv_tests: u64,
+    dispersion: calibration::IndelDispersion,
     summary: &mut CallSummary,
 ) -> Result<Vec<IndelCandidate>> {
     let pos = pileup.pos() as u64;
@@ -2464,8 +2473,13 @@ fn process_indel_site(
             .iter()
             .any(|o| !o.event_observation.as_ref().unwrap().alignment_scored);
         let label = cigar_only && cfg.long_indels == LongIndelPolicy::Label;
+        let phi = calibration::context_bin(chunk.seq, 0, pos as usize)
+            .map_or(0.0, |bin| dispersion.phi(insertion, bin));
         let judge = |depth: usize, count: usize, probs: &[f64]| {
             let (p, method) = candidate_test(probs, count);
+            // Site-to-site variation of the error rate widens the tail.
+            let total = probs.iter().sum::<f64>();
+            let p = error_model::widen_tail(p, count, total, total, phi);
             let corrected = (p * ((snv_tests / 3) * 2) as f64).min(1.0);
             let mut filters = Vec::new();
             if depth < cfg.min_depth {

@@ -647,23 +647,28 @@ impl ErrorModel {
     /// part of it that varies from site to site.
     pub(crate) fn widen(&self, p: f64, count: usize, total: f64, scaled: f64) -> f64 {
         match self {
-            ErrorModel::Context(c) if c.dispersion > 0.0 => {
-                let Some((ln_wide, ln_narrow)) =
-                    dispersion_tails(count, total, scaled, c.dispersion)
-                else {
-                    return p;
-                };
-                if p > P_FLOOR {
-                    // The Poisson-binomial tail times how much wider the
-                    // site-varying tail is than the Poisson one.
-                    (p.ln() + ln_wide - ln_narrow).min(0.0).exp().max(p)
-                } else {
-                    // The exact tail underflowed; the wide tail alone decides.
-                    ln_wide.exp().clamp(P_FLOOR, 1.0)
-                }
-            }
+            ErrorModel::Context(c) => widen_tail(p, count, total, scaled, c.dispersion),
             _ => p,
         }
+    }
+}
+
+/// [`ErrorModel::widen`] for a given gamma variance `phi` of the site-varying
+/// part of the error rate; shared with the indel model.
+pub(crate) fn widen_tail(p: f64, count: usize, total: f64, scaled: f64, phi: f64) -> f64 {
+    if phi <= 0.0 {
+        return p;
+    }
+    let Some((ln_wide, ln_narrow)) = dispersion_tails(count, total, scaled, phi) else {
+        return p;
+    };
+    if p > P_FLOOR {
+        // The Poisson-binomial tail times how much wider the site-varying tail
+        // is than the Poisson one.
+        (p.ln() + ln_wide - ln_narrow).min(0.0).exp().max(p)
+    } else {
+        // The exact tail underflowed; the wide tail alone decides.
+        ln_wide.exp().clamp(P_FLOOR, 1.0)
     }
 }
 
@@ -753,13 +758,40 @@ const CONTAMINATION: f64 = 1e-3;
 /// under negative-binomial counts with mean `mu`, censored at
 /// [`DISPERSION_CENSOR`]. Zero when the counts are not over-dispersed.
 fn estimate_dispersion(stats: &[(u32, f64)]) -> f64 {
+    estimate_dispersion_weighted(stats.iter().map(|&(k, mu)| (k, mu, 1)))
+}
+
+/// Robustness policy of the dispersion fit: counts at or above `cap(mu)` are
+/// treated as "at least this many", and each such entry has probability at
+/// least `contamination` (unrecognised real variants).
+pub(crate) struct Censoring<F: Fn(f64) -> u32> {
+    pub cap: F,
+    pub contamination: f64,
+}
+
+/// [`estimate_dispersion`] for `(count, expected count, multiplicity)` triples.
+fn estimate_dispersion_weighted(stats: impl Iterator<Item = (u32, f64, u64)>) -> f64 {
+    estimate_dispersion_censored(
+        stats,
+        &Censoring {
+            cap: |_| DISPERSION_CENSOR,
+            contamination: CONTAMINATION,
+        },
+    )
+}
+
+/// [`estimate_dispersion_weighted`] with an explicit [`Censoring`] policy.
+pub(crate) fn estimate_dispersion_censored<F: Fn(f64) -> u32>(
+    stats: impl Iterator<Item = (u32, f64, u64)>,
+    censoring: &Censoring<F>,
+) -> f64 {
     // Group by (censored count, ln mu to 0.1) so the likelihood is cheap.
     let mut grouped: BTreeMap<(u32, i32), u64> = BTreeMap::new();
-    for &(k, mu) in stats {
+    for (k, mu, n) in stats {
         if mu >= 1e-3 {
-            *grouped
-                .entry((k.min(DISPERSION_CENSOR), (mu.ln() * 10.0).round() as i32))
-                .or_insert(0) += 1;
+            let bin = (mu.ln() * 10.0).round() as i32;
+            let cap = (censoring.cap)((bin as f64 / 10.0).exp());
+            *grouped.entry((k.min(cap), bin)).or_insert(0) += n;
         }
     }
     let groups: Vec<(u32, f64, f64)> = grouped
@@ -775,10 +807,10 @@ fn estimate_dispersion(stats: &[(u32, f64)]) -> f64 {
         groups
             .iter()
             .map(|&(k, mu, n)| {
-                let lp = if k >= DISPERSION_CENSOR {
+                let lp = if k >= (censoring.cap)(mu) {
                     // Some of these are real variants the exclusion rule missed:
-                    // an outlier costs at most ln(CONTAMINATION).
-                    (ln_count_tail(k as usize, mu, phi).exp() + CONTAMINATION).ln()
+                    // an outlier costs at most ln(contamination).
+                    (ln_count_tail(k as usize, mu, phi).exp() + censoring.contamination).ln()
                 } else {
                     let kf = k as f64;
                     let mut v = r * (r / (r + mu)).ln();
