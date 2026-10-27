@@ -33,7 +33,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Number of cross-fitting folds.
-const FOLDS: usize = 5;
+pub(crate) const FOLDS: usize = 5;
 /// The lowest tail probability the caller reports.
 const P_FLOOR: f64 = 1e-30;
 /// Contiguous reference block assigned to one fold.
@@ -61,7 +61,7 @@ const WINSOR_MIN: usize = 5;
 const WINSOR_FRACTION: f64 = 0.01;
 const MULTIPLIER_RANGE: (f64, f64) = (0.1, 50.0);
 
-fn fold_of(tid: u32, pos: u64) -> usize {
+pub(crate) fn fold_of(tid: u32, pos: u64) -> usize {
     ((tid as u64 * 7919 + pos / BLOCK) % FOLDS as u64) as usize
 }
 

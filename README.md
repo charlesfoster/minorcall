@@ -104,6 +104,8 @@ Real error rates also vary from site to site beyond that. The model estimates th
 
 Nothing predicts itself: the reference is cut into 1 kb blocks assigned to five folds, and each site is scored with a model fitted on the other four (the calibrated rates are cross-fitted too, and one site contributes at most max(5, 1% of depth) mismatches per ALT to the fit). Training adds two extra passes over the BAM, about 1 s at 4 threads for a 30 kb genome. The audit JSON records `snv_context_model`: per-factor held-out log-likelihood gain, use and multiplier range, and `dispersion`.
 
+With `--call-indels`, the same switch also makes the automatic BI/BD calibration split its homopolymer-length bins by the base after the anchor (the deleted base) and cross-fit them over the same blocks, with sparse cells shrunk to their length bin (`calibrate-indels --context` does this standalone; the method string becomes `context_homopolymer_base_crossfit_v2` and the audit lists `insertion_cells` / `deletion_cells`).
+
 ## Compatibility and intentional differences
 
 | Area | LoFreq 2.1.5 | minorcall dev |

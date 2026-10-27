@@ -267,6 +267,10 @@ struct CalibrateArgs {
     prior_observations: f64,
     #[arg(long, default_value_t = 60, help_heading = "Calibration parameters")]
     max_phred: u8,
+    /// Also split bins by the base after the anchor and cross-fit over genome
+    /// blocks (as `--snv-model context` does for `call`).
+    #[arg(long, help_heading = "Calibration parameters")]
+    context: bool,
     /// Hide the completion summary.
     #[arg(short, long, help_heading = "Output and reporting")]
     quiet: bool,
@@ -368,6 +372,7 @@ fn run_calibration(args: CalibrateArgs) -> Result<()> {
         prior_error_rate: args.prior_error_rate,
         prior_observations: args.prior_observations,
         max_phred: args.max_phred,
+        context: args.context,
     };
     let audit_path = args
         .audit

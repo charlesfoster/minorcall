@@ -1080,6 +1080,7 @@ pub fn call_to_vcf_with_progress(
                 min_mapq: cfg.min_mapq,
                 max_depth: cfg.max_depth as u32,
                 max_phred: cfg.indel_calibration_max_phred,
+                context: cfg.context_model,
                 ..Default::default()
             },
         )?;

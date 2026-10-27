@@ -17,6 +17,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const BINS: usize = 9; // homopolymer run lengths 1..=8, with 9 meaning >=9
+/// With `CalibrationConfig::context`, bins are also split by the base after the
+/// anchor (the deleted base) and cross-fitted over reference blocks.
+const BASES: usize = 4;
+const CELLS: usize = BINS * BASES;
 const TILE: usize = 65_536;
 const FLANK: usize = 16;
 
@@ -29,6 +33,10 @@ pub struct CalibrationConfig {
     pub prior_error_rate: f64,
     pub prior_observations: f64,
     pub max_phred: u8,
+    /// Split bins by base identity and cross-fit over genome blocks, so a
+    /// locus never sets its own error rate; sparse cells shrink to their
+    /// homopolymer-length bin.
+    pub context: bool,
 }
 
 impl Default for CalibrationConfig {
@@ -41,6 +49,7 @@ impl Default for CalibrationConfig {
             prior_error_rate: 0.01,
             prior_observations: 200.0,
             max_phred: 60,
+            context: false,
         }
     }
 }
@@ -58,6 +67,10 @@ pub struct CalibrationSummary {
     pub config: CalibrationConfig,
     pub insertion_bins: [BinSummary; BINS],
     pub deletion_bins: [BinSummary; BINS],
+    /// With `context`: (base after the anchor, homopolymer length) cells,
+    /// indexed `base * 9 + (length - 1)` with A, C, G, T; otherwise empty.
+    pub insertion_cells: Vec<BinSummary>,
+    pub deletion_cells: Vec<BinSummary>,
     pub excluded_high_alt_loci: u64,
     pub excluded_depth_loci: u64,
     pub training_loci: u64,
@@ -77,7 +90,9 @@ struct Counts {
     indels: u64,
 }
 
-type CalibrationEstimate = ([Counts; BINS], [Counts; BINS], u64, u64, u64);
+/// Counts per cross-fitting fold and (base, run length) cell.
+type FoldedCounts = Vec<[Counts; CELLS]>;
+type CalibrationEstimate = (FoldedCounts, FoldedCounts, u64, u64, u64);
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Allele {
@@ -103,6 +118,18 @@ fn validate_config(c: &CalibrationConfig) -> Result<()> {
 
 fn acgt(b: u8) -> bool {
     matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T')
+}
+
+/// Index of the base after `anchor` (the first base a deletion there removes).
+fn context_base(reference: &[u8], offset: usize, anchor: usize) -> Option<usize> {
+    let i = anchor.checked_add(1)?.checked_sub(offset)?;
+    match reference.get(i)?.to_ascii_uppercase() {
+        b'A' => Some(0),
+        b'C' => Some(1),
+        b'G' => Some(2),
+        b'T' => Some(3),
+        _ => None,
+    }
 }
 
 /// Bin the homopolymer touching the interbase site immediately after `anchor`.
@@ -195,7 +222,10 @@ fn estimate(
 ) -> Result<CalibrationEstimate> {
     let mut reader = bam::IndexedReader::from_path(bam_path)
         .context("indel calibration requires an indexed BAM")?;
-    let (mut ins, mut del) = ([Counts::default(); BINS], [Counts::default(); BINS]);
+    let (mut ins, mut del) = (
+        vec![[Counts::default(); CELLS]; crate::error_model::FOLDS],
+        vec![[Counts::default(); CELLS]; crate::error_model::FOLDS],
+    );
     let (mut high_alt, mut high_depth, mut loci) = (0, 0, 0);
     for (tid, (name, len)) in targets.iter().enumerate() {
         for start in (0..*len).step_by(TILE) {
@@ -218,9 +248,14 @@ fn estimate(
                     high_depth += 1;
                     continue;
                 }
-                let Some(bin) = context_bin(&sequence, ref_start, pos) else {
+                let (Some(bin), Some(base)) = (
+                    context_bin(&sequence, ref_start, pos),
+                    context_base(&sequence, ref_start, pos),
+                ) else {
                     continue;
                 };
+                let cell = base * BINS + bin;
+                let fold = crate::error_model::fold_of(tid as u32, pos as u64);
                 let mut support: HashMap<Allele, u32> = HashMap::new();
                 let (mut n, mut i_count, mut d_count) = (0u32, 0u32, 0u32);
                 for a in p.alignments() {
@@ -259,10 +294,10 @@ fn estimate(
                     high_alt += 1;
                     continue;
                 }
-                ins[bin].observations += n as u64;
-                ins[bin].indels += i_count as u64;
-                del[bin].observations += n as u64;
-                del[bin].indels += d_count as u64;
+                ins[fold][cell].observations += n as u64;
+                ins[fold][cell].indels += i_count as u64;
+                del[fold][cell].observations += n as u64;
+                del[fold][cell].indels += d_count as u64;
                 loci += 1;
             }
         }
@@ -294,6 +329,102 @@ fn phred_table(counts: &[Counts; BINS], config: &CalibrationConfig) -> [BinSumma
     })
 }
 
+/// Sum over folds, optionally leaving one out.
+fn pooled(folded: &FoldedCounts, leave_out: Option<usize>) -> [Counts; CELLS] {
+    let mut total = [Counts::default(); CELLS];
+    for (f, counts) in folded.iter().enumerate() {
+        if Some(f) == leave_out {
+            continue;
+        }
+        for (t, c) in total.iter_mut().zip(counts) {
+            t.observations += c.observations;
+            t.indels += c.indels;
+        }
+    }
+    total
+}
+
+/// Counts of the homopolymer-length bins, ignoring the base.
+fn by_run(cells: &[Counts; CELLS]) -> [Counts; BINS] {
+    let mut runs = [Counts::default(); BINS];
+    for (i, c) in cells.iter().enumerate() {
+        runs[i % BINS].observations += c.observations;
+        runs[i % BINS].indels += c.indels;
+    }
+    runs
+}
+
+/// Per (base, run length) cell: the same cautious upper bound as
+/// [`phred_table`], with sparse cells shrunk to their run-length bin's rate
+/// rather than the global one.
+fn phred_cells(cells: &[Counts; CELLS], config: &CalibrationConfig) -> [BinSummary; CELLS] {
+    let runs = by_run(cells);
+    let n: u64 = runs.iter().map(|c| c.observations).sum();
+    let e: u64 = runs.iter().map(|c| c.indels).sum();
+    let global = (e as f64 + config.prior_error_rate * config.prior_observations)
+        / (n as f64 + config.prior_observations);
+    let strength = config.prior_observations;
+    let parent: Vec<f64> = runs
+        .iter()
+        .map(|c| (c.indels as f64 + global * strength) / (c.observations as f64 + strength))
+        .collect();
+    std::array::from_fn(|i| {
+        let c = cells[i];
+        let alpha = c.indels as f64 + parent[i % BINS] * strength;
+        let beta = (c.observations - c.indels) as f64 + (1.0 - parent[i % BINS]) * strength;
+        let mean = alpha / (alpha + beta);
+        let sd = ((alpha * beta) / ((alpha + beta).powi(2) * (alpha + beta + 1.0))).sqrt();
+        let upper = (mean + 2.0 * sd).clamp(10f64.powf(-(config.max_phred as f64) / 10.0), 1.0);
+        BinSummary {
+            observations: c.observations,
+            indels: c.indels,
+            phred: (-10.0 * upper.log10()).floor() as u8,
+        }
+    })
+}
+
+/// BI or BD Phred per fold and cell.
+struct PhredTables {
+    folds: Vec<[u8; CELLS]>,
+    fallback: u8,
+}
+
+impl PhredTables {
+    fn new(
+        folded: &FoldedCounts,
+        config: &CalibrationConfig,
+    ) -> (Self, [BinSummary; BINS], Vec<BinSummary>) {
+        let all = pooled(folded, None);
+        let runs = phred_table(&by_run(&all), config);
+        let cells = phred_cells(&all, config);
+        let folds: Vec<[u8; CELLS]> = if config.context {
+            (0..folded.len())
+                .map(|f| {
+                    let table = phred_cells(&pooled(folded, Some(f)), config);
+                    std::array::from_fn(|i| table[i].phred)
+                })
+                .collect()
+        } else {
+            let row: [u8; CELLS] = std::array::from_fn(|i| runs[i % BINS].phred);
+            vec![row; folded.len()]
+        };
+        let fallback = if config.context {
+            folds.iter().flatten().copied().min().unwrap_or(0)
+        } else {
+            runs.iter().map(|b| b.phred).min().unwrap_or(0)
+        };
+        (
+            Self { folds, fallback },
+            runs,
+            if config.context {
+                cells.to_vec()
+            } else {
+                Vec::new()
+            },
+        )
+    }
+}
+
 struct ReferenceTile<'a> {
     fa: &'a faidx::Reader,
     targets: &'a [(String, usize)],
@@ -315,7 +446,8 @@ impl<'a> ReferenceTile<'a> {
         }
     }
 
-    fn bin(&mut self, tid: i32, anchor: usize) -> Result<Option<usize>> {
+    /// (fold, cell) of the interbase site after `anchor`.
+    fn bin(&mut self, tid: i32, anchor: usize) -> Result<Option<(usize, usize)>> {
         let (name, len) = self
             .targets
             .get(tid as usize)
@@ -330,7 +462,18 @@ impl<'a> ReferenceTile<'a> {
             self.seq = fetched_tile(self.fa, name, *len, self.start, self.end)?;
             self.tid = tid;
         }
-        Ok(context_bin(&self.seq, self.start, anchor))
+        Ok(
+            match (
+                context_bin(&self.seq, self.start, anchor),
+                context_base(&self.seq, self.start, anchor),
+            ) {
+                (Some(run), Some(base)) => Some((
+                    crate::error_model::fold_of(tid as u32, anchor as u64),
+                    base * BINS + run,
+                )),
+                _ => None,
+            },
+        )
     }
 }
 
@@ -360,16 +503,15 @@ fn tag_valid(r: &Record, tag: &[u8]) -> Result<bool> {
 fn add_tags(
     r: &mut Record,
     reference: &mut ReferenceTile<'_>,
-    iq: &[BinSummary; BINS],
-    dq: &[BinSummary; BINS],
+    iq: &PhredTables,
+    dq: &PhredTables,
 ) -> Result<(bool, bool)> {
     let add_i = !tag_valid(r, b"BI")?;
     let add_d = !tag_valid(r, b"BD")?;
     if !add_i && !add_d {
         return Ok((false, false));
     }
-    let fallback_i = iq.iter().map(|b| b.phred).min().unwrap_or(0);
-    let fallback_d = dq.iter().map(|b| b.phred).min().unwrap_or(0);
+    let (fallback_i, fallback_d) = (iq.fallback, dq.fallback);
     let mut bi = vec![fallback_i + 33; r.seq_len()];
     let mut bd = vec![fallback_d + 33; r.seq_len()];
     if !r.is_unmapped() && r.tid() >= 0 && r.pos() >= 0 {
@@ -382,9 +524,9 @@ fn add_tags(
                         if query_pos >= r.seq_len() {
                             bail!("CIGAR exceeds sequence length");
                         }
-                        if let Some(bin) = reference.bin(r.tid(), ref_pos)? {
-                            bi[query_pos] = iq[bin].phred + 33;
-                            bd[query_pos] = dq[bin].phred + 33;
+                        if let Some((fold, cell)) = reference.bin(r.tid(), ref_pos)? {
+                            bi[query_pos] = iq.folds[fold][cell] + 33;
+                            bd[query_pos] = dq.folds[fold][cell] + 33;
                         }
                         query_pos += 1;
                         ref_pos += 1;
@@ -406,6 +548,14 @@ fn add_tags(
         r.push_aux(b"BD", Aux::String(std::str::from_utf8(&bd)?))?;
     }
     Ok((add_i, add_d))
+}
+
+fn method(config: &CalibrationConfig) -> &'static str {
+    if config.context {
+        "context_homopolymer_base_crossfit_v2"
+    } else {
+        "context_homopolymer_empirical_v1"
+    }
 }
 
 /// Add empirically calibrated BI/BD tags and a BAM index. The input BAM must
@@ -458,14 +608,20 @@ pub fn calibrate_bam(
     if training_loci == 0 {
         bail!("no usable reference observations for indel calibration");
     }
-    let insertion_bins = phred_table(&ins, config);
-    let deletion_bins = phred_table(&del, config);
+    let (insertion_tables, insertion_bins, insertion_cells) = PhredTables::new(&ins, config);
+    let (deletion_tables, deletion_bins, deletion_cells) = PhredTables::new(&del, config);
     let mut out_header = bam::Header::from_template(&header);
-    out_header.push_comment(b"minorcall_indel_calibration=context_homopolymer_empirical_v1; BI/BD only; not LoFreq Dindel or ai/ad");
+    out_header.push_comment(
+        format!(
+            "minorcall_indel_calibration={}; BI/BD only; not LoFreq Dindel or ai/ad",
+            method(config)
+        )
+        .as_bytes(),
+    );
     out_header.push_comment(format!(
-        "minorcall_indel_calibration_parameters=min_mapq:{},max_depth:{},min_alt_count:{},min_alt_fraction:{},prior_error_rate:{},prior_observations:{},max_phred:{}",
+        "minorcall_indel_calibration_parameters=min_mapq:{},max_depth:{},min_alt_count:{},min_alt_fraction:{},prior_error_rate:{},prior_observations:{},max_phred:{},context:{}",
         config.min_mapq, config.max_depth, config.min_alt_count, config.min_alt_fraction,
-        config.prior_error_rate, config.prior_observations, config.max_phred
+        config.prior_error_rate, config.prior_observations, config.max_phred, config.context
     ).as_bytes());
     let mut writer = bam::Writer::from_path(output, &out_header, bam::Format::Bam)
         .with_context(|| format!("creating {}", output.display()))?;
@@ -479,8 +635,8 @@ pub fn calibrate_bam(
         let (i, d) = add_tags(
             &mut record,
             &mut reference_tile,
-            &insertion_bins,
-            &deletion_bins,
+            &insertion_tables,
+            &deletion_tables,
         )?;
         writer.write(&record)?;
         records_written += 1;
@@ -507,10 +663,12 @@ pub fn calibrate_bam(
         bail!("BAM index was not created: {}", output_index.display());
     }
     Ok(CalibrationSummary {
-        method: "context_homopolymer_empirical_v1",
+        method: method(config),
         config: config.clone(),
         insertion_bins,
         deletion_bins,
+        insertion_cells,
+        deletion_cells,
         excluded_high_alt_loci,
         excluded_depth_loci,
         training_loci,
@@ -551,6 +709,40 @@ mod tests {
         assert!(estimated[0].phred <= config.max_phred);
         assert!(estimated[0].phred > empty[0].phred);
         assert!(estimated[1].phred < estimated[0].phred);
+    }
+
+    #[test]
+    fn base_identity_splits_cells_and_leaves_one_fold_out() {
+        assert_eq!(context_base(b"ACGT", 0, 1), Some(2));
+        assert_eq!(context_base(b"ACNT", 0, 1), None);
+        let config = CalibrationConfig {
+            context: true,
+            ..CalibrationConfig::default()
+        };
+        // Deleting a G (base 2) at run length 1 is 20x as likely as other bases.
+        let mut folded = vec![[Counts::default(); CELLS]; crate::error_model::FOLDS];
+        for f in &mut folded {
+            for base in 0..BASES {
+                f[base * BINS] = Counts {
+                    observations: 200_000,
+                    indels: if base == 2 { 400 } else { 20 },
+                };
+            }
+        }
+        let (tables, runs, cells) = PhredTables::new(&folded, &config);
+        assert!(cells[2 * BINS].phred + 8 < cells[0].phred, "{cells:?}");
+        assert!(runs[0].phred > cells[2 * BINS].phred);
+        // Each fold's table is built without its own counts: giving one fold a
+        // hotspot leaves that fold's table unaffected by it.
+        folded[3][0].indels += 5_000;
+        let (hot, _, _) = PhredTables::new(&folded, &config);
+        assert_eq!(hot.folds[3][0], tables.folds[3][0]);
+        assert!(hot.folds[0][0] < tables.folds[0][0]);
+        // Sparse cells fall back to their run-length bin, not to zero data.
+        let empty = vec![[Counts::default(); CELLS]; crate::error_model::FOLDS];
+        assert!(PhredTables::new(&empty, &config).0.folds[0]
+            .iter()
+            .all(|&q| q <= 20));
     }
 
     #[test]
