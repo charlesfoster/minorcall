@@ -126,6 +126,24 @@ Independent check on public data: 40 MiSeq runs of synthetic influenza mixtures 
 
 Indel calibration by base. On `nCoV_714_psg_0` with BI/BD stripped (3.4k depth), the length-only calibration passes 185 SNVs and 315 indels; 213 of the 228 one-base deletions delete a G. With `--snv-model context` (which also bins BI/BD by the deleted base and cross-fits) the totals are 44 SNVs and 175 indels, G deletions fall from 213 to 67, and `persistence_check.py` finds 64% of SNVs and 40% of indels persisting in the other passages (excess over chance 0.62 and 0.37) against 51% and 22% (0.48 and 0.19) before. Flanking-base context for indels, and the other passages, are not yet checked.
 
+## Indel site-to-site variation (default; `--disable-context-model` removes it)
+
+Diagnosis (event-type p-value, PERR, per anchor and type, at non-variant anchors; 8 influenza runs, observed/expected counts of anchors below a level; every indel call there is a false positive). Before the change, deletions in runs of 4 bases were 7x over at p<0.01 and 350x over at p<1e-4, runs of 5+ 14x and 800-1,300x, insertions similar from run length 3, and the excess grew monotonically with run length. By deleted/following base A was worst (deletions 21x over at p<1e-3, insertions 14x), C and G insertions least (2-4x). In SARS-CoV-2 psg_0 even 1-2 base runs were 13-15x over at p<1e-3 (one-base G deletions); psg_27 was nearly calibrated except runs of 3+. The pooled (base, run length) rate is correct on average; the failure is a heavy tail of hotspot anchors.
+
+Change: `phi` per type and run-length class, fitted in the BI/BD calibration pass from cross-fitted expectations and applied through the SNV model's negative-binomial widening (`error_model::widen_tail`). Unbounded, the fit reaches the search limit (about 16) and removed a fifth of true 1-2% indels in the errsim suite; capping at 1 is the compromise (cap 0.5: 110/126 recall, 15 FP; 1: 108/126, 11 FP; 2: 103/126, 6 FP; off: 111/126, 21 FP on errsim, 1 bp-plus indels, PASS, 14 datasets).
+
+Results (default settings, PASS indels; SNV calls identical in every run):
+
+| data | before | after |
+|---|---|---|
+| influenza, 8 runs, indel FP | 374 (G one-base deletions 43) | 41 (5) |
+| SARS-CoV-2 psg_0 | 175 (G one-base deletions 67; 29% persist) | 24 (0; 54% persist, 13 of the 50 persistent calls kept) |
+| SARS-CoV-2 psg_12 | 22 | 7 |
+| SARS-CoV-2 psg_27 | 32 (66% persist, 21) | 13 (69%, 9 kept) |
+| errsim suite (14 datasets), true indels found / FP indels | 111/126 / 21 | 108/126 / 11 |
+
+Calling time on a 5.4 kb influenza run (4 threads) is unchanged (21.4 s before and after). Remaining miscalibration: runs of 4+ at p<1e-4 are still 5-90x over, and the cap trades power for calibration, so real low-frequency indels in homopolymers at shallow depth are the cost. Commands: `benchmarks/harness/persistence_check.py` for persistence; the errsim suite for recall.
+
 ## Calling speed
 
 Per-read heap allocations dominated the pileup loop: a full-read decode to read one base, a copy of BI and BD per read per column, and indel bookkeeping at the ~99% of columns with no indel. Removing them leaves output records byte-identical and cuts calling 199,040 reads at 1,000x on 12 threads from 6.6 s to 2.6 s (end to end with automatic preparation, 9.0 s to 4.6 s). `indel_usable_observations` and `missing_indel_qualities` now count only anchors where some alignment shows an indel. A second round keys reads and molecules by 128-bit hash, runs BI/BD estimation and the temporary-BAM rewrite on the worker threads, and fuses the preparation passes into one; on the same reads at 4 threads the end-to-end run falls from about 6.5 s to 1.9 s, with every VCF record and audit counter unchanged (floating-point fields compared to a relative 1e-9).
