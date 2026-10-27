@@ -105,7 +105,7 @@ def validate(path, reference):
                 if ("INFO", key) not in declarations:
                     raise ValueError(f"undeclared INFO {key}")
             allele_fields = ["AF", "PERR", "PCORR", "PMETHOD", "SBP", "SAF", "SAR", "MMQ", "AS_FILTER"]
-            allele_fields += ["MIQ", "MIAQ"] if indel_record else ["MBQ", "MAQ"]
+            allele_fields += ["MIQ", "MIAQ", "UNSCORED"] if indel_record else ["MBQ", "MAQ"]
             for key in allele_fields:
                 if len(info[key]) != len(alts):
                     raise ValueError(f"wrong {key} Number=A cardinality")
@@ -182,6 +182,8 @@ def validate(path, reference):
         for key in ["MIQ", "MIAQ"]:
             if "Number=A,Type=Float" not in declarations.get(("INFO", key), ""):
                 raise ValueError(f"wrong INFO declaration for {key}")
+        if "Number=A,Type=Integer" not in declarations.get(("INFO", "UNSCORED"), ""):
+            raise ValueError("wrong INFO declaration for UNSCORED")
         for key, number, kind in [("RAWPOS", "1", "Integer"), ("VARIANT_TYPE", "1", "String")]:
             if f"Number={number},Type={kind}" not in declarations.get(("INFO", key), ""):
                 raise ValueError(f"wrong INFO declaration for {key}")

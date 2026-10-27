@@ -110,6 +110,65 @@ def _write_fixture(directory):
     return fasta, bam, reference
 
 
+def _write_incomplete_evidence_fixture(directory):
+    """Single-end reads in five disjoint 100 bp windows around a 6 bp deletion.
+
+    Each window isolates one way missing or discordant evidence can touch a
+    candidate; see test_unscored_molecules_only_flag_alleles_they_could_change.
+    """
+    import random
+    rng = random.Random(11)
+    reference = "".join(rng.choice("ACGT") for _ in range(500))
+    fasta = directory / "ref.fa"
+    fasta.write_text(f">ctg\n{reference}\n")
+    subprocess.run(["samtools", "faidx", str(fasta)], check=True)
+    records = []
+
+    def add(name, start, deletion, flag=0, tags="BI BD ai ad"):
+        window = reference[start:start + 100]
+        if deletion:
+            window = window[:50] + window[56:]
+            cigar = "50M6D44M"
+        else:
+            cigar = "100M"
+        qualities = "I" * len(window)
+        tag_text = "".join(f"\t{tag}:Z:{qualities}" for tag in tags.split())
+        records.append(
+            f"{name}\t{flag}\tctg\t{start + 1}\t60\t{cigar}\t*\t0\t0\t"
+            f"{window}\t{qualities}{tag_text}\n"
+        )
+
+    for window, (alt, ref, extra) in enumerate([
+        (40, 20, "alt_no_ad"),         # 0: one alt molecule lacks ad
+        (8, 4, "ref_no_tags"),         # 1: 30 ref molecules lack BI/BD
+        (2, 20, "alt_no_ad"),          # 2: unscored alt would reach min-alt-count 3
+        (2, 20, None),                 # 3: control without unscored molecules
+        (40, 20, "discordant_pair"),   # 4: mates disagree about the deletion
+    ]):
+        start = 100 * window
+        for i in range(alt):
+            add(f"w{window}_alt{i}", start, True)
+        for i in range(ref):
+            add(f"w{window}_ref{i}", start, False)
+        if extra == "alt_no_ad":
+            add(f"w{window}_noad", start, True, tags="BI BD")
+        elif extra == "ref_no_tags":
+            for i in range(30):
+                add(f"w{window}_notags{i}", start, False, tags="")
+        elif extra == "discordant_pair":
+            add(f"w{window}_pair", start, True, flag=1 | 2 | 64)
+            add(f"w{window}_pair", start, False, flag=1 | 2 | 128)
+
+    sam = directory / "reads.sam"
+    records.sort(key=lambda row: (int(row.split("\t")[3]), row.split("\t")[0]))
+    sam.write_text(f"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:ctg\tLN:{len(reference)}\n"
+                   + "".join(records))
+    bam = directory / "reads.bam"
+    subprocess.run(["samtools", "sort", "-o", str(bam), str(sam)], check=True)
+    subprocess.run(["samtools", "index", str(bam)], check=True)
+    return fasta, bam
+
+
 @unittest.skipUnless(shutil.which("samtools"), "samtools is required")
 class IndelIntegration(unittest.TestCase):
     @classmethod
@@ -335,6 +394,56 @@ class IndelIntegration(unittest.TestCase):
             proc, vcf = self.call(directory, "--targets", str(target))
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(validate(vcf, fasta), 0)
+
+    def test_unscored_molecules_only_flag_alleles_they_could_change(self):
+        """Unscorable molecules must not mask a deletion they cannot influence.
+
+        A single alt read without ai/ad used to put INDEL_QUALITY_INCOMPLETE on
+        every allele at its anchor, hiding a deletion held by 40 scored molecules.
+        """
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            fasta, _ = _write_incomplete_evidence_fixture(directory)
+            proc, vcf = self.call(directory)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(validate(vcf, fasta), 5)
+            by_window = {}
+            for line in vcf.read_text().splitlines():
+                if line.startswith("#"):
+                    continue
+                fields = line.split("\t")
+                self.assertGreater(len(fields[3]), len(fields[4]), line)
+                info = dict(item.split("=", 1) for item in fields[7].split(";"))
+                by_window[(int(fields[1]) - 1) // 100] = (fields[6], info)
+
+            # Missing ai/ad on one supporting molecule: scored depth is
+            # unchanged and the allele passes, with the exclusion reported.
+            filt, info = by_window[0]
+            self.assertEqual(filt, "PASS")
+            self.assertEqual((info["DP"], info["AD"], info["UNSCORED"]), ("60", "20,40", "1"))
+            self.assertAlmostEqual(float(info["AF"]), 40 / 60)
+
+            # 30 reference molecules without BI/BD could contradict the allele
+            # enough to remove significance, so PASS must be withheld.
+            filt, info = by_window[1]
+            self.assertEqual(filt, "INDEL_QUALITY_INCOMPLETE")
+            self.assertEqual((info["DP"], info["AD"], info["UNSCORED"]), ("12", "4,8", "30"))
+
+            # Two scored alt reads plus one unscored alt read could reach
+            # --min-alt-count 3; the same site without the extra read cannot.
+            filt, info = by_window[2]
+            self.assertEqual(filt.split(";"), ["INDEL_QUALITY_INCOMPLETE", "LOW_ALT"])
+            self.assertEqual(info["UNSCORED"], "1")
+            filt, info = by_window[3]
+            self.assertEqual(filt, "LOW_ALT")
+            self.assertEqual(info["UNSCORED"], "0")
+
+            # A discordant mate pair is one unscored molecule, not site-wide doubt.
+            filt, info = by_window[4]
+            self.assertEqual(filt, "PASS")
+            self.assertEqual((info["DP"], info["AD"], info["UNSCORED"]), ("60", "20,40", "1"))
+            audit = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())["summary"]
+            self.assertEqual(audit["incomplete_indel_alleles"], 2)
 
     def test_reads_ending_at_indel_anchor_are_not_reference_depth(self):
         with tempfile.TemporaryDirectory() as name:

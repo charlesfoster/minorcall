@@ -77,6 +77,48 @@ pub fn baseline_error(r: &Record, qpos: usize, kind: Kind) -> Option<(u8, f64)> 
     Some((q, p.clamp(0.0, 1.0)))
 }
 
+/// Derive the CIGAR event after pileup column `ref_pos` from the read and
+/// reference alone, without consulting any quality tag. `qpos` is the anchor
+/// base before the event. Returns `None` when the event cannot be spelled as an
+/// unambiguous ACGT allele.
+pub fn event_at(
+    r: &Record,
+    reference: &[u8],
+    ref_pos: usize,
+    qpos: usize,
+    indel: i32,
+) -> Option<Event> {
+    if indel == 0 || qpos >= r.seq_len() {
+        return None;
+    }
+    let start = ref_pos.checked_add(1)?;
+    if indel > 0 {
+        let n = indel as usize;
+        let sequence = r.seq().as_bytes();
+        let seq = sequence.get(qpos.checked_add(1)?..qpos.checked_add(1)?.checked_add(n)?)?;
+        if seq.is_empty() || !seq.iter().all(acgt) || start > reference.len() {
+            return None;
+        }
+        Some(Event {
+            start,
+            deleted: vec![],
+            inserted: seq.iter().map(u8::to_ascii_uppercase).collect(),
+        })
+    } else {
+        let n = indel.unsigned_abs() as usize;
+        let end = start.checked_add(n)?;
+        let deleted = reference.get(start..end)?;
+        if deleted.is_empty() || !deleted.iter().all(acgt) {
+            return None;
+        }
+        Some(Event {
+            start,
+            deleted: deleted.iter().map(u8::to_ascii_uppercase).collect(),
+            inserted: vec![],
+        })
+    }
+}
+
 /// Construct one pileup-alignment observation. `ref_pos` is the zero-based
 /// pileup column, `qpos` its query anchor, and `indel` is pileup's signed
 /// indel length (positive insertion, negative deletion, zero reference).
@@ -100,33 +142,12 @@ pub fn observe_alignment(
     };
     let iq = indel_qualities(r, iq_tag)?.get(qpos).copied()?;
     let aq = indel_qualities(r, aq_tag)?.get(qpos).copied()?;
-    let start = ref_pos.checked_add(1)?;
-    let sequence = r.seq().as_bytes();
-    let (deleted, inserted) = if indel > 0 {
-        let n = indel as usize;
-        let seq = sequence.get(qpos.checked_add(1)?..qpos.checked_add(1)?.checked_add(n)?)?;
-        if seq.is_empty() || !seq.iter().all(acgt) || start > reference.len() {
-            return None;
-        }
-        (vec![], seq.iter().map(u8::to_ascii_uppercase).collect())
-    } else {
-        let n = indel.unsigned_abs() as usize;
-        let end = start.checked_add(n)?;
-        let deleted = reference.get(start..end)?;
-        if deleted.is_empty() || !deleted.iter().all(acgt) {
-            return None;
-        }
-        (deleted.iter().map(u8::to_ascii_uppercase).collect(), vec![])
-    };
+    let event = event_at(r, reference, ref_pos, qpos, indel)?;
     let mapping_error = mapping_error(r.mapq());
     let error_probability =
         1.0 - (1.0 - phred_error(iq)) * (1.0 - mapping_error) * (1.0 - phred_error(aq));
     Some(Observation {
-        event: Some(Event {
-            start,
-            deleted,
-            inserted,
-        }),
+        event: Some(event),
         indel_quality: iq,
         alignment_quality: aq,
         mapping_quality: r.mapq(),

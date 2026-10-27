@@ -142,6 +142,7 @@ pub struct CallSummary {
     pub missing_indel_alignment_qualities: u64,
     pub skipped_long_indels: u64,
     pub ambiguous_indel_alleles: u64,
+    pub incomplete_indel_alleles: u64,
     pub auto_indel_calibration: Option<calibration::CalibrationSummary>,
     pub auto_alignment_preparation: Option<alignment_prep::AlignmentPrepSummary>,
 }
@@ -170,6 +171,7 @@ impl CallSummary {
         self.missing_indel_alignment_qualities += other.missing_indel_alignment_qualities;
         self.skipped_long_indels += other.skipped_long_indels;
         self.ambiguous_indel_alleles += other.ambiguous_indel_alleles;
+        self.incomplete_indel_alleles += other.incomplete_indel_alleles;
     }
 }
 
@@ -215,7 +217,7 @@ struct ReadKey {
     tid: i32,
     cigar: String,
 }
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct MoleculeKey {
     qname: Vec<u8>,
     read_group: Option<Vec<u8>>,
@@ -623,6 +625,12 @@ fn write_header(
         ("RAWPOS", "1", "Integer", "One-based pileup anchor before indel left normalization"),
         ("VARIANT_TYPE", "1", "String", "Indel type INS or DEL"),
         (
+            "UNSCORED",
+            "A",
+            "Integer",
+            "Indel molecules excluded from DP/AD for missing or discordant evidence that could support or contradict this allele",
+        ),
+        (
             "AS_FILTER",
             "A",
             "String",
@@ -677,7 +685,7 @@ fn write_header(
             "STAT_UNRESOLVED",
             "Conservative statistical bound cannot decide significance",
         ),
-        ("INDEL_QUALITY_INCOMPLETE", "At least one eligible molecule lacks required indel quality or has discordant mate evidence"),
+        ("INDEL_QUALITY_INCOMPLETE", "Molecules excluded for missing indel quality or discordant mate evidence could change whether this allele passes"),
         ("ALIGNMENT_AMBIGUITY", "Equivalent normalized indel appears at multiple raw alignment anchors"),
     ];
     for (id, description) in filters {
@@ -1426,6 +1434,9 @@ fn process_chunk(
         if candidate.filters.contains(&"ALIGNMENT_AMBIGUITY") {
             summary.ambiguous_indel_alleles += 1;
         }
+        if candidate.filters.contains(&"INDEL_QUALITY_INCOMPLETE") {
+            summary.incomplete_indel_alleles += 1;
+        }
         if candidate.filters.is_empty() {
             summary.indel_pass_alleles += 1;
         }
@@ -1484,6 +1495,80 @@ fn right_reference_span(record: &Record, anchor: u64) -> usize {
     span
 }
 
+/// What an alignment shows at an indel anchor when its evidence cannot be scored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shown {
+    Reference,
+    Event(indel::Event),
+    /// Longer than --max-indel-len, so never equal to a candidate allele.
+    Other,
+    /// Not expressible as an ACGT allele; could be any allele.
+    Unknown,
+}
+
+impl Shown {
+    fn of(event: &Option<indel::Event>) -> Self {
+        event.clone().map_or(Shown::Reference, Shown::Event)
+    }
+
+    /// Classify an alignment from its CIGAR event alone, ignoring quality tags.
+    fn from_alignment(
+        record: &Record,
+        reference: &[u8],
+        pos: usize,
+        qpos: usize,
+        signed: i32,
+        max_indel_len: usize,
+    ) -> Self {
+        if signed == 0 {
+            Shown::Reference
+        } else if signed.unsigned_abs() as usize > max_indel_len {
+            Shown::Other
+        } else {
+            indel::event_at(record, reference, pos, qpos, signed)
+                .map_or(Shown::Unknown, Shown::Event)
+        }
+    }
+}
+
+/// A molecule left out of DP/AD/AF because its indel evidence is missing,
+/// unscorable, or discordant between mates. Retained so each candidate can ask
+/// whether this molecule could have supported or contradicted it.
+#[derive(Default)]
+struct Unscored {
+    shown: Vec<Shown>,
+    /// Longest right-flank alignment among the molecule's alignments.
+    right_ref_span: usize,
+    reverse: bool,
+}
+
+impl Unscored {
+    fn add(&mut self, shown: Shown, right_ref_span: usize, reverse: bool) {
+        if !self.shown.contains(&shown) {
+            self.shown.push(shown);
+        }
+        self.right_ref_span = self.right_ref_span.max(right_ref_span);
+        self.reverse |= reverse;
+    }
+
+    fn may_support(&self, event: &indel::Event) -> bool {
+        self.shown.iter().any(|s| match s {
+            Shown::Event(e) => e == event,
+            Shown::Unknown => true,
+            _ => false,
+        })
+    }
+
+    /// Counts toward the candidate's eligible depth as a non-supporting molecule.
+    fn may_contradict(&self, event: &indel::Event, required_span: usize) -> bool {
+        self.right_ref_span >= required_span
+            && self.shown.iter().any(|s| match s {
+                Shown::Event(e) => e != event,
+                _ => true,
+            })
+    }
+}
+
 struct IndelCandidate {
     pos: u64,
     reference: String,
@@ -1503,6 +1588,8 @@ struct IndelCandidate {
     mean_indel_q: f64,
     mean_alignment_q: f64,
     mean_mapping_q: f64,
+    /// Unscored molecules that could have supported or contradicted this allele.
+    unscored: usize,
     filters: Vec<&'static str>,
 }
 
@@ -1515,11 +1602,11 @@ impl IndelCandidate {
         };
         let af = format!("{:.8e}", self.count as f64 / self.depth as f64);
         let info = format!(
-            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};MIQ={:.2};MIAQ={:.2};RAWPOS={};VARIANT_TYPE={};AS_FILTER={}",
+            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};MIQ={:.2};MIAQ={:.2};RAWPOS={};VARIANT_TYPE={};UNSCORED={};AS_FILTER={}",
             self.depth, self.ref_depth, self.count, self.other_depth,
             self.p, self.corrected, self.method, self.strand_p,
             self.forward, self.reverse, self.mean_mapping_q,
-            self.mean_indel_q, self.mean_alignment_q, self.raw_pos, self.kind,
+            self.mean_indel_q, self.mean_alignment_q, self.raw_pos, self.kind, self.unscored,
             if filter == "PASS" { "PASS".to_owned() } else { filter.replace(';', "&") }
         );
         let line = format!(
@@ -1552,8 +1639,9 @@ fn process_indel_site(
 ) -> Result<Vec<IndelCandidate>> {
     let pos = pileup.pos() as u64;
     let mut molecules: HashMap<MoleculeKey, IndelMolecule> = HashMap::new();
-    let mut conflicts: HashSet<MoleculeKey> = HashSet::new();
-    let mut incomplete = false;
+    let mut unscored: HashMap<MoleculeKey, Unscored> = HashMap::new();
+    // Alignments with unscorable evidence, reconciled with scored mates below.
+    let mut deferred: Vec<(MoleculeKey, Shown, usize, bool)> = Vec::new();
     for aln in pileup.alignments() {
         let Some(qpos) = aln.qpos() else {
             continue;
@@ -1576,46 +1664,11 @@ fn process_indel_site(
         {
             continue;
         }
-        let (Some((_, insertion_error)), Some((_, deletion_error))) = (
-            indel::baseline_error(&rec, qpos, indel::Kind::Insertion),
-            indel::baseline_error(&rec, qpos, indel::Kind::Deletion),
-        ) else {
-            incomplete = true;
-            if pos < chunk.end {
-                summary.missing_indel_qualities += 1;
-            }
-            continue;
-        };
         let signed = match aln.indel() {
             Indel::None => 0,
             Indel::Ins(n) => n as i32,
             Indel::Del(n) => -(n as i32),
         };
-        if signed.unsigned_abs() as usize > cfg.max_indel_len {
-            incomplete = true;
-            if pos < chunk.end {
-                summary.skipped_long_indels += 1;
-            }
-            continue;
-        }
-        let event_observation = if signed == 0 {
-            None
-        } else {
-            match indel::observe_alignment(&rec, chunk.seq, pos as usize, qpos, signed) {
-                Some(o) => Some(o),
-                None => {
-                    incomplete = true;
-                    if pos < chunk.end {
-                        summary.missing_indel_alignment_qualities += 1;
-                    }
-                    continue;
-                }
-            }
-        };
-        if pos < chunk.end && event_observation.is_some() {
-            summary.indel_event_quality_observations += 1;
-        }
-        let event = event_observation.as_ref().and_then(|o| o.event.clone());
         let molecule = MoleculeKey {
             qname: rec.qname().to_vec(),
             read_group: match rec.aux(b"RG") {
@@ -1628,7 +1681,59 @@ fn process_indel_site(
                 Some(rec.pos())
             },
         };
-        if conflicts.contains(&molecule) {
+        let defer = |deferred: &mut Vec<_>| {
+            deferred.push((
+                molecule.clone(),
+                Shown::from_alignment(
+                    &rec,
+                    chunk.seq,
+                    pos as usize,
+                    qpos,
+                    signed,
+                    cfg.max_indel_len,
+                ),
+                right_reference_span(&rec, pos),
+                rec.is_reverse(),
+            ));
+        };
+        let (Some((_, insertion_error)), Some((_, deletion_error))) = (
+            indel::baseline_error(&rec, qpos, indel::Kind::Insertion),
+            indel::baseline_error(&rec, qpos, indel::Kind::Deletion),
+        ) else {
+            if pos < chunk.end {
+                summary.missing_indel_qualities += 1;
+            }
+            defer(&mut deferred);
+            continue;
+        };
+        if signed.unsigned_abs() as usize > cfg.max_indel_len {
+            if pos < chunk.end {
+                summary.skipped_long_indels += 1;
+            }
+            defer(&mut deferred);
+            continue;
+        }
+        let event_observation = if signed == 0 {
+            None
+        } else {
+            match indel::observe_alignment(&rec, chunk.seq, pos as usize, qpos, signed) {
+                Some(o) => Some(o),
+                None => {
+                    if pos < chunk.end {
+                        summary.missing_indel_alignment_qualities += 1;
+                    }
+                    defer(&mut deferred);
+                    continue;
+                }
+            }
+        };
+        if pos < chunk.end && event_observation.is_some() {
+            summary.indel_event_quality_observations += 1;
+        }
+        let event = event_observation.as_ref().and_then(|o| o.event.clone());
+        let right_ref_span = right_reference_span(&rec, pos);
+        if let Some(conflicted) = unscored.get_mut(&molecule) {
+            conflicted.add(Shown::of(&event), right_ref_span, rec.is_reverse());
             continue;
         }
         let candidate = IndelMolecule {
@@ -1645,13 +1750,19 @@ fn process_indel_site(
             },
             event_observation,
             reverse: rec.is_reverse(),
-            right_ref_span: right_reference_span(&rec, pos),
+            right_ref_span,
         };
         if let Some(old) = molecules.get_mut(&molecule) {
             if old.event != candidate.event {
+                let mut discordant = Unscored::default();
+                discordant.add(Shown::of(&old.event), old.right_ref_span, old.reverse);
+                discordant.add(
+                    Shown::of(&candidate.event),
+                    candidate.right_ref_span,
+                    candidate.reverse,
+                );
                 molecules.remove(&molecule);
-                conflicts.insert(molecule);
-                incomplete = true;
+                unscored.insert(molecule, discordant);
             } else if (old.event.is_some()
                 && candidate.insertion_error + candidate.deletion_error
                     < old.insertion_error + old.deletion_error)
@@ -1665,6 +1776,30 @@ fn process_indel_site(
             }
         } else {
             molecules.insert(molecule, candidate);
+        }
+    }
+    for (key, shown, right_ref_span, reverse) in deferred {
+        if let Some(entry) = unscored.get_mut(&key) {
+            entry.add(shown, right_ref_span, reverse);
+        } else if let Some(scored) = molecules.get(&key) {
+            // An unscorable mate that agrees with a scored mate adds no doubt.
+            if Shown::of(&scored.event) == shown {
+                continue;
+            }
+            let scored = molecules.remove(&key).unwrap();
+            let mut discordant = Unscored::default();
+            discordant.add(
+                Shown::of(&scored.event),
+                scored.right_ref_span,
+                scored.reverse,
+            );
+            discordant.add(shown, right_ref_span, reverse);
+            unscored.insert(key, discordant);
+        } else {
+            unscored
+                .entry(key)
+                .or_default()
+                .add(shown, right_ref_span, reverse);
         }
     }
     if molecules.is_empty() {
@@ -1737,27 +1872,51 @@ fn process_indel_site(
                 }
             })
             .collect();
-        let (p, method) = candidate_test(&probs, count);
         // The event-type null bounds selection of any insertion/deletion allele
         // at this anchor: an allele count cannot exceed the count of any event.
-        let corrected = (p * ((snv_tests / 3) * 2) as f64).min(1.0);
-        let mut filters = Vec::new();
-        if depth < cfg.min_depth {
-            filters.push("LOW_DEPTH");
+        let judge = |depth: usize, count: usize, probs: &[f64]| {
+            let (p, method) = candidate_test(probs, count);
+            let corrected = (p * ((snv_tests / 3) * 2) as f64).min(1.0);
+            let mut filters = Vec::new();
+            if depth < cfg.min_depth {
+                filters.push("LOW_DEPTH");
+            }
+            if count < cfg.min_alt_count {
+                filters.push("LOW_ALT");
+            }
+            if method == "CHERNOFF_UPPER" && corrected > cfg.alpha {
+                filters.push("STAT_UNRESOLVED");
+            } else if corrected > cfg.alpha {
+                filters.push("ERROR_TEST");
+            }
+            if strand_p < cfg.strand_alpha {
+                filters.push("STRAND_BIAS");
+            }
+            (p, method, corrected, filters)
+        };
+        let (p, method, corrected, mut filters) = judge(depth, count, &probs);
+        // DP/AD/AF describe scored molecules only. Unscored molecules matter to
+        // this allele only if completing their evidence in the least or most
+        // favourable way would change whether it passes: contradicting
+        // molecules are assumed to be certain errors (probability 1), and
+        // supporting molecules error-free.
+        let (mut may_support, mut may_contradict, mut relevant) = (0, 0, 0);
+        for molecule in unscored.values() {
+            let supports = molecule.may_support(&event);
+            let contradicts = molecule.may_contradict(&event, required_span);
+            may_support += supports as usize;
+            may_contradict += contradicts as usize;
+            relevant += (supports || contradicts) as usize;
         }
-        if count < cfg.min_alt_count {
-            filters.push("LOW_ALT");
-        }
-        if method == "CHERNOFF_UPPER" && corrected > cfg.alpha {
-            filters.push("STAT_UNRESOLVED");
-        } else if corrected > cfg.alpha {
-            filters.push("ERROR_TEST");
-        }
-        if strand_p < cfg.strand_alpha {
-            filters.push("STRAND_BIAS");
-        }
-        if incomplete {
-            filters.push("INDEL_QUALITY_INCOMPLETE");
+        if relevant > 0 {
+            let passes = filters.is_empty();
+            let mut worst_probs = probs.clone();
+            worst_probs.resize(probs.len() + may_contradict, 1.0);
+            let worst = judge(depth + may_contradict, count, &worst_probs).3;
+            let best = judge(depth + relevant, count + may_support, &probs).3;
+            if worst.is_empty() != passes || best.is_empty() != passes {
+                filters.push("INDEL_QUALITY_INCOMPLETE");
+            }
         }
         let avg = |f: fn(&indel::Observation) -> f64| {
             support
@@ -1787,6 +1946,7 @@ fn process_indel_site(
             mean_indel_q: avg(|o| o.indel_quality as f64),
             mean_alignment_q: avg(|o| o.alignment_quality as f64),
             mean_mapping_q: avg(|o| o.mapping_quality as f64),
+            unscored: relevant,
             filters,
         });
     }
@@ -1797,6 +1957,44 @@ fn process_indel_site(
 mod caller_tests {
     use super::*;
     use rust_htslib::bam::record::CigarString;
+
+    #[test]
+    fn unscored_molecules_support_or_contradict_only_what_they_could_show() {
+        let deletion = |start, len: usize| indel::Event {
+            start,
+            deleted: vec![b'A'; len],
+            inserted: vec![],
+        };
+        let target = deletion(10, 6);
+        let mut unscored = Unscored::default();
+        unscored.add(Shown::Event(target.clone()), 40, false);
+        assert!(unscored.may_support(&target));
+        assert!(!unscored.may_contradict(&target, 6));
+
+        // A different allele or an overlength event cannot support the target
+        // but contradicts it when it aligns through the right flank.
+        for other in [
+            Shown::Event(deletion(10, 7)),
+            Shown::Other,
+            Shown::Reference,
+        ] {
+            let mut unscored = Unscored::default();
+            unscored.add(other, 6, false);
+            assert!(!unscored.may_support(&target));
+            assert!(unscored.may_contradict(&target, 6));
+            assert!(!unscored.may_contradict(&target, 7));
+        }
+
+        // Discordant mates (event vs reference) could go either way; an
+        // unclassifiable event could be anything.
+        let mut discordant = Unscored::default();
+        discordant.add(Shown::Event(target.clone()), 0, false);
+        discordant.add(Shown::Reference, 20, true);
+        assert!(discordant.may_support(&target) && discordant.may_contradict(&target, 6));
+        let mut unknown = Unscored::default();
+        unknown.add(Shown::Unknown, 20, false);
+        assert!(unknown.may_support(&target) && unknown.may_contradict(&target, 6));
+    }
 
     #[test]
     fn right_flank_requires_contiguous_reference_alignment() {

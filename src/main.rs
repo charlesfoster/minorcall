@@ -493,7 +493,7 @@ fn run_call(args: CallArgs) -> Result<()> {
             && (summary.missing_indel_qualities > 0
                 || summary.missing_indel_alignment_qualities > 0)
         {
-            eprintln!("minorcall: indel evidence excluded at {} missing BI/BD and {} missing ai/ad observations; inspect audit JSON and INDEL_QUALITY_INCOMPLETE filters", summary.missing_indel_qualities, summary.missing_indel_alignment_qualities);
+            eprintln!("minorcall: indel evidence excluded at {} missing BI/BD and {} missing ai/ad observations; {} indel alleles flagged INDEL_QUALITY_INCOMPLETE because it could change their outcome; inspect audit JSON", summary.missing_indel_qualities, summary.missing_indel_alignment_qualities, summary.incomplete_indel_alleles);
         }
     }
     Ok(())
