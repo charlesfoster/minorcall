@@ -488,7 +488,13 @@ fn alignment_errors(
                 .collect())
         }
         AlignmentMode::HtslibBaq => {
-            let mut copy = r.clone();
+            // Clipped bases beyond the contig ends cannot be aligned and would
+            // zero the quality of the whole read, so leave them out.
+            let trimmed = alignment_quality::trim_overhang(r, reference_len);
+            let (mut copy, lead, trail) = match trimmed {
+                Some(x) => x,
+                None => (r.clone(), 0, 0),
+            };
             // htslib computes extended BAQ on a private record clone. BQ stores
             // the offset between original BQ and adjusted BAQ (ASCII +64).
             let rc = unsafe {
@@ -510,20 +516,23 @@ fn alignment_errors(
             };
             let offsets = s.as_bytes();
             let qualities = copy.qual();
-            if offsets.len() != r.seq_len() || qualities.len() != r.seq_len() {
+            if offsets.len() != copy.seq_len() || qualities.len() != copy.seq_len() {
                 return missing();
             }
-            Ok(offsets
-                .iter()
-                .zip(qualities)
-                .map(|(&offset, &raw_q)| {
-                    if raw_q == 255 || offset < 64 {
-                        return NO_ALIGNMENT_ERROR;
-                    }
-                    let adjusted = raw_q.saturating_sub(offset - 64);
-                    (raw_q as u16) << 8 | adjusted as u16
-                })
-                .collect())
+            let mut codes = Vec::with_capacity(r.seq_len());
+            let original = r.qual();
+            let unaltered = |i: usize| (original[i] as u16) << 8 | original[i] as u16;
+            codes.extend((0..lead).map(unaltered));
+            codes.extend(offsets.iter().zip(qualities).map(|(&offset, &raw_q)| {
+                if raw_q == 255 || offset < 64 {
+                    return NO_ALIGNMENT_ERROR;
+                }
+                let adjusted = raw_q.saturating_sub(offset - 64);
+                (raw_q as u16) << 8 | adjusted as u16
+            }));
+            let tail = lead + offsets.len();
+            codes.extend((0..trail).map(|i| unaltered(tail + i)));
+            Ok(codes.into_boxed_slice())
         }
     }
 }
@@ -2587,6 +2596,36 @@ fn process_indel_site(
 mod caller_tests {
     use super::*;
     use rust_htslib::bam::record::CigarString;
+
+    #[test]
+    fn htslib_baq_ignores_clipped_bases_beyond_the_contig_start() {
+        use rust_htslib::bam::record::Cigar;
+        // 12 bases of UTR absent from the reference precede the CDS.
+        let reference =
+            b"ATGAATCCAAACCAAAAGATAATAACCATTGGTTCGGTCTGCATGACAATTGGAATGGCTAACTTAATATTAC";
+        let mut sequence = b"GAGCAAAAGCAG".to_vec();
+        sequence.extend_from_slice(&reference[..50]);
+        let mut r = Record::new();
+        r.set(
+            b"r",
+            Some(&CigarString(vec![Cigar::SoftClip(12), Cigar::Match(50)])),
+            &sequence,
+            &vec![38; sequence.len()],
+        );
+        r.set_tid(0);
+        r.set_pos(0);
+        let c_reference = CString::new(&reference[..]).unwrap();
+        let errors =
+            alignment_errors(&r, &c_reference, reference.len(), AlignmentMode::HtslibBaq).unwrap();
+        let cache = CachedAlignment {
+            errors,
+            molecule: 0,
+        };
+        for qpos in 0..sequence.len() {
+            let e = cache.error_at(qpos, AlignmentMode::HtslibBaq).unwrap();
+            assert!(e < 0.01, "alignment error {e} at read offset {qpos}");
+        }
+    }
 
     #[test]
     fn unscored_molecules_support_or_contradict_only_what_they_could_show() {
