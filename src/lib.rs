@@ -14,6 +14,7 @@ pub mod alignment_prep;
 pub mod alignment_quality;
 pub mod calibration;
 pub mod indel;
+pub mod report;
 pub mod stats;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -50,11 +51,43 @@ pub enum OutputFormat {
     Bcf,
 }
 
-/// Ordered output progress, called after a chunk is written.
+/// Phase of a run, reported so a front end can say what is happening before
+/// the first chunk completes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stage {
+    CalibratingIndelQualities,
+    AligningReads,
+    Calling,
+}
+
+/// Ordered output progress. Preparation stages are reported once as they
+/// begin; `Calling` is reported after each chunk is written, with the last
+/// written chunk's end as `position` and running PASS counts.
 #[derive(Clone, Copy, Debug)]
-pub struct ProgressEvent {
+pub struct ProgressEvent<'a> {
+    pub stage: Stage,
     pub completed_chunks: usize,
     pub total_chunks: usize,
+    /// Contig of the last written chunk; empty before calling starts.
+    pub contig: &'a str,
+    /// One-based last reference position written on `contig`.
+    pub position: u64,
+    pub pass_snvs: u64,
+    pub pass_indels: u64,
+}
+
+impl<'a> ProgressEvent<'a> {
+    fn stage(stage: Stage) -> Self {
+        Self {
+            stage,
+            completed_chunks: 0,
+            total_chunks: 0,
+            contig: "",
+            position: 0,
+            pass_snvs: 0,
+            pass_indels: 0,
+        }
+    }
 }
 
 /// Fixed policy for one run. All tests and thresholds are written in the VCF.
@@ -924,6 +957,9 @@ pub fn call_to_vcf_with_progress(
         && cfg.auto_indelqual
         && missing_indel_tags(bam_path, cfg.min_mapq, cfg.exclude_duplicates)?
     {
+        if let Some(report) = progress {
+            report(ProgressEvent::stage(Stage::CalibratingIndelQualities));
+        }
         let workspace = TemporaryWorkspace::create()?;
         let staged_reference = workspace.stage_reference(&order, &reference)?;
         let calibrated_bam = workspace.0.join("calibrated.bam");
@@ -949,6 +985,9 @@ pub fn call_to_vcf_with_progress(
             cfg.alignment_mode == AlignmentMode::LofreqLb,
         )?
     {
+        if let Some(report) = progress {
+            report(ProgressEvent::stage(Stage::AligningReads));
+        }
         let workspace = match calibration_workspace.take() {
             Some(existing) => existing,
             None => TemporaryWorkspace::create()?,
@@ -1097,8 +1136,13 @@ pub fn call_to_vcf_with_progress(
                     next += 1;
                     if let Some(report) = progress {
                         report(ProgressEvent {
+                            stage: Stage::Calling,
                             completed_chunks: next,
                             total_chunks: chunks.len(),
+                            contig: chunks[next - 1].id,
+                            position: chunks[next - 1].end,
+                            pass_snvs: summary.pass_alleles,
+                            pass_indels: summary.indel_pass_alleles,
                         });
                     }
                     if enqueued < chunks.len() {

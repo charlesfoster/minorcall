@@ -1,0 +1,608 @@
+//! Terminal presentation of a `call` run. Everything here renders strings from
+//! counters already kept in [`CallSummary`], so the screen cannot disagree with
+//! the audit JSON. Callers decide where to print and whether to print at all.
+
+use crate::{alignment_quality, CallSummary, ProgressEvent, Stage};
+use std::path::Path;
+use std::time::Duration;
+
+/// Glyph and colour policy. `plain` is safe for logs and pipes.
+#[derive(Clone, Copy, Debug)]
+pub struct Style {
+    color: bool,
+    unicode: bool,
+}
+
+impl Style {
+    pub fn plain() -> Self {
+        Self {
+            color: false,
+            unicode: false,
+        }
+    }
+
+    pub fn rich() -> Self {
+        Self {
+            color: true,
+            unicode: true,
+        }
+    }
+
+    /// Rich output only on an interactive terminal that has not opted out
+    /// through `--no-color`, `NO_COLOR`, or `TERM=dumb`.
+    pub fn detect(is_terminal: bool, no_color_flag: bool) -> Self {
+        let dumb = std::env::var("TERM").is_ok_and(|term| term == "dumb");
+        let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+        if is_terminal && !dumb && !no_color && !no_color_flag {
+            Self::rich()
+        } else if is_terminal && !dumb {
+            Self {
+                color: false,
+                unicode: true,
+            }
+        } else {
+            Self::plain()
+        }
+    }
+
+    fn paint(&self, code: &str, text: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_owned()
+        }
+    }
+
+    fn glyph(&self, unicode: &'static str, ascii: &'static str) -> &'static str {
+        if self.unicode {
+            unicode
+        } else {
+            ascii
+        }
+    }
+
+    fn ok(&self) -> String {
+        self.paint("32", self.glyph("✔", "ok"))
+    }
+
+    fn warn(&self) -> String {
+        self.paint("33", self.glyph("⚠", "!"))
+    }
+
+    fn info(&self) -> String {
+        self.paint("36", self.glyph("ℹ", "i"))
+    }
+
+    fn dim(&self, text: &str) -> String {
+        self.paint("2", text)
+    }
+
+    fn bold(&self, text: &str) -> String {
+        self.paint("1", text)
+    }
+
+    fn separator(&self) -> String {
+        self.dim(self.glyph("·", "|"))
+    }
+}
+
+/// Thousands-separated integer, e.g. `282,760`.
+pub fn thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut groups = Vec::new();
+    let mut end = digits.len();
+    while end > 3 {
+        groups.push(&digits[end - 3..end]);
+        end -= 3;
+    }
+    groups.push(&digits[..end]);
+    groups.reverse();
+    groups.join(",")
+}
+
+fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{} {}", thousands(n), if n == 1 { one } else { many })
+}
+
+/// Compact duration such as `8s`, `2m05s`, or `1h03m`.
+pub fn duration(d: Duration) -> String {
+    let seconds = d.as_secs();
+    if seconds >= 3600 {
+        format!("{}h{:02}m", seconds / 3600, (seconds % 3600) / 60)
+    } else if seconds >= 60 {
+        format!("{}m{:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// One-line banner printed before any work starts.
+pub fn header(version: &str, bam: &Path, threads: usize, style: &Style) -> String {
+    let name = bam.file_name().map_or_else(
+        || bam.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let sep = style.separator();
+    format!(
+        "{} {version}  {sep}  {name}  {sep}  {}\n",
+        style.bold("minorcall"),
+        plural(threads as u64, "thread", "threads")
+    )
+}
+
+/// Transient status line for a TTY, redrawn in place. `eta` is for the calling
+/// stage only; preparation time is not folded into it.
+pub fn live_line(event: &ProgressEvent<'_>, eta: Option<Duration>, style: &Style) -> String {
+    let label = |text: &str| style.dim(&format!("{text:<8}"));
+    let body = match event.stage {
+        Stage::CalibratingIndelQualities => {
+            format!("{}  calibrating BI/BD indel qualities...", label("Prepare"))
+        }
+        Stage::AligningReads => format!(
+            "{}  computing ai/ad alignment qualities...",
+            label("Prepare")
+        ),
+        Stage::Calling => {
+            let total = event.total_chunks.max(1);
+            let completed = event.completed_chunks.min(total);
+            let fraction = completed as f64 / total as f64;
+            let width = 24;
+            let filled = (fraction * width as f64).round() as usize;
+            let bar = if style.unicode {
+                format!(
+                    "{}{}",
+                    style.paint("36", &"━".repeat(filled)),
+                    style.dim(&"─".repeat(width - filled))
+                )
+            } else {
+                format!("[{}{}]", "#".repeat(filled), "-".repeat(width - filled))
+            };
+            let eta = eta.map_or_else(|| "...".to_owned(), duration);
+            format!(
+                "{}  {bar} {:>3.0}%  {}:{}  ETA {eta}  {}  {} SNV {} indel PASS",
+                label("Call"),
+                fraction * 100.0,
+                event.contig,
+                thousands(event.position),
+                style.separator(),
+                event.pass_snvs,
+                event.pass_indels,
+            )
+        }
+    };
+    format!("\r\x1b[2K  {body}")
+}
+
+/// Clears the transient status line.
+pub const CLEAR_LINE: &str = "\r\x1b[2K";
+
+/// Everything the final report needs besides the summary counters.
+pub struct Report<'a> {
+    pub summary: &'a CallSummary,
+    pub call_indels: bool,
+    pub emit_filtered: bool,
+    pub max_indel_len: usize,
+    /// `None` when the VCF streams to standard output.
+    pub output: Option<&'a Path>,
+    pub audit: Option<&'a Path>,
+    pub elapsed: Duration,
+}
+
+fn table(rows: &[[String; 4]], style: &Style) -> String {
+    let header = ["", "candidates", "PASS", "review"];
+    let mut widths = header.map(str::len);
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let u = style.unicode;
+    let (h, v) = if u { ("─", "│") } else { ("-", "|") };
+    let rule = |left: &str, mid: &str, right: &str| {
+        let cells: Vec<String> = widths.iter().map(|w| h.repeat(w + 2)).collect();
+        style.dim(&format!("{left}{}{right}", cells.join(mid)))
+    };
+    let line = |cells: Vec<String>, pad: &dyn Fn(usize, &str) -> String| {
+        let bar = style.dim(v);
+        let inner: Vec<String> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!(" {} ", pad(i, c)))
+            .collect();
+        format!("{bar}{}{bar}", inner.join(&bar))
+    };
+    let mut out = String::new();
+    let (top, mid, bottom) = if u {
+        (("┌", "┬", "┐"), ("├", "┼", "┤"), ("└", "┴", "┘"))
+    } else {
+        (("+", "+", "+"), ("+", "+", "+"), ("+", "+", "+"))
+    };
+    out.push_str(&format!("  {}\n", rule(top.0, top.1, top.2)));
+    let head: Vec<String> = header.iter().map(|s| (*s).to_owned()).collect();
+    out.push_str(&format!(
+        "  {}\n",
+        line(head, &|i, c| {
+            let text = format!("{c:<w$}", w = widths[i]);
+            style.dim(&text)
+        })
+    ));
+    out.push_str(&format!("  {}\n", rule(mid.0, mid.1, mid.2)));
+    for row in rows {
+        out.push_str(&format!(
+            "  {}\n",
+            line(row.to_vec(), &|i, c| {
+                if i == 0 {
+                    format!("{c:<w$}", w = widths[i])
+                } else {
+                    format!("{c:>w$}", w = widths[i])
+                }
+            })
+        ));
+    }
+    out.push_str(&format!("  {}\n", rule(bottom.0, bottom.1, bottom.2)));
+    out
+}
+
+/// The static report printed after a successful run.
+pub fn render(report: &Report<'_>, style: &Style) -> String {
+    let s = report.summary;
+    let label = |text: &str| style.dim(&format!("{text:<8}"));
+    let cont = " ".repeat(8);
+    let mut out = String::new();
+
+    // Preparation steps actually taken, one line each.
+    let mut prepare: Vec<String> = Vec::new();
+    if let Some(c) = &s.auto_indel_calibration {
+        prepare.push(format!(
+            "{} BI/BD calibrated: {} BI + {} BD tags added ({} training loci)",
+            style.ok(),
+            thousands(c.bi_added),
+            thousands(c.bd_added),
+            thousands(c.training_loci)
+        ));
+    }
+    if let Some(a) = &s.auto_alignment_preparation {
+        let mut tags = Vec::new();
+        if a.lb_added > 0 {
+            tags.push(format!("{} lb", thousands(a.lb_added)));
+        }
+        tags.push(format!("{} ai", thousands(a.ai_added)));
+        tags.push(format!("{} ad", thousands(a.ad_added)));
+        prepare.push(format!(
+            "{} alignment qualities added: {} tags across {} reads",
+            style.ok(),
+            tags.join(" + "),
+            thousands(a.records_written)
+        ));
+        if a.unsupported_indel_records > 0 {
+            prepare.push(format!(
+                "{} {} with an indel longer than {} bp {}: events that long cannot be called",
+                style.warn(),
+                plural(a.unsupported_indel_records, "read", "reads"),
+                alignment_quality::MAX_EVENT,
+                if a.unsupported_indel_records == 1 {
+                    "has no ai/ad"
+                } else {
+                    "have no ai/ad"
+                }
+            ));
+        }
+    }
+    if prepare.is_empty()
+        && report.call_indels
+        && s.missing_indel_qualities == 0
+        && s.missing_indel_alignment_qualities == 0
+    {
+        prepare.push(format!(
+            "{} indel qualities (BI/BD, ai/ad) already present",
+            style.ok()
+        ));
+    }
+    for (i, line) in prepare.iter().enumerate() {
+        let lead = if i == 0 {
+            label("Prepare")
+        } else {
+            cont.clone()
+        };
+        out.push_str(&format!("  {lead}{line}\n"));
+    }
+
+    out.push_str(&format!(
+        "  {}{} {} sites visited in {}\n\n",
+        label("Call"),
+        style.ok(),
+        thousands(s.visited_sites),
+        duration(report.elapsed)
+    ));
+
+    // Results.
+    let dash = "-".to_owned();
+    let count = |n: u64| if n == 0 { dash.clone() } else { thousands(n) };
+    let mut rows = vec![[
+        "SNVs".to_owned(),
+        thousands(s.candidate_alleles),
+        thousands(s.pass_alleles),
+        dash.clone(),
+    ]];
+    if report.call_indels {
+        rows.push([
+            "indels".to_owned(),
+            thousands(s.indel_candidate_alleles),
+            thousands(s.indel_pass_alleles),
+            count(s.incomplete_indel_alleles),
+        ]);
+    }
+    out.push_str(&table(&rows, style));
+    out.push('\n');
+
+    // Notices: each says what happened, what it means, and where to look.
+    let mut notices: Vec<(String, Vec<String>)> = Vec::new();
+    if report.call_indels && s.incomplete_indel_alleles > 0 {
+        notices.push((
+            format!(
+                "{} {} flagged INDEL_QUALITY_INCOMPLETE",
+                style.warn(),
+                plural(s.incomplete_indel_alleles, "indel allele", "indel alleles")
+            ),
+            vec![
+                "Excluded molecules could change whether they pass.".to_owned(),
+                if report.emit_filtered {
+                    "See UNSCORED in INFO and the audit JSON.".to_owned()
+                } else {
+                    "Not in the VCF unless --no-default-filter; see UNSCORED in INFO.".to_owned()
+                },
+            ],
+        ));
+    }
+    let mut note = |glyph: String, headline: String, detail: Vec<String>| {
+        notices.push((format!("{glyph} {headline}"), detail));
+    };
+    if report.call_indels
+        && (s.missing_indel_qualities > 0 || s.missing_indel_alignment_qualities > 0)
+    {
+        let mut lacking = Vec::new();
+        if s.missing_indel_qualities > 0 {
+            lacking.push(format!(
+                "{} lacked BI/BD",
+                thousands(s.missing_indel_qualities)
+            ));
+        }
+        if s.missing_indel_alignment_qualities > 0 {
+            lacking.push(format!(
+                "{} lacked ai/ad",
+                thousands(s.missing_indel_alignment_qualities)
+            ));
+        }
+        note(
+            style.warn(),
+            format!("Indel observations: {}", lacking.join(", ")),
+            vec!["Those molecules are excluded from DP/AD/AF.".to_owned()],
+        );
+    }
+    if report.call_indels && s.skipped_long_indels > 0 {
+        note(
+            style.warn(),
+            format!(
+                "{} longer than --max-indel-len ({})",
+                plural(s.skipped_long_indels, "observation", "observations"),
+                report.max_indel_len
+            ),
+            vec!["Excluded from DP/AD/AF; raise the limit to score them.".to_owned()],
+        );
+    }
+    if report.call_indels && s.ambiguous_indel_alleles > 0 {
+        note(
+            style.info(),
+            format!(
+                "{} filtered ALIGNMENT_AMBIGUITY",
+                plural(s.ambiguous_indel_alleles, "indel allele", "indel alleles")
+            ),
+            vec!["The same normalized indel appeared at several raw anchors.".to_owned()],
+        );
+    }
+    if s.skipped_quality_observations > 0 {
+        let mut causes = Vec::new();
+        for (n, what) in [
+            (s.low_mapping_qualities, "low MAPQ"),
+            (s.low_base_qualities, "low base quality"),
+            (
+                s.missing_mapping_qualities + s.missing_base_qualities,
+                "missing quality",
+            ),
+            (s.missing_alignment_qualities, "missing alignment quality"),
+        ] {
+            if n > 0 {
+                causes.push(format!("{} {what}", thousands(n)));
+            }
+        }
+        note(
+            style.info(),
+            format!(
+                "{} skipped ({})",
+                plural(
+                    s.skipped_quality_observations,
+                    "SNV observation",
+                    "SNV observations"
+                ),
+                causes.join(", ")
+            ),
+            Vec::new(),
+        );
+    }
+    for (headline, detail) in &notices {
+        out.push_str(&format!("  {headline}\n"));
+        for line in detail {
+            out.push_str(&format!("    {}\n", style.dim(line)));
+        }
+    }
+    if !notices.is_empty() {
+        out.push('\n');
+    }
+
+    // Destination.
+    let arrow = style.paint("36", style.glyph("→", "->"));
+    let records = if report.emit_filtered {
+        s.candidate_alleles + s.indel_candidate_alleles
+    } else {
+        s.pass_alleles + s.indel_pass_alleles
+    };
+    let what = if report.emit_filtered {
+        "candidate records"
+    } else {
+        "PASS records"
+    };
+    let destination = report
+        .output
+        .map_or_else(|| "standard output".to_owned(), |p| p.display().to_string());
+    out.push_str(&format!(
+        "  {arrow} {}   {} {what}\n",
+        style.bold(&destination),
+        thousands(records)
+    ));
+    if let Some(audit) = report.audit {
+        // Align under the destination: two spaces, the arrow, and one space.
+        let indent = " ".repeat(3 + style.glyph("→", "->").chars().count());
+        out.push_str(&format!(
+            "{indent}{}\n",
+            style.dim(&format!("audit: {}", audit.display()))
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alignment_prep::AlignmentPrepSummary;
+    use std::path::PathBuf;
+
+    fn summary() -> CallSummary {
+        CallSummary {
+            visited_sites: 29_808,
+            candidate_alleles: 33_767,
+            pass_alleles: 21,
+            indel_candidate_alleles: 1_325,
+            indel_pass_alleles: 60,
+            incomplete_indel_alleles: 3,
+            missing_indel_alignment_qualities: 43,
+            skipped_quality_observations: 1_791,
+            low_mapping_qualities: 1_791,
+            auto_alignment_preparation: Some(AlignmentPrepSummary {
+                records_written: 282_760,
+                ai_added: 1_541,
+                ad_added: 2_315,
+                unsupported_indel_records: 45,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn report<'a>(summary: &'a CallSummary, output: &'a Path) -> Report<'a> {
+        Report {
+            summary,
+            call_indels: true,
+            emit_filtered: false,
+            max_indel_len: 50,
+            output: Some(output),
+            audit: Some(output),
+            elapsed: Duration::from_secs(9),
+        }
+    }
+
+    #[test]
+    fn thousands_and_durations_are_compact() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_000), "1,000");
+        assert_eq!(thousands(282_760), "282,760");
+        assert_eq!(thousands(1_234_567_890), "1,234,567,890");
+        assert_eq!(duration(Duration::from_secs(8)), "8s");
+        assert_eq!(duration(Duration::from_secs(125)), "2m05s");
+        assert_eq!(duration(Duration::from_secs(3780)), "1h03m");
+    }
+
+    #[test]
+    fn plain_report_has_no_escapes_and_states_results() {
+        let s = summary();
+        let output = PathBuf::from("out.vcf");
+        let text = render(&report(&s, &output), &Style::plain());
+        assert!(!text.contains('\x1b'), "{text}");
+        assert!(text.is_ascii(), "{text}");
+        for expected in [
+            "1,541 ai + 2,315 ad tags across 282,760 reads",
+            "45 reads with an indel longer than 16 bp have no ai/ad",
+            "29,808 sites visited in 9s",
+            "| indels |      1,325 |   60 |      3 |",
+            "3 indel alleles flagged INDEL_QUALITY_INCOMPLETE",
+            "Not in the VCF unless --no-default-filter",
+            "Indel observations: 43 lacked ai/ad",
+            "1,791 SNV observations skipped (1,791 low MAPQ)",
+            "-> out.vcf   81 PASS records",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn rich_report_uses_color_and_box_drawing() {
+        let s = summary();
+        let output = PathBuf::from("out.vcf");
+        let text = render(&report(&s, &output), &Style::rich());
+        assert!(text.contains('\x1b') && text.contains('┌') && text.contains('✔'));
+    }
+
+    #[test]
+    fn quiet_conditions_are_omitted_and_wording_agrees_with_counts() {
+        let mut s = summary();
+        s.incomplete_indel_alleles = 1;
+        s.missing_indel_alignment_qualities = 0;
+        s.skipped_quality_observations = 0;
+        if let Some(a) = s.auto_alignment_preparation.as_mut() {
+            a.unsupported_indel_records = 1;
+        }
+        let output = PathBuf::from("out.vcf");
+        let mut r = report(&s, &output);
+        r.emit_filtered = true;
+        let text = render(&r, &Style::plain());
+        let with_indels = s.clone();
+        assert!(text.contains("1 indel allele flagged"), "{text}");
+        assert!(
+            text.contains("1 read with an indel longer than 16 bp has no ai/ad"),
+            "{text}"
+        );
+        assert!(!text.contains("--no-default-filter"), "{text}");
+        assert!(!text.contains("skipped"), "{text}");
+        assert!(text.contains("35,092 candidate records"), "{text}");
+
+        // Without --call-indels there is no indel row, notice, or prepare line.
+        let mut without = with_indels;
+        without.auto_alignment_preparation = None;
+        let mut r = report(&without, &output);
+        r.call_indels = false;
+        let text = render(&r, &Style::plain());
+        assert!(
+            !text.contains("indels") && !text.contains("INDEL_QUALITY"),
+            "{text}"
+        );
+        assert!(!text.contains("Prepare"), "{text}");
+    }
+
+    #[test]
+    fn live_line_reports_stage_position_and_running_counts() {
+        let event = ProgressEvent {
+            stage: Stage::Calling,
+            completed_chunks: 8,
+            total_chunks: 15,
+            contig: "NC_045512.2",
+            position: 16_000,
+            pass_snvs: 4,
+            pass_indels: 31,
+        };
+        let line = live_line(&event, Some(Duration::from_secs(4)), &Style::plain());
+        for expected in ["53%", "NC_045512.2:16,000", "ETA 4s", "4 SNV 31 indel PASS"] {
+            assert!(line.contains(expected), "{expected:?} in {line:?}");
+        }
+        assert!(live_line(&event, None, &Style::plain()).contains("ETA ..."));
+    }
+}

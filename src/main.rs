@@ -2,8 +2,9 @@ use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use minorcall::alignment_prep::{annotate_bam, AlignmentPrepConfig};
 use minorcall::calibration::{calibrate_bam, CalibrationConfig};
+use minorcall::report::{self, Report, Style};
 use minorcall::{
-    call_to_vcf_with_progress, AlignmentMode, CallerConfig, OutputFormat, ProgressEvent,
+    call_to_vcf_with_progress, AlignmentMode, CallerConfig, OutputFormat, ProgressEvent, Stage,
 };
 use std::fs::File;
 use std::io::{IsTerminal, Write};
@@ -172,9 +173,12 @@ struct CallArgs {
     /// Emit filtered records in addition to PASS records.
     #[arg(long, global = true, help_heading = "Output and reporting")]
     no_default_filter: bool,
-    /// Hide progress and summary messages.
+    /// Print nothing to the terminal on success; errors are still reported.
     #[arg(short, long, global = true, help_heading = "Output and reporting")]
     quiet: bool,
+    /// Plain terminal output without colour. Also honoured: NO_COLOR.
+    #[arg(long, global = true, help_heading = "Output and reporting")]
+    no_color: bool,
 }
 
 #[derive(Args)]
@@ -376,37 +380,51 @@ fn run_call(args: CallArgs) -> Result<()> {
         output_format,
     };
 
-    let progress_enabled = !args.quiet && std::io::stderr().is_terminal();
+    let interactive = std::io::stderr().is_terminal();
+    let style = Style::detect(interactive, args.no_color);
+    let progress_enabled = !args.quiet && interactive;
     if !args.quiet {
         eprintln!(
-            "minorcall: calling {} with {} worker(s){}",
-            bam.display(),
-            cfg.threads,
-            if cfg.call_indels {
-                "; checking BI/BD and ai/ad and preparing missing qualities"
-            } else {
-                ""
-            }
+            "{}",
+            report::header(env!("CARGO_PKG_VERSION"), &bam, cfg.threads, &style).trim_end()
         );
+        eprintln!();
     }
     let started = Instant::now();
     let last_draw = Mutex::new(Instant::now() - Duration::from_secs(1));
+    // Calling-stage start, as (time, chunks already complete), for the ETA.
+    let calling_since: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
     let progress = |event: ProgressEvent| {
         if !progress_enabled {
             return;
         }
-        let Ok(mut last) = last_draw.lock() else {
+        let (Ok(mut last), Ok(mut since)) = (last_draw.lock(), calling_since.lock()) else {
             return;
         };
-        if event.completed_chunks < event.total_chunks
-            && last.elapsed() < Duration::from_millis(100)
+        let finished =
+            event.stage == Stage::Calling && event.completed_chunks >= event.total_chunks;
+        if event.stage == Stage::Calling && !finished && last.elapsed() < Duration::from_millis(100)
         {
             return;
         }
+        let eta = (event.stage == Stage::Calling).then(|| {
+            let (t0, done0) = *since.get_or_insert((Instant::now(), event.completed_chunks));
+            let done = event.completed_chunks.saturating_sub(done0);
+            (done > 0).then(|| {
+                let remaining = event.total_chunks.saturating_sub(event.completed_chunks);
+                Duration::from_secs_f64(t0.elapsed().as_secs_f64() * remaining as f64 / done as f64)
+            })
+        });
         *last = Instant::now();
-        draw_progress(event, started.elapsed());
+        let mut stderr = std::io::stderr().lock();
+        let _ = write!(
+            stderr,
+            "{}",
+            report::live_line(&event, eta.flatten(), &style)
+        );
+        let _ = stderr.flush();
     };
-    let summary = call_to_vcf_with_progress(
+    let summary = match call_to_vcf_with_progress(
         &reference,
         &bam,
         &output,
@@ -415,9 +433,18 @@ fn run_call(args: CallArgs) -> Result<()> {
         &args.sample,
         &cfg,
         Some(&progress),
-    )?;
+    ) {
+        Ok(summary) => summary,
+        Err(error) => {
+            // Leave the error on a clean line rather than after a half-drawn bar.
+            if progress_enabled {
+                eprint!("{}", report::CLEAR_LINE);
+            }
+            return Err(error);
+        }
+    };
     if progress_enabled {
-        eprintln!();
+        eprint!("{}", report::CLEAR_LINE);
     }
 
     let audit_path = match args.audit {
@@ -462,75 +489,21 @@ fn run_call(args: CallArgs) -> Result<()> {
         serde_json::to_writer_pretty(File::create(path)?, &audit)?;
     }
     if !args.quiet {
-        if let Some(calibration) = &summary.auto_indel_calibration {
-            eprintln!(
-                "minorcall: calibrated BI/BD on {} records ({} BI, {} BD added; {} training loci); temporary BAM removed",
-                calibration.records_written,
-                calibration.bi_added,
-                calibration.bd_added,
-                calibration.training_loci
-            );
-        }
-        if let Some(annotation) = &summary.auto_alignment_preparation {
-            eprintln!(
-                "minorcall: computed missing alignment qualities on {} records (lb {}, ai {}, ad {} added; {} unsupported indel records); temporary BAM removed",
-                annotation.records_written,
-                annotation.lb_added,
-                annotation.ai_added,
-                annotation.ad_added,
-                annotation.unsupported_indel_records
-            );
-        }
-        eprintln!(
-            "minorcall: {} sites, SNVs {} candidates/{} PASS, indels {} candidates/{} PASS; skipped {} unavailable SNV-quality observations; elapsed {:.1}s -> {}",
-            summary.visited_sites, summary.candidate_alleles, summary.pass_alleles,
-            summary.indel_candidate_alleles, summary.indel_pass_alleles,
-            summary.skipped_quality_observations,
-            started.elapsed().as_secs_f64(),
-            if stdout_output { "stdout".to_string() } else { output.display().to_string() }
+        eprint!(
+            "{}",
+            report::render(
+                &Report {
+                    summary: &summary,
+                    call_indels: cfg.call_indels,
+                    emit_filtered: cfg.emit_filtered,
+                    max_indel_len: cfg.max_indel_len,
+                    output: (!stdout_output).then_some(output.as_path()),
+                    audit: audit_path.as_deref(),
+                    elapsed: started.elapsed(),
+                },
+                &style,
+            )
         );
-        if cfg.call_indels
-            && (summary.missing_indel_qualities > 0
-                || summary.missing_indel_alignment_qualities > 0)
-        {
-            eprintln!("minorcall: indel evidence excluded at {} missing BI/BD and {} missing ai/ad observations; {} indel alleles flagged INDEL_QUALITY_INCOMPLETE because it could change their outcome; inspect audit JSON", summary.missing_indel_qualities, summary.missing_indel_alignment_qualities, summary.incomplete_indel_alleles);
-        }
     }
     Ok(())
-}
-
-fn draw_progress(event: ProgressEvent, elapsed: Duration) {
-    let total = event.total_chunks.max(1);
-    let completed = event.completed_chunks.min(total);
-    let fraction = completed as f64 / total as f64;
-    let eta = if completed > 0 {
-        Duration::from_secs_f64(
-            elapsed.as_secs_f64() * (total - completed) as f64 / completed as f64,
-        )
-    } else {
-        Duration::ZERO
-    };
-    let width = 24;
-    let filled = (fraction * width as f64).round() as usize;
-    let bar = format!("{}{}", "=".repeat(filled), " ".repeat(width - filled));
-    let mut stderr = std::io::stderr().lock();
-    let _ = write!(
-        stderr,
-        "\rminorcall [{bar}] {:>3.0}% chunks {completed}/{total} elapsed {} ETA {}",
-        fraction * 100.0,
-        format_duration(elapsed),
-        format_duration(eta)
-    );
-    let _ = stderr.flush();
-}
-
-fn format_duration(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    if seconds >= 3600 {
-        format!("{}h{:02}m", seconds / 3600, (seconds % 3600) / 60)
-    } else if seconds >= 60 {
-        format!("{}m{:02}s", seconds / 60, seconds % 60)
-    } else {
-        format!("{}s", seconds)
-    }
 }

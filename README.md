@@ -25,7 +25,7 @@ minorcall call --reference ref.fa --bam sorted.bam --output - --output-format bc
 minorcall call --reference ref.fa --bam sorted.bam --output candidates.vcf --no-default-filter
 ```
 
-The default CLI emits PASS records only. `--no-default-filter` also emits filtered candidate records. Progress and summaries go to stderr; terminal progress appears when stderr is a terminal. `--quiet` hides progress and summaries.
+The default CLI emits PASS records only. `--no-default-filter` also emits filtered candidate records. `call` reports to stderr: a header, the preparation steps taken, a results table (candidates, PASS, and indel alleles needing review), notices that say what was excluded and where to look, and the output and audit paths. On a terminal it adds a live bar with genome position, ETA, and running PASS counts, and uses colour; `--no-color` and the `NO_COLOR` environment variable turn colour off. When stderr is not a terminal the same report is printed as plain ASCII without a live bar. `--quiet` prints nothing on success; errors are still reported and the exit status is unchanged. All counts shown are also in the audit JSON.
 
 Use `--targets targets.bed` to restrict calling and `--primers primer-mask.bed` to mask bases. Both are zero-based, half-open BED3 files. Primer intervals are masks, not inferred trimming. Use `--max-depth` to set a hard pileup limit; the command errors when this limit could truncate a column. Other options are shown by `minorcall --help`.
 

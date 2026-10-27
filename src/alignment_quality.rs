@@ -17,7 +17,8 @@ const EXTEND: f64 = 0.4_f32 as f64;
 const INSERT_EMISSION: f64 = 0.25;
 const MISMATCH_EMISSION: f64 = 0.33333333333;
 const INITIAL_BAND: usize = 7;
-const MAX_EVENT: usize = 16;
+/// Longest CIGAR insertion or deletion for which `ai`/`ad` are generated.
+pub const MAX_EVENT: usize = 16;
 const MAX_PHRED: u8 = 93;
 
 /// Effects of processing one alignment. A skipped read keeps its original

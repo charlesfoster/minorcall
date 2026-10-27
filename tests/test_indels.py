@@ -445,6 +445,32 @@ class IndelIntegration(unittest.TestCase):
             audit = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())["summary"]
             self.assertEqual(audit["incomplete_indel_alleles"], 2)
 
+    def test_terminal_report_is_plain_when_piped_and_quiet_prints_nothing(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            _write_fixture(directory)
+            proc, vcf = self.call(directory)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            # Captured stderr is not a terminal: no colour, no live bar, ASCII only.
+            self.assertTrue(proc.stderr.isascii(), proc.stderr)
+            self.assertNotIn("\x1b", proc.stderr)
+            self.assertNotIn("\r", proc.stderr)
+            for expected in ["minorcall ", "| indels |", "candidate records", "audit: "]:
+                self.assertIn(expected, proc.stderr)
+            quiet, _ = self.call(directory, "--quiet")
+            self.assertEqual(quiet.returncode, 0)
+            self.assertEqual(quiet.stderr, "")
+            self.assertEqual(quiet.stdout, "")
+            self.assertTrue(vcf.exists())
+            # Errors are not suppressed by --quiet.
+            failed = subprocess.run(
+                [str(self.binary), "call", "--quiet", "--reference", str(directory / "missing.fa"),
+                 "--bam", str(directory / "reads.bam")],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("Error", failed.stderr)
+
     def test_reads_ending_at_indel_anchor_are_not_reference_depth(self):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)
