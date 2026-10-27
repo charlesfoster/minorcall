@@ -5,10 +5,13 @@
 //! LoFreq 2.1.5 SNV construction: every usable observation contributes its own
 //! base-call, mapping, and alignment error terms to an allele-count
 //! Poisson-binomial tail. This is a source-informed reimplementation, not a
-//! claim of LoFreq parity. Optional short indels require BI/BD plus LoFreq
-//! ai/ad qualities; their conservative event-type test differs from LoFreq.
-//! See README for preparation and differences.
+//! claim of LoFreq parity. Optional short indels use BI/BD sequencing-error
+//! qualities and ai/ad alignment-error qualities. Missing values can be
+//! generated internally; the conservative event-type test differs from LoFreq.
+//! See README for methods, validation, and remaining limits.
 
+pub mod alignment_prep;
+pub mod alignment_quality;
 pub mod calibration;
 pub mod indel;
 pub mod stats;
@@ -34,8 +37,8 @@ pub enum AlignmentMode {
     /// Compute extended htslib BAQ on each read and separate its added error
     /// from the original base-call error. This differs from LoFreq's `lb` BAQ.
     HtslibBaq,
-    /// Use the `lb:Z` phred alignment qualities made by `lofreq alnqual`.
-    /// Reads lacking a valid tag are excluded and counted in the summary.
+    /// Use `lb:Z` phred alignment qualities. Missing tags are computed by the
+    /// native pair-HMM unless automatic preparation is disabled.
     LofreqLb,
 }
 
@@ -84,6 +87,9 @@ pub struct CallerConfig {
     /// Fill missing BI/BD tags with the internal empirical calibration before
     /// indel calling. Existing valid tags are preserved.
     pub auto_indelqual: bool,
+    /// Compute missing lb and ai/ad alignment qualities internally using the
+    /// native pair-HMM. Existing valid tags are preserved.
+    pub auto_alnqual: bool,
 }
 
 impl Default for CallerConfig {
@@ -106,6 +112,7 @@ impl Default for CallerConfig {
             emit_filtered: false,
             output_format: OutputFormat::Vcf,
             auto_indelqual: true,
+            auto_alnqual: true,
         }
     }
 }
@@ -136,6 +143,7 @@ pub struct CallSummary {
     pub skipped_long_indels: u64,
     pub ambiguous_indel_alleles: u64,
     pub auto_indel_calibration: Option<calibration::CalibrationSummary>,
+    pub auto_alignment_preparation: Option<alignment_prep::AlignmentPrepSummary>,
 }
 
 impl CallSummary {
@@ -926,6 +934,32 @@ pub fn call_to_vcf_with_progress(
         effective_bam_path = calibrated_bam;
         calibration_workspace = Some(workspace);
     }
+    if cfg.auto_alnqual
+        && (cfg.call_indels || cfg.alignment_mode == AlignmentMode::LofreqLb)
+        && alignment_prep::bam_has_missing_tags(
+            &effective_bam_path,
+            cfg.alignment_mode == AlignmentMode::LofreqLb,
+        )?
+    {
+        let workspace = match calibration_workspace.take() {
+            Some(existing) => existing,
+            None => TemporaryWorkspace::create()?,
+        };
+        let aligned_bam = workspace.0.join("aligned.bam");
+        let mut preparation = alignment_prep::annotate_bam(
+            reference_path,
+            &effective_bam_path,
+            &aligned_bam,
+            &alignment_prep::AlignmentPrepConfig {
+                redo: false,
+                include_lb: cfg.alignment_mode == AlignmentMode::LofreqLb,
+            },
+        )?;
+        preparation.temporary_output_removed = true;
+        summary.auto_alignment_preparation = Some(preparation);
+        effective_bam_path = aligned_bam;
+        calibration_workspace = Some(workspace);
+    }
     let bam_path = effective_bam_path.as_path();
     let bam = bam::IndexedReader::from_path(bam_path)
         .with_context(|| format!("opening indexed BAM {}", bam_path.display()))?;
@@ -1084,7 +1118,7 @@ pub fn call_to_vcf_with_progress(
             && summary.usable_observations == 0
             && summary.missing_alignment_qualities > 0
         {
-            bail!("no usable lb alignment qualities found; run lofreq alnqual on the BAM or use --alignment-mode htslib");
+            bail!("no usable lb alignment qualities found; native generation failed or was disabled; use --alignment-mode htslib");
         }
         if cfg.call_indels
             && summary.indel_usable_observations == 0
@@ -1096,7 +1130,7 @@ pub fn call_to_vcf_with_progress(
             && summary.indel_event_quality_observations == 0
             && summary.missing_indel_alignment_qualities > 0
         {
-            bail!("no usable ai/ad indel alignment qualities found; BI/BD calibration does not create them; run lofreq alnqual on the BAM or omit --call-indels");
+            bail!("no usable ai/ad indel alignment qualities found; native generation supports CIGAR events up to 16 bp and requires valid read/reference sequence; omit --call-indels or inspect annotation audit");
         }
         Ok(())
     })();

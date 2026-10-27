@@ -97,7 +97,8 @@ class EndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)
             make(directory, include_edges=False)
-            proc, vcf = self.call(directory, "--alignment-mode", "lofreq-lb")
+            proc, vcf = self.call(directory, "--alignment-mode", "lofreq-lb",
+                                  "--require-alnqual")
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("no usable lb alignment qualities", proc.stderr)
             self.assertFalse(vcf.exists())

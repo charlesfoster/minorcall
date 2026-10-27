@@ -1,5 +1,6 @@
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use minorcall::alignment_prep::{annotate_bam, AlignmentPrepConfig};
 use minorcall::calibration::{calibrate_bam, CalibrationConfig};
 use minorcall::{
     call_to_vcf_with_progress, AlignmentMode, CallerConfig, OutputFormat, ProgressEvent,
@@ -40,98 +41,194 @@ enum Command {
     Call(CallArgs),
     /// Estimate BI/BD indel qualities; does not create ai/ad alignment qualities.
     CalibrateIndels(CalibrateArgs),
+    /// Add native lb and ai/ad alignment qualities to a BAM.
+    Alnqual(AlnqualArgs),
 }
 
 #[derive(Args)]
 struct CallArgs {
-    #[arg(long, required = true)]
+    #[arg(long, required = true, help_heading = "Input and output")]
     reference: Option<PathBuf>,
-    #[arg(long, required = true)]
+    #[arg(long, required = true, help_heading = "Input and output")]
     bam: Option<PathBuf>,
     /// Output VCF/VCF.GZ/BCF path; '-' streams to standard output.
-    #[arg(long, default_value = "-", global = true)]
+    #[arg(
+        long,
+        default_value = "-",
+        global = true,
+        help_heading = "Input and output"
+    )]
     output: PathBuf,
     /// Output encoding. By default inferred from the output filename.
-    #[arg(long, value_enum, global = true)]
+    #[arg(long, value_enum, global = true, help_heading = "Input and output")]
     output_format: Option<OutputFormatArg>,
     /// Audit JSON path; defaults to OUTPUT.audit.json for file output.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Input and output")]
     audit: Option<PathBuf>,
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Targeting")]
     targets: Option<PathBuf>,
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Targeting")]
     primers: Option<PathBuf>,
-    #[arg(long, default_value = "SAMPLE", global = true)]
+    #[arg(
+        long,
+        default_value = "SAMPLE",
+        global = true,
+        help_heading = "Input and output"
+    )]
     sample: String,
-    #[arg(long, default_value_t = 20, global = true)]
+    #[arg(
+        long,
+        default_value_t = 20,
+        global = true,
+        help_heading = "Read and call filters"
+    )]
     min_mapq: u8,
-    #[arg(long, default_value_t = 10, global = true)]
+    #[arg(
+        long,
+        default_value_t = 10,
+        global = true,
+        help_heading = "Read and call filters"
+    )]
     min_baseq: u8,
-    #[arg(long, default_value_t = 10, global = true)]
+    #[arg(
+        long,
+        default_value_t = 10,
+        global = true,
+        help_heading = "Read and call filters"
+    )]
     min_depth: usize,
-    #[arg(long, default_value_t = 2, global = true)]
+    #[arg(
+        long,
+        default_value_t = 2,
+        global = true,
+        help_heading = "Read and call filters"
+    )]
     min_alt_count: usize,
-    #[arg(long, default_value_t = 0.05, global = true)]
+    #[arg(
+        long,
+        default_value_t = 0.05,
+        global = true,
+        help_heading = "Read and call filters"
+    )]
     alpha: f64,
-    #[arg(long, default_value_t = 0.001, global = true)]
+    #[arg(
+        long,
+        default_value_t = 0.001,
+        global = true,
+        help_heading = "Read and call filters"
+    )]
     strand_alpha: f64,
-    #[arg(long, default_value_t = 1_000_000, global = true)]
+    #[arg(
+        long,
+        default_value_t = 1_000_000,
+        global = true,
+        help_heading = "Read and call filters"
+    )]
     max_depth: usize,
     /// Independent indexed-BAM workers. Output remains reference ordered.
-    #[arg(long, default_value_t = 1, global = true)]
+    #[arg(long, default_value_t = 1, global = true, help_heading = "Performance")]
     threads: usize,
     /// Reference positions per worker task.
-    #[arg(long, default_value_t = 2_000, global = true)]
+    #[arg(
+        long,
+        default_value_t = 2_000,
+        global = true,
+        help_heading = "Performance"
+    )]
     chunk_size: usize,
-    #[arg(long, value_enum, default_value = "htslib", global = true)]
+    #[arg(
+        long,
+        value_enum,
+        default_value = "htslib",
+        global = true,
+        help_heading = "Alignment and indels"
+    )]
     alignment_mode: BaqArg,
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Alignment and indels")]
     include_duplicates: bool,
-    /// Call short indels; missing BI/BD is calibrated, but ai/ad is still required.
-    #[arg(long, global = true)]
+    /// Call short indels; missing BI/BD and ai/ad are prepared internally.
+    #[arg(long, global = true, help_heading = "Alignment and indels")]
     call_indels: bool,
-    #[arg(long, default_value_t = 50, global = true)]
+    #[arg(
+        long,
+        default_value_t = 50,
+        global = true,
+        help_heading = "Alignment and indels"
+    )]
     max_indel_len: usize,
-    #[arg(long, default_value_t = 1_000, global = true)]
+    #[arg(
+        long,
+        default_value_t = 1_000,
+        global = true,
+        help_heading = "Alignment and indels"
+    )]
     max_indel_shift: usize,
     /// Require BI/BD tags and skip automatic calibration when they are absent.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Alignment and indels")]
     require_indelqual: bool,
+    /// Require existing lb and ai/ad tags; skip native alignment preparation.
+    #[arg(long, global = true, help_heading = "Alignment and indels")]
+    require_alnqual: bool,
     /// Emit filtered records in addition to PASS records.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Output and reporting")]
     no_default_filter: bool,
     /// Hide progress and summary messages.
-    #[arg(short, long, global = true)]
+    #[arg(short, long, global = true, help_heading = "Output and reporting")]
     quiet: bool,
 }
 
 #[derive(Args)]
 struct CalibrateArgs {
-    #[arg(long)]
+    #[arg(long, help_heading = "Input and output")]
     reference: PathBuf,
-    #[arg(long)]
+    #[arg(long, help_heading = "Input and output")]
     bam: PathBuf,
-    #[arg(long)]
+    #[arg(long, help_heading = "Input and output")]
     output: PathBuf,
     /// Calibration JSON path; defaults to OUTPUT.calibration.json.
-    #[arg(long)]
+    #[arg(long, help_heading = "Input and output")]
     audit: Option<PathBuf>,
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 20, help_heading = "Calibration parameters")]
     min_mapq: u8,
-    #[arg(long, default_value_t = 10_000)]
+    #[arg(
+        long,
+        default_value_t = 10_000,
+        help_heading = "Calibration parameters"
+    )]
     max_depth: u32,
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 3, help_heading = "Calibration parameters")]
     min_alt_count: u32,
-    #[arg(long, default_value_t = 0.05)]
+    #[arg(long, default_value_t = 0.05, help_heading = "Calibration parameters")]
     min_alt_fraction: f64,
-    #[arg(long, default_value_t = 0.01)]
+    #[arg(long, default_value_t = 0.01, help_heading = "Calibration parameters")]
     prior_error_rate: f64,
-    #[arg(long, default_value_t = 200.0)]
+    #[arg(long, default_value_t = 200.0, help_heading = "Calibration parameters")]
     prior_observations: f64,
-    #[arg(long, default_value_t = 30)]
+    #[arg(long, default_value_t = 30, help_heading = "Calibration parameters")]
     max_phred: u8,
     /// Hide the completion summary.
-    #[arg(short, long)]
+    #[arg(short, long, help_heading = "Output and reporting")]
+    quiet: bool,
+}
+
+#[derive(Args)]
+struct AlnqualArgs {
+    #[arg(long, help_heading = "Input and output")]
+    reference: PathBuf,
+    #[arg(long, help_heading = "Input and output")]
+    bam: PathBuf,
+    #[arg(long, help_heading = "Input and output")]
+    output: PathBuf,
+    /// Annotation JSON path; defaults to OUTPUT.alnqual.json.
+    #[arg(long, help_heading = "Output and reporting")]
+    audit: Option<PathBuf>,
+    /// Recompute existing lb/ai/ad tags.
+    #[arg(long, help_heading = "Alignment model")]
+    redo: bool,
+    /// Compute ai/ad only; omit base alignment lb.
+    #[arg(long, help_heading = "Alignment model")]
+    no_base_alignment: bool,
+    #[arg(short, long, help_heading = "Output and reporting")]
     quiet: bool,
 }
 
@@ -139,6 +236,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse_from(normalize_legacy_args(std::env::args_os()));
     match cli.command {
         Command::CalibrateIndels(args) => run_calibration(args),
+        Command::Alnqual(args) => run_alnqual(args),
         Command::Call(args) => run_call(args),
     }
 }
@@ -150,13 +248,45 @@ where
     let mut args: Vec<_> = args.into_iter().collect();
     if args.len() > 1 {
         let first = args[1].to_string_lossy();
-        let is_command = matches!(first.as_ref(), "call" | "calibrate-indels");
+        let is_command = matches!(first.as_ref(), "call" | "calibrate-indels" | "alnqual");
         let is_global_help = matches!(first.as_ref(), "--help" | "-h" | "--version" | "-V");
         if !is_command && !is_global_help {
             args.insert(1, "call".into());
         }
     }
     args
+}
+
+fn run_alnqual(args: AlnqualArgs) -> Result<()> {
+    let audit_path = args
+        .audit
+        .unwrap_or_else(|| PathBuf::from(format!("{}.alnqual.json", args.output.display())));
+    if audit_path == args.output {
+        bail!("--audit must differ from --output");
+    }
+    let summary = annotate_bam(
+        &args.reference,
+        &args.bam,
+        &args.output,
+        &AlignmentPrepConfig {
+            redo: args.redo,
+            include_lb: !args.no_base_alignment,
+        },
+    )?;
+    serde_json::to_writer_pretty(File::create(&audit_path)?, &summary)?;
+    if !args.quiet {
+        eprintln!(
+            "minorcall: annotated {} records (lb {}, ai {}, ad {} added; {} unsupported indel records) -> {}",
+            summary.records_written,
+            summary.lb_added,
+            summary.ai_added,
+            summary.ad_added,
+            summary.unsupported_indel_records,
+            args.output.display()
+        );
+        eprintln!("minorcall: alignment evidence -> {}", audit_path.display());
+    }
+    Ok(())
 }
 
 fn run_calibration(args: CalibrateArgs) -> Result<()> {
@@ -241,6 +371,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         max_indel_len: args.max_indel_len,
         max_indel_shift: args.max_indel_shift,
         auto_indelqual: !args.require_indelqual,
+        auto_alnqual: !args.require_alnqual,
         emit_filtered: args.no_default_filter,
         output_format,
     };
@@ -252,7 +383,7 @@ fn run_call(args: CallArgs) -> Result<()> {
             bam.display(),
             cfg.threads,
             if cfg.call_indels {
-                "; checking indel qualities and calibrating missing BI/BD"
+                "; checking BI/BD and ai/ad and preparing missing qualities"
             } else {
                 ""
             }
@@ -315,6 +446,7 @@ fn run_call(args: CallArgs) -> Result<()> {
                 "chunk_size": cfg.chunk_size, "call_indels": cfg.call_indels,
                 "max_indel_len": cfg.max_indel_len, "max_indel_shift": cfg.max_indel_shift,
                 "auto_indelqual": cfg.auto_indelqual,
+                "auto_alnqual": cfg.auto_alnqual,
                 "emit_filtered": cfg.emit_filtered,
                 "alignment_mode": match cfg.alignment_mode {
                     AlignmentMode::HtslibBaq => "htslib_extended_BAQ",
@@ -337,6 +469,16 @@ fn run_call(args: CallArgs) -> Result<()> {
                 calibration.bi_added,
                 calibration.bd_added,
                 calibration.training_loci
+            );
+        }
+        if let Some(annotation) = &summary.auto_alignment_preparation {
+            eprintln!(
+                "minorcall: computed missing alignment qualities on {} records (lb {}, ai {}, ad {} added; {} unsupported indel records); temporary BAM removed",
+                annotation.records_written,
+                annotation.lb_added,
+                annotation.ai_added,
+                annotation.ad_added,
+                annotation.unsupported_indel_records
             );
         }
         eprintln!(

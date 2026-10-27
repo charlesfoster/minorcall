@@ -123,7 +123,7 @@ class IndelIntegration(unittest.TestCase):
             [str(self.binary), "--reference", str(directory / "ref.fa"),
              "--bam", str(directory / "reads.bam"), "--output", str(vcf),
              "--call-indels", "--min-alt-count", "3", "--require-indelqual",
-             "--no-default-filter", *extra],
+             "--require-alnqual", "--no-default-filter", *extra],
             capture_output=True, text=True,
         )
         return result, vcf
@@ -216,7 +216,10 @@ class IndelIntegration(unittest.TestCase):
             self.assertGreater(calibration["bi_added"], 0)
             self.assertGreater(calibration["bd_added"], 0)
             self.assertTrue(calibration["temporary_output_removed"])
-            self.assertGreater(audit["summary"]["missing_indel_alignment_qualities"], 0)
+            alignment = audit["summary"]["auto_alignment_preparation"]
+            self.assertIsNotNone(alignment)
+            self.assertGreater(alignment["ai_added"], 0)
+            self.assertEqual(audit["summary"]["missing_indel_alignment_qualities"], 0)
 
     def test_independent_calibration_adds_tags_and_index(self):
         with tempfile.TemporaryDirectory() as name:
@@ -256,12 +259,66 @@ class IndelIntegration(unittest.TestCase):
             output = directory / "no_alignment_quality.vcf"
             result = subprocess.run(
                 [str(self.binary), "call", "--reference", str(directory / "ref.fa"),
-                 "--bam", str(bam), "--output", str(output), "--call-indels"],
+                 "--bam", str(bam), "--output", str(output), "--call-indels",
+                 "--require-alnqual"],
                 capture_output=True, text=True,
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("no usable ai/ad", result.stderr)
             self.assertFalse(output.exists())
+
+    def test_native_alnqual_auto_and_standalone_match(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            fasta, bam, _ = _write_fixture(directory)
+            sam = directory / "reads.sam"
+            sam.write_text(re.sub(r"\tai:Z:I+\tad:Z:I+", "", sam.read_text()))
+            subprocess.run(["samtools", "sort", "-o", str(bam), str(sam)], check=True)
+            pathlib.Path(str(bam) + ".bai").unlink()
+            subprocess.run(["samtools", "index", str(bam)], check=True)
+
+            auto = directory / "auto.vcf"
+            command = [str(self.binary), "call", "--reference", str(fasta),
+                       "--bam", str(bam), "--output", str(auto), "--call-indels",
+                       "--no-default-filter", "--min-alt-count", "3"]
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertGreater(validate(auto, fasta), 0)
+            auto_audit = json.loads(pathlib.Path(str(auto) + ".audit.json").read_text())
+            self.assertIsNotNone(auto_audit["summary"]["auto_alignment_preparation"])
+            self.assertGreater(auto_audit["summary"]["auto_alignment_preparation"]["ai_added"], 0)
+            self.assertGreater(auto_audit["summary"]["auto_alignment_preparation"]["ad_added"], 0)
+
+            calibrated = directory / "calibrated.bam"
+            aligned = directory / "aligned.bam"
+            for subcommand, input_bam, output_bam in [
+                ("calibrate-indels", bam, calibrated), ("alnqual", calibrated, aligned)
+            ]:
+                result = subprocess.run(
+                    [str(self.binary), subcommand, "--reference", str(fasta),
+                     "--bam", str(input_bam), "--output", str(output_bam)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(pathlib.Path(str(output_bam) + ".bai").is_file())
+            annotation = json.loads(pathlib.Path(str(aligned) + ".alnqual.json").read_text())
+            self.assertGreater(annotation["lb_added"], 0)
+            self.assertGreater(annotation["ai_added"], 0)
+            self.assertGreater(annotation["ad_added"], 0)
+            reads = subprocess.check_output(["samtools", "view", str(aligned)], text=True)
+            self.assertTrue(any("\tai:Z:" in line for line in reads.splitlines()))
+            self.assertTrue(any("\tad:Z:" in line for line in reads.splitlines()))
+
+            prepared = directory / "prepared.vcf"
+            result = subprocess.run(
+                [str(self.binary), "call", "--reference", str(fasta),
+                 "--bam", str(aligned), "--output", str(prepared), "--call-indels",
+                 "--no-default-filter", "--min-alt-count", "3",
+                 "--require-indelqual", "--require-alnqual"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(auto.read_text(), prepared.read_text())
 
     def test_target_edge_requires_full_padded_ref_span(self):
         with tempfile.TemporaryDirectory() as name:
