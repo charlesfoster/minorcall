@@ -314,6 +314,15 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             c.observed_over_nominal
         ));
     }
+    if let Some(m) = &s.snv_context_model {
+        let used = m.factors.iter().filter(|f| f.used).count();
+        prepare.push(format!(
+            "{} SNV context model: {used} of {} factors used, site dispersion {:.2}",
+            style.ok(),
+            m.factors.len(),
+            m.dispersion
+        ));
+    }
     if prepare.is_empty()
         && report.call_indels
         && s.missing_indel_qualities == 0
@@ -754,6 +763,34 @@ mod tests {
         s.snv_calibration = Some(calibration(0.25));
         let text = render(&report(&s, &output), &Style::plain());
         assert!(text.contains("underconfident: 4.0x fewer errors"), "{text}");
+    }
+
+    #[test]
+    fn snv_context_model_is_reported() {
+        let factor = |name, used| crate::FactorSummary {
+            name,
+            heldout_loglik_gain: 10.0,
+            used,
+            multiplier_min: 0.5,
+            multiplier_max: 2.0,
+        };
+        let mut s = summary();
+        s.snv_context_model = Some(crate::ContextSummary {
+            folds: 5,
+            block_bp: 1000,
+            training_sites: 29_735,
+            heldout_mismatches: 60_000,
+            heldout_loglik_gain: 12_000.0,
+            context_used: true,
+            factors: vec![factor("trimer_alt", true), factor("strand_mate_alt", false)],
+            dispersion: 0.24,
+            dispersion_sites: 47_000,
+        });
+        let text = render(&report(&s, &PathBuf::from("out.vcf")), &Style::plain());
+        assert!(
+            text.contains("SNV context model: 1 of 2 factors used, site dispersion 0.24"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -19,6 +19,17 @@ enum BaqArg {
     LofreqLb,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum SnvModelArg {
+    /// Nominal base qualities as error rates.
+    Nominal,
+    /// Error rate per (quality, reference base, ALT) learned from the sample.
+    Calibrated,
+    /// Calibrated, plus sequence context, cycle, strand and site-to-site
+    /// variation, cross-fitted over genome blocks.
+    Context,
+}
+
 #[derive(Clone, ValueEnum)]
 enum LongIndelArg {
     /// Exclude indels beyond the ai/ad limit as unscored.
@@ -198,9 +209,18 @@ struct CallArgs {
     )]
     indel_calibration_max_phred: u8,
     /// Use nominal base qualities as error rates instead of learning the
-    /// sample's own substitution error rates.
+    /// sample's own substitution error rates (same as `--snv-model nominal`).
     #[arg(long, global = true, help_heading = "Alignment and indels")]
     no_snv_calibration: bool,
+    /// Substitution error model.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = SnvModelArg::Calibrated,
+        global = true,
+        help_heading = "Alignment and indels"
+    )]
+    snv_model: SnvModelArg,
     /// Require BI/BD tags and skip automatic calibration when they are absent.
     #[arg(long, global = true, help_heading = "Alignment and indels")]
     require_indelqual: bool,
@@ -432,7 +452,9 @@ fn run_call(args: CallArgs) -> Result<()> {
         auto_indelqual: !args.require_indelqual,
         auto_alnqual: !args.require_alnqual,
         indel_calibration_max_phred: args.indel_calibration_max_phred,
-        snv_calibration: !args.no_snv_calibration,
+        snv_calibration: !args.no_snv_calibration
+            && !matches!(args.snv_model, SnvModelArg::Nominal),
+        context_model: matches!(args.snv_model, SnvModelArg::Context),
         emit_filtered: args.no_default_filter,
         output_format,
     };

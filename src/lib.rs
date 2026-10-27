@@ -13,14 +13,17 @@
 pub mod alignment_prep;
 pub mod alignment_quality;
 pub mod calibration;
+mod error_model;
 pub mod indel;
 pub mod report;
 mod snv_model;
 pub mod stats;
 
+pub use error_model::{ContextSummary, FactorSummary};
 pub use snv_model::{SnvCalibrationSummary, SnvErrorModel};
 
 use anyhow::{anyhow, bail, Context, Result};
+use error_model::ErrorModel;
 use rust_htslib::bam::pileup::{Indel, Pileup};
 use rust_htslib::bam::record::{Aux, Cigar, Record};
 use rust_htslib::{bam, bam::Read, bcf, bcf::Read as BcfRead};
@@ -149,6 +152,9 @@ pub struct CallerConfig {
     /// Learn substitution error rates from the sample and use them in place of
     /// nominal base qualities.
     pub snv_calibration: bool,
+    /// With `snv_calibration`, also model sequence context, cycle, strand and
+    /// site-to-site variation (see the `error_model` module).
+    pub context_model: bool,
 }
 
 impl Default for CallerConfig {
@@ -176,6 +182,7 @@ impl Default for CallerConfig {
             auto_alnqual: true,
             indel_calibration_max_phred: calibration::CalibrationConfig::default().max_phred,
             snv_calibration: true,
+            context_model: false,
         }
     }
 }
@@ -238,6 +245,7 @@ pub struct CallSummary {
     pub abstained_indel_events: Vec<AbstainedIndelEvent>,
     pub abstained_indel_events_omitted: u64,
     pub snv_calibration: Option<snv_model::SnvCalibrationSummary>,
+    pub snv_context_model: Option<ContextSummary>,
     pub auto_indel_calibration: Option<calibration::CalibrationSummary>,
     pub auto_alignment_preparation: Option<alignment_prep::AlignmentPrepSummary>,
 }
@@ -288,20 +296,27 @@ struct Observation {
     mq: u8,
     alignment_error: f64,
     reverse: bool,
+    /// Sequencing cycle (distance from the 5' end of the read as sequenced).
+    cycle: u16,
+    /// Read 2 of a pair.
+    second: bool,
 }
 
 impl Observation {
-    /// Probability that this read shows `alt` over reference `reference`
-    /// without a real variant: calibrated base error for that substitution,
-    /// then mapping and alignment error.
-    fn error_probability_for(&self, model: &SnvErrorModel, reference: usize, alt: usize) -> f64 {
-        let base = model.rate(self.bq, reference, alt);
+    /// Mapping and alignment error, which are not part of the base-call model.
+    fn other_error(&self) -> f64 {
         let mapping = if self.mq == 0 {
             0.5
         } else {
             phred_error(self.mq)
         };
-        1.0 - (1.0 - base) * (1.0 - mapping) * (1.0 - self.alignment_error)
+        1.0 - (1.0 - mapping) * (1.0 - self.alignment_error)
+    }
+
+    /// Probability that this read shows an alternate through the given base-call
+    /// error `base` or through mapping or alignment error.
+    fn error_probability_with(&self, base: f64) -> f64 {
+        1.0 - (1.0 - base) * (1.0 - self.other_error())
     }
 
     fn error_probability(&self) -> f64 {
@@ -1182,12 +1197,20 @@ pub fn call_to_vcf_with_progress(
         if let Some(report) = progress {
             report(ProgressEvent::stage(Stage::CalibratingBaseQualities));
         }
-        let (model, calibration) =
-            snv_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg)?;
-        summary.snv_calibration = Some(calibration);
-        model
+        if cfg.context_model {
+            let (model, calibration, context) =
+                error_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg)?;
+            summary.snv_calibration = Some(calibration);
+            summary.snv_context_model = Some(context);
+            model
+        } else {
+            let (model, calibration) =
+                snv_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg)?;
+            summary.snv_calibration = Some(calibration);
+            ErrorModel::Simple(model)
+        }
     } else {
-        SnvErrorModel::nominal()
+        ErrorModel::Simple(SnvErrorModel::nominal())
     };
     let workers = cfg.threads.min(chunks.len());
     let window = workers.saturating_mul(2);
@@ -1337,7 +1360,7 @@ fn process_chunk(
     primers: &Intervals,
     cfg: &CallerConfig,
     ntests: u64,
-    snv_model: &SnvErrorModel,
+    snv_model: &ErrorModel,
 ) -> Result<(Vec<u8>, CallSummary)> {
     let Chunk { id, seq, tid, .. } = chunk;
     let reference_c = CString::new(seq).context("NUL byte in reference")?;
@@ -1472,6 +1495,13 @@ fn process_chunk(
                 mq: rec.mapq(),
                 alignment_error,
                 reverse: rec.is_reverse(),
+                cycle: (if rec.is_reverse() {
+                    read_seq.len() - 1 - qpos
+                } else {
+                    qpos
+                })
+                .min(u16::MAX as usize) as u16,
+                second: rec.is_last_in_template(),
             };
             if let Some(existing) = molecules.get_mut(&molecule) {
                 if existing.base != observation.base {
@@ -1491,7 +1521,7 @@ fn process_chunk(
         let observations: Vec<_> = molecules.into_values().collect();
         let depth = observations.len();
         summary.usable_observations += depth as u64;
-        let ref_index = snv_model::base_index(ref_base);
+        let site = snv_model.site(seq, tid, pos);
         let ref_observations: Vec<_> = observations.iter().filter(|o| o.base == ref_base).collect();
         let ref_fw = ref_observations.iter().filter(|o| !o.reverse).count();
         let ref_rv = ref_observations.len() - ref_fw;
@@ -1511,11 +1541,9 @@ fn process_chunk(
             let forward = support.iter().filter(|o| !o.reverse).count();
             let reverse = count - forward;
             let alt_index = snv_model::base_index(alt);
-            let probs: Vec<f64> = observations
-                .iter()
-                .map(|o| o.error_probability_for(snv_model, ref_index, alt_index))
-                .collect();
+            let (probs, site_scaled) = snv_model.probabilities(&site, &observations, alt_index);
             let (p, method) = candidate_test(&probs, count);
+            let p = snv_model.widen(p, count, probs.iter().sum(), site_scaled);
             let corrected = (p * ntests as f64).min(1.0);
             let strand_p = stats::fisher_two_sided(ref_fw, ref_rv, forward, reverse);
             let mut filters = Vec::new();

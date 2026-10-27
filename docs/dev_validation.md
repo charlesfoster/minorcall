@@ -96,6 +96,32 @@ The recall gain is the indel error floor and the 50 bp default; the precision ga
 
 On the real `nCoV_714_psg_27` sample calibration raises passing SNVs from 21 to 30. Seven of the 9 new calls are enriched above background in passages 21, 24, 30 and 33 (95th-percentile background 0.34%); two are not. This is concordance, not truth.
 
+## SNV context model (`--snv-model context`, opt-in)
+
+Held-out null calibration on real reads: each passage BAM is split by read name into halves A and B; sites with an ALT at >= 0.5% (>= 3 reads) in half A are removed, and the PERR distribution of all candidate ALTs in half B is compared with the number of site x ALT tests (expected fraction at most 1; "x" below is observed / expected). Pooled counts at PERR <= 1e-4 / 1e-5 (x):
+
+| Passage (half B) | nominal | calibrated | context |
+|---|---|---|---|
+| psg_27 | 0.9 / 5.7 | 2.3 / 12.5 | 0.6 / 3.4 |
+| psg_12 | 1.5 / 4.5 | 5.3 / 23.7 | 1.5 / 6.8 |
+| psg_33 | 1.9 / 9.0 | 3.5 / 13.5 | 0.6 / 1.1 |
+| psg_0 | 5.7 / 26.9 | 20.7 / 113 | 5.8 / 34.8 |
+
+Both parts matter (psg_27, 2% removal, <= 1e-5): calibrated 35.8x, context factors only 22x, dispersion only 6.7x, both 10x. On variant-free ART reads the model reduces to the calibrated one (no factor passes the held-out test, `phi` about 0.01). psg_0 stays anti-conservative: its excess noise (G>T, G>C, one-base G deletions) is not captured by trimer context.
+
+Simulated SNV-only sets (128 SNVs, 1,000x, 10 datasets; errors added to ART reads without touching truth; `main` is c9e7724). Recall / false-positive PASS calls per dataset:
+
+| Scenario | main | context | context factors only | dispersion only |
+|---|---|---|---|---|
+| honest ART | 87 / 0.0 | 87 / 0.0 | 87 / 0.0 | 87 / 0.0 |
+| qualities +10 | 84 / 0.0 | 84 / 0.0 | 84 / 0.0 | 84 / 0.0 |
+| trimer motifs (6) | 84 / 39.3 | 85 / 0.0 | 86 / 0.1 | 72 / 0.9 |
+| gamma per-site rates (shape 0.3) | 81 / 48.8 | 70 / 3.3 | 81 / 48.6 | 70 / 3.3 |
+| motifs + cycle tail + gamma | 78 / 135.8 | 64 / 12.1 | 78 / 108.6 | 64 / 6.8 |
+| 60 random hotspots, 0.3-1.5% | 87 / 33.4 | 84 / 31.2 | 87 / 33.5 | 84 / 31.2 |
+
+Context factors remove motif noise at no recall cost; dispersion removes site-level noise but loses 0.5-2% variants (about 3-14 of 128 SNVs), which are indistinguishable from that noise. Random hotspots are not learnable and stay. Real passages: PASS SNVs fall from 185/51/88/83/54/60/64/52/62/51/30/144/41 to 41/25/32/44/26/29/27/28/32/23/20/28/21 (psg_0..33). The calls lost in psg_0 persist (>= 2 of 4 siblings at >= 0.5%) 3% of the time, in psg_33 5%, in psg_15 42%, psg_12 44% (matched background 20-33%); calls only the context model passes are rare (0-3) and persist. Training adds about 1 s at 4 threads on a 30 kb genome (two extra passes). It is opt-in because it removes about half the real-data PASS SNVs and loses 0.5-2% variants in noisy samples; the persistence check supports the removals but cannot prove them.
+
 ## Calling speed
 
 Per-read heap allocations dominated the pileup loop: a full-read decode to read one base, a copy of BI and BD per read per column, and indel bookkeeping at the ~99% of columns with no indel. Removing them leaves output records byte-identical and cuts calling 199,040 reads at 1,000x on 12 threads from 6.6 s to 2.6 s (end to end with automatic preparation, 9.0 s to 4.6 s). `indel_usable_observations` and `missing_indel_qualities` now count only anchors where some alignment shows an indel.
