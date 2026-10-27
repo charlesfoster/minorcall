@@ -25,15 +25,15 @@ pub fn poisson_binomial_tail(probabilities: &[f64], k: usize) -> f64 {
     dp[k].clamp(0.0, 1.0)
 }
 
-/// Conservative Chernoff upper bound used when an exact depth-by-count DP
-/// would exceed the declared work budget. A bound above alpha is unresolved.
-pub fn chernoff_upper(probabilities: &[f64], k: usize) -> f64 {
+/// Natural log of the Chernoff upper bound on `P(X >= k)`; zero (no bound) when
+/// `k` does not exceed the mean.
+pub fn chernoff_ln_upper(probabilities: &[f64], k: usize) -> f64 {
     if k == 0 {
-        return 1.0;
+        return 0.0;
     }
     let mean: f64 = probabilities.iter().sum();
     if k as f64 <= mean {
-        return 1.0;
+        return 0.0;
     }
     let derivative = |t: f64| -> f64 {
         let et = t.exp();
@@ -54,12 +54,104 @@ pub fn chernoff_upper(probabilities: &[f64], k: usize) -> f64 {
     }
     let t = (lo + hi) / 2.0;
     let et = t.exp();
-    let log_bound = -t * k as f64
+    -t * k as f64
         + probabilities
             .iter()
             .map(|&p| (p * (et - 1.0)).ln_1p())
-            .sum::<f64>();
-    log_bound.exp().clamp(0.0, 1.0)
+            .sum::<f64>()
+}
+
+/// Conservative Chernoff upper bound used when an exact depth-by-count DP
+/// would exceed the declared work budget. A bound above alpha is unresolved.
+pub fn chernoff_upper(probabilities: &[f64], k: usize) -> f64 {
+    if k == 0 {
+        return 1.0;
+    }
+    let ln = chernoff_ln_upper(probabilities, k);
+    if ln == 0.0 {
+        return 1.0;
+    }
+    ln.exp().clamp(0.0, 1.0)
+}
+
+/// Linear-space tails below this are recomputed in log space.
+const LINEAR_TAIL_MIN: f64 = 1e-250;
+
+/// `ln P(X >= k)` without underflow. `linear` is the already computed
+/// [`poisson_binomial_tail`] for the same arguments; it is used (as `ln`) while
+/// it is comfortably representable, and only smaller tails pay for the tilted
+/// recomputation.
+pub fn ln_poisson_binomial_tail(probabilities: &[f64], k: usize, linear: f64) -> f64 {
+    if k == 0 {
+        return 0.0;
+    }
+    if k > probabilities.len() {
+        return f64::NEG_INFINITY;
+    }
+    if linear > LINEAR_TAIL_MIN {
+        return linear.ln().min(0.0);
+    }
+    ln_tail_tilted(probabilities, k)
+}
+
+/// Exponentially tilted exact tail. With `q_i = p_i e^t / (1 - p_i + p_i e^t)`
+/// and `t` chosen so the tilted mean is `k`,
+/// `P(X >= k) = exp(K(t) - t k) * sum_{j >= k} P_q(X = j) e^{-t (j - k)}`,
+/// where `K(t) = sum ln(1 - p_i + p_i e^t)`. The tilted pmf is centred on `k`,
+/// so a plain linear-space DP over states `0..=k+W` is free of underflow where
+/// it matters, and the weights `e^{-t (j-k)}` make `W ~ 40 / t` states enough
+/// for double precision. Cost is `O(n (k + W))`, like the linear DP.
+fn ln_tail_tilted(probabilities: &[f64], k: usize) -> f64 {
+    let n = probabilities.len();
+    let terms = || probabilities.iter().copied().filter(|&p| p > 0.0);
+    if k == n {
+        return terms().map(f64::ln).sum::<f64>().min(0.0);
+    }
+    // Tilted success probabilities as a function of u = e^{-t}.
+    let mean_at = |t: f64| -> f64 {
+        let u = (-t).exp();
+        terms().map(|p| p / (p + (1.0 - p) * u)).sum()
+    };
+    let target = k as f64;
+    let (mut lo, mut hi) = (0.0f64, 700.0f64);
+    for _ in 0..100 {
+        let mid = (lo + hi) / 2.0;
+        if mean_at(mid) < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let t = (lo + hi) / 2.0;
+    let u = (-t).exp();
+    let q: Vec<f64> = probabilities
+        .iter()
+        .map(|&p| {
+            if p > 0.0 {
+                p / (p + (1.0 - p) * u)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let cumulant: f64 = terms().map(|p| t + (p + (1.0 - p) * u).ln()).sum();
+    let width = if t > 0.0 {
+        ((40.0 / t).ceil() as usize + 10).min(n - k)
+    } else {
+        n - k
+    };
+    let top = k + width;
+    let mut dp = vec![0.0f64; top + 1];
+    dp[0] = 1.0;
+    for (i, &qi) in q.iter().enumerate() {
+        let reach = top.min(i + 1);
+        for j in (1..=reach).rev() {
+            dp[j] = dp[j] * (1.0 - qi) + dp[j - 1] * qi;
+        }
+        dp[0] *= 1.0 - qi;
+    }
+    let weighted: f64 = (k..=top).map(|j| dp[j] * (-t * (j - k) as f64).exp()).sum();
+    (cumulant - t * target + weighted.ln()).min(0.0)
 }
 
 /// Two-sided Fisher exact test with the usual probability-ordering definition.
@@ -104,6 +196,102 @@ mod tests {
         for k in 1..20 {
             assert!(chernoff_upper(&p, k) + 1e-12 >= poisson_binomial_tail(&p, k));
         }
+    }
+    fn ln_factorials(n: usize) -> Vec<f64> {
+        let mut lf = vec![0.0; n + 1];
+        for i in 2..=n {
+            lf[i] = lf[i - 1] + (i as f64).ln();
+        }
+        lf
+    }
+    /// `ln P(X >= k)` for `Binomial(n, p)` by log-sum-exp over the pmf.
+    fn ln_binomial_tail(n: usize, p: f64, k: usize) -> f64 {
+        let lf = ln_factorials(n);
+        let terms: Vec<f64> = (k..=n)
+            .map(|j| lf[n] - lf[j] - lf[n - j] + j as f64 * p.ln() + (n - j) as f64 * (-p).ln_1p())
+            .collect();
+        let m = terms.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        m + terms.iter().map(|x| (x - m).exp()).sum::<f64>().ln()
+    }
+    fn ln(probabilities: &[f64], k: usize) -> f64 {
+        ln_poisson_binomial_tail(probabilities, k, poisson_binomial_tail(probabilities, k))
+    }
+    #[test]
+    fn log_tail_matches_binomial_far_below_underflow() {
+        // (n, p, k) with tails from about 1e-5 down to about 1e-1000.
+        for &(n, p, k) in &[
+            (100usize, 0.1f64, 30usize),
+            (300, 0.01, 60),
+            (1000, 1e-3, 150),
+            (1000, 1e-3, 300),
+            (2000, 1e-2, 400),
+            (500, 1e-4, 250),
+            (400, 0.05, 200),
+            (2000, 1e-3, 450),
+            (2000, 1e-3, 600),
+        ] {
+            let probs = vec![p; n];
+            let want = ln_binomial_tail(n, p, k);
+            let got = ln(&probs, k);
+            assert!(
+                (got - want).abs() <= 1e-9 * want.abs().max(1.0),
+                "n={n} p={p} k={k}: {got} vs {want}"
+            );
+        }
+        // The cases above must really reach the regime where the linear tail is zero.
+        let deep = vec![1e-3; 1000];
+        assert_eq!(poisson_binomial_tail(&deep, 300), 0.0);
+        let l10 = ln(&deep, 300) / std::f64::consts::LN_10;
+        assert!(l10 < -600.0 && l10 > -1500.0, "{l10}");
+    }
+    #[test]
+    fn log_tail_covers_the_hundreds_and_thousand_digit_range() {
+        let probs = vec![1e-3; 1000];
+        for (k, lo, hi) in [(100usize, -250.0, -150.0), (200, -420.0, -350.0)] {
+            let l10 = ln(&probs, k) / std::f64::consts::LN_10;
+            assert!(l10 > lo && l10 < hi, "k={k}: {l10}");
+        }
+        // About 1e-1000 and beyond.
+        let l10 = ln(&vec![1e-3; 2000], 600) / std::f64::consts::LN_10;
+        assert!(l10 < -1000.0 && l10.is_finite(), "{l10}");
+    }
+    #[test]
+    fn log_tail_matches_closed_forms_with_unequal_probabilities() {
+        // All must succeed: the product of the probabilities.
+        let probs = [1e-100, 1e-120, 1e-150, 1e-90];
+        let want: f64 = probs.iter().map(|p: &f64| p.ln()).sum();
+        assert!((ln(&probs, 4) - want).abs() < 1e-9 * want.abs());
+        // At most one failure allowed: prod(p) * (1 + sum (1-p)/p).
+        let probs = [1e-80, 2e-80, 5e-81, 1e-79, 3e-80];
+        let prod: f64 = probs.iter().map(|p: &f64| p.ln()).sum();
+        let odds: f64 = probs.iter().map(|p| (1.0 - p) / p).sum();
+        let want = prod + (1.0 + odds).ln();
+        assert!((ln(&probs, 4) - want).abs() < 1e-9 * want.abs());
+        // Tilted and linear paths agree where both are representable.
+        let probs: Vec<f64> = (0..200).map(|i| 1e-3 * (1.0 + (i % 7) as f64)).collect();
+        for k in [20usize, 30, 40] {
+            let linear = poisson_binomial_tail(&probs, k);
+            assert!(linear > 1e-250);
+            let tilted = ln_tail_tilted(&probs, k);
+            assert!(
+                (tilted - linear.ln()).abs() < 1e-9 * linear.ln().abs(),
+                "{k}"
+            );
+        }
+    }
+    #[test]
+    fn log_tail_is_monotone_and_bounded_by_chernoff() {
+        let probs: Vec<f64> = (0..800).map(|i| 1e-4 * (1.0 + (i % 5) as f64)).collect();
+        let mut previous = 0.0;
+        for k in 1..400 {
+            let v = ln(&probs, k);
+            assert!(v <= previous + 1e-12, "k={k}: {v} > {previous}");
+            assert!(v <= chernoff_ln_upper(&probs, k) + 1e-9, "k={k}");
+            previous = v;
+        }
+        assert!(previous < -1000.0);
+        assert_eq!(ln(&probs, 0), 0.0);
+        assert_eq!(ln(&probs, 801), f64::NEG_INFINITY);
     }
     #[test]
     fn strand_test_is_symmetric() {

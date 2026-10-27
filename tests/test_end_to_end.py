@@ -2,6 +2,7 @@
 
 import pathlib
 import json
+import math
 import shutil
 import subprocess
 import tempfile
@@ -43,6 +44,8 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(record[6], "PASS")
             self.assertIn("DP=200;AD=188,12;OD=0;", record[7])
             self.assertIn("SAF=6;SAR=6", record[7])
+            info = dict(kv.split("=", 1) for kv in record[7].split(";") if "=" in kv)
+            self.assertGreaterEqual(float(info["LPERR"]), -math.log10(float(info["PERR"])) - 1e-3)
             self.assertEqual(record[5], ".")
             other_record = [line for line in vcf.read_text().splitlines() if not line.startswith("#")][1].split("\t")
             self.assertEqual(other_record[1], "186")
