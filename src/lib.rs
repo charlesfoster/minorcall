@@ -2304,16 +2304,23 @@ fn process_indel_site(
                 );
                 molecules.remove(&molecule);
                 unscored.insert(molecule, discordant);
-            } else if (old.event.is_some()
-                && candidate.insertion_error + candidate.deletion_error
-                    < old.insertion_error + old.deletion_error)
-                || (old.event.is_none()
-                    && (candidate.right_ref_span > old.right_ref_span
-                        || (candidate.right_ref_span == old.right_ref_span
-                            && candidate.insertion_error + candidate.deletion_error
-                                < old.insertion_error + old.deletion_error)))
-            {
-                *old = candidate;
+            } else {
+                // The representative mate, and so the molecule's strand, is
+                // chosen by error alone for reference and event molecules
+                // alike. Choosing reference mates by right-flank span instead
+                // favours the forward mate and skews the strand test. A
+                // reference molecule is eligible if either mate sees the flank.
+                let span = if old.event.is_none() {
+                    old.right_ref_span.max(candidate.right_ref_span)
+                } else {
+                    old.right_ref_span
+                };
+                if candidate.insertion_error + candidate.deletion_error
+                    < old.insertion_error + old.deletion_error
+                {
+                    *old = candidate;
+                }
+                old.right_ref_span = span;
             }
         } else {
             molecules.insert(molecule, candidate);

@@ -647,6 +647,52 @@ class IndelIntegration(unittest.TestCase):
             )
             self.assertNotEqual(failed.returncode, 0)
 
+    def test_overlapping_mates_do_not_skew_the_strand_of_reference_molecules(self):
+        """Mate choice must not depend on which mate sees more of the flank."""
+        import random
+        rng = random.Random(3)
+        reference = "".join(rng.choice("ACGT") for _ in range(300))
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            (directory / "ref.fa").write_text(f">ctg\n{reference}\n")
+            subprocess.run(["samtools", "faidx", str(directory / "ref.fa")], check=True)
+            lines = ["@HD\tVN:1.6\tSO:coordinate", f"@SQ\tSN:ctg\tLN:{len(reference)}"]
+            rows = []
+
+            def mate(name, flag, start, plan, quality):
+                seq, cigar, pos = "", "", start
+                for op, n in plan:
+                    if op == "M":
+                        seq += reference[pos:pos + n]
+                    pos += n
+                    cigar += f"{n}{op}"
+                q = quality * len(seq)
+                rows.append((start, f"{name}\t{flag}\tctg\t{start + 1}\t60\t{cigar}\t=\t1\t0\t"
+                                    f"{seq}\t{'I' * len(seq)}\tBI:Z:{q}\tBD:Z:{q}\tai:Z:{q}\tad:Z:{q}"))
+
+            # The forward mate A has the lower error (Q40 against Q35). The reverse
+            # mate B starts later and ends later, so it sees more of the right flank.
+            for i in range(25):
+                mate(f"ref{i}", 99, 0, [("M", 100)], "I")
+                mate(f"ref{i}", 147, 30, [("M", 100)], "D")
+                mate(f"alt{i}", 99, 0, [("M", 50), ("D", 6), ("M", 44)], "I")
+                mate(f"alt{i}", 147, 30, [("M", 20), ("D", 6), ("M", 74)], "D")
+            rows.sort()
+            (directory / "reads.sam").write_text("\n".join(lines + [r[1] for r in rows]) + "\n")
+            subprocess.run(["samtools", "sort", "-o", str(directory / "reads.bam"),
+                            str(directory / "reads.sam")], check=True)
+            subprocess.run(["samtools", "index", str(directory / "reads.bam")], check=True)
+            proc, vcf = self.call(directory)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            records = [l.split("\t") for l in vcf.read_text().splitlines()
+                       if l and not l.startswith("#") and len(l.split("\t")[3]) > 1]
+            self.assertEqual(len(records), 1, records)
+            info = dict(i.split("=", 1) for i in records[0][7].split(";"))
+            # Reference and alternate molecules both take the forward mate.
+            self.assertEqual((info["DP"], info["AD"], info["SAF"], info["SAR"]),
+                             ("50", "25,25", "25", "0"))
+            self.assertEqual(records[0][6], "PASS", records[0][7])
+
     def test_reads_ending_at_indel_anchor_are_not_reference_depth(self):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)
