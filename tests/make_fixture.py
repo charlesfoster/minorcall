@@ -98,6 +98,56 @@ def make(outdir: pathlib.Path, depth: int = 200, alt_reads: int = 12,
     return fasta, bam
 
 
+def make_library(outdir: pathlib.Path, kind: str, alt_reads: int = 15, ref_reads: int = 300):
+    """Single-end 80 bp reads over two overlapping amplicons (A 0-180, B 100-300),
+    with an A>? substitution at 0-based position 140, inside the overlap.
+
+    Reads that only amplicon A can explain start at 61-85; reads only B can
+    explain start at 111-140; reference reads use both ranges. `kind` sets where
+    the alternate reads come from: "clean" (same distribution as reference),
+    "edge" (the site lies 0-3 bases from the read start), "duplicate" (one
+    shared start), "one_amplicon" (only amplicon A reads).
+    """
+    outdir.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(41)
+    reference = "".join(rng.choice("ACGT") for _ in range(320))
+    fasta = outdir / "ref.fa"
+    fasta.write_text(">virus\n" + reference + "\n")
+    run("samtools", "faidx", str(fasta))
+    site = 140
+    alt = next(base for base in "TGCA" if base != reference[site])
+    a_starts, b_starts = range(61, 86), range(111, 141)
+    sam = outdir / "reads.sam"
+    with sam.open("w") as handle:
+        handle.write(f"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:virus\tLN:{len(reference)}\n")
+        reads = []
+        for i in range(ref_reads):
+            start = rng.choice(a_starts if i % 2 else b_starts)
+            reads.append((f"ref{i:04d}", start, None))
+        for i in range(alt_reads):
+            if kind == "edge":
+                start = site - rng.choice([0, 1, 2, 3])
+            elif kind == "duplicate":
+                start = 120
+            elif kind == "one_amplicon":
+                start = rng.choice(a_starts)
+            else:
+                start = rng.choice(a_starts if i % 2 else b_starts)
+            reads.append((f"alt{i:04d}", start, alt))
+        for n, (name, start, base) in enumerate(sorted(reads, key=lambda r: r[1])):
+            seq = list(reference[start:start + 80])
+            if base:
+                seq[site - start] = base
+            flag = 16 if n % 2 else 0
+            handle.write(f"{name}\t{flag}\tvirus\t{start + 1}\t60\t80M\t*\t0\t0\t{''.join(seq)}\t{'I' * 80}\n")
+    bam = outdir / "reads.bam"
+    run("samtools", "sort", "-o", str(bam), str(sam))
+    run("samtools", "index", str(bam))
+    (outdir / "amplicons.bed").write_text("virus\t0\t180\tA\nvirus\t100\t300\tB\n")
+    (outdir / "single.bed").write_text("virus\t0\t320\tonly\n")
+    return fasta, bam, site + 1, alt
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("outdir", type=pathlib.Path)

@@ -149,19 +149,22 @@ struct CallArgs {
         help_heading = "Read and call filters"
     )]
     strand_alpha: f64,
-    /// Strand filter: Fisher p-value (default), GATK SOR effect size, or both.
+    /// Strand filter: Fisher p-value below --strand-alpha, GATK SOR above
+    /// --sor-max, or both (default). Fisher alone flags small imbalances at
+    /// high depth, such as variants carried by nearly every molecule.
     #[arg(
         long,
         value_enum,
-        default_value = "fisher",
+        default_value = "both",
         global = true,
         help_heading = "Artefact evidence"
     )]
     strand_test: StrandTestArg,
     /// SOR above this is a large strand imbalance (--strand-test sor|both).
+    /// GATK's hard-filter value for SNVs is 3.
     #[arg(
         long,
-        default_value_t = 6.0,
+        default_value_t = 3.0,
         global = true,
         help_heading = "Artefact evidence"
     )]
@@ -205,7 +208,7 @@ struct CallArgs {
     position_ratio: f64,
     #[arg(
         long,
-        default_value_t = 0.001,
+        default_value_t = 0.01,
         global = true,
         help_heading = "Artefact evidence"
     )]

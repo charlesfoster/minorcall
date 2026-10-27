@@ -118,9 +118,7 @@ def validate(path, reference):
                     raise ValueError("artefact p-value outside probability range")
                 if not 1 <= int(info["NFRAG"][0]) <= int(info["AD"][1]):
                     raise ValueError("NFRAG outside 1..alternate count")
-                if indel_record == ("NEARINDEL" in info):
-                    raise ValueError("NEARINDEL belongs to SNV records only")
-            elif any(key in info for key in ["NFRAG", "ENDP", "AMPP", "AMPCOUNT", "NEARINDEL"]):
+            elif any(key in info for key in ["NFRAG", "ENDP", "AMPP", "AMPCOUNT"]):
                 raise ValueError("artefact evidence on an allele that failed the error test")
             if float(info["SOR"][0]) < 0:
                 raise ValueError("negative SOR")

@@ -1,6 +1,6 @@
 //! Evidence that an alternate allele is an artefact rather than a variant:
 //! strand effect size, independence of the supporting molecules, their position
-//! along the read, amplicon balance, and nearby indels.
+//! along the read, and amplicon balance.
 //!
 //! Everything here describes alternate molecules relative to the other
 //! molecules at the same site, so thresholds stay valid for amplicon libraries
@@ -16,8 +16,6 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-/// Indel-context window in reference bases.
-pub const NEAR_INDEL_WINDOW: i64 = 5;
 /// Distance from the alignment end is capped here; farther bases are "interior".
 const END_CAP: u16 = 75;
 /// A read lying this far outside an amplicon still belongs to it (soft clips,
@@ -31,11 +29,11 @@ const MIN_POOL: usize = 20;
 /// How the strand test combines the Fisher p-value and the GATK SOR effect size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StrandTest {
-    /// Fisher p-value below `strand_alpha` (the original behaviour).
+    /// Fisher p-value below `strand_alpha` (the behaviour before SOR existed).
     Fisher,
     /// SOR above `sor_max`, ignoring the p-value.
     Sor,
-    /// Both: a significant imbalance that is also large.
+    /// Both: a significant imbalance that is also large (the default).
     Both,
 }
 
@@ -84,15 +82,15 @@ pub struct ArtifactConfig {
 impl Default for ArtifactConfig {
     fn default() -> Self {
         Self {
-            strand_test: StrandTest::Fisher,
-            sor_max: 6.0,
+            strand_test: StrandTest::Both,
+            sor_max: 3.0,
             independence_filter: false,
             independence_alpha: 0.001,
             position_filter: false,
             position_alpha: 0.001,
             position_ratio: 0.5,
             amplicon_filter: false,
-            amplicon_alpha: 0.001,
+            amplicon_alpha: 0.01,
             amplicon_ratio: 0.2,
             amplicon_min_molecules: 20,
             amplicon_max_af: 0.5,
@@ -161,7 +159,7 @@ pub fn strand_odds_ratio(ref_fw: usize, ref_rv: usize, alt_fw: usize, alt_rv: us
     symmetric.ln() + ref_ratio.ln() - alt_ratio.ln()
 }
 
-/// What one aligned base says about independence, position and context.
+/// What one aligned base says about independence and position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReadEvidence {
     /// Fragment (template) extent, zero-based half-open. The read's own
@@ -170,32 +168,19 @@ pub struct ReadEvidence {
     /// Aligned bases from this base to the nearer end of the alignment,
     /// excluding soft clips, capped at 75.
     pub end_distance: u16,
-    /// An insertion or deletion in this read lies within [`NEAR_INDEL_WINDOW`]
-    /// bases of the site.
-    pub near_indel: bool,
 }
 
 impl ReadEvidence {
-    /// `site` is the zero-based reference position of the base at `qpos`.
-    pub fn from_record(rec: &Record, qpos: usize, site: i64) -> Self {
+    /// Evidence from the base at query position `qpos` of `rec`.
+    pub fn from_record(rec: &Record, qpos: usize) -> Self {
         let start = rec.pos();
         let mut ref_pos = start;
         let (mut lead, mut trail) = (0i64, 0i64);
-        let mut near = false;
         let cigar = rec.raw_cigar();
         for (i, &op) in cigar.iter().enumerate() {
             let len = (op >> 4) as i64;
             match op & 0xf {
-                0 | 7 | 8 | 3 => ref_pos += len,
-                1 => {
-                    near |= site >= ref_pos - 1 - NEAR_INDEL_WINDOW
-                        && site <= ref_pos + NEAR_INDEL_WINDOW
-                }
-                2 => {
-                    near |= site + NEAR_INDEL_WINDOW >= ref_pos
-                        && site - NEAR_INDEL_WINDOW < ref_pos + len;
-                    ref_pos += len;
-                }
+                0 | 2 | 3 | 7 | 8 => ref_pos += len,
                 4 if i == 0 => lead = len,
                 4 => trail = len,
                 _ => (),
@@ -217,11 +202,7 @@ impl ReadEvidence {
         } else {
             (start, ref_pos)
         };
-        Self {
-            frag,
-            end_distance,
-            near_indel: near,
-        }
+        Self { frag, end_distance }
     }
 }
 
@@ -411,9 +392,6 @@ pub struct Assessment {
     pub mean_end_distance: f64,
     pub pool_end_distance: f64,
     pub position_p: f64,
-    /// Alternate molecules with an indel nearby, and the same among the pool.
-    pub near_indel_alt: usize,
-    pub near_indel_pool: usize,
     pub amplicons: Vec<AmpCount>,
     pub amplicon_p: Option<f64>,
     pub amplicon_flag: bool,
@@ -594,8 +572,6 @@ pub fn assess(
         mean_end_distance,
         pool_end_distance,
         position_p,
-        near_indel_alt: alt.iter().filter(|e| e.near_indel).count(),
-        near_indel_pool: pool.iter().filter(|e| e.near_indel).count(),
         amplicons: counts,
         amplicon_p,
         amplicon_flag,
@@ -621,9 +597,8 @@ impl Assessment {
         out
     }
 
-    /// INFO text for the evidence; `snv` adds the nearby-indel counts, which
-    /// are meaningless at an indel's own anchor.
-    pub fn info(&self, snv: bool, with_amplicons: bool) -> String {
+    /// INFO text for the evidence.
+    pub fn info(&self, with_amplicons: bool) -> String {
         let mut s = format!(
             "NFRAG={};FRAGP={:.4e};ENDD={:.2};ENDB={:.2};ENDP={:.4e}",
             self.distinct_fragments,
@@ -632,12 +607,6 @@ impl Assessment {
             self.pool_end_distance,
             self.position_p
         );
-        if snv {
-            s.push_str(&format!(
-                ";NEARINDEL={},{}",
-                self.near_indel_alt, self.near_indel_pool
-            ));
-        }
         if with_amplicons {
             let table = if self.amplicons.is_empty() {
                 ".".to_owned()
@@ -664,7 +633,6 @@ pub const INFO_HEADER: &[(&str, &str, &str, &str)] = &[
     ("ENDD", "A", "Float", "Mean aligned-base distance of the alternate base from the nearer alignment end, capped at 75"),
     ("ENDB", "A", "Float", "Mean aligned-base distance from the nearer alignment end among the non-alternate molecules, capped at 75"),
     ("ENDP", "A", "Float", "One-sided probability that random non-alternate molecules lie as near the alignment ends as the alternate molecules do"),
-    ("NEARINDEL", "2", "Integer", "Alternate molecules and non-alternate molecules with an insertion or deletion within 5 bp of the site"),
     ("AMPCOUNT", "A", "String", "Amplicons that alone explain some molecules, as name|alternate|other separated by slashes; molecules inside an overlap are not assigned"),
     ("AMPP", "A", "Float", "Fisher p-value comparing the alternate fraction of the highest and lowest amplicon among those with enough assignable molecules"),
 ];
@@ -683,7 +651,6 @@ mod tests {
         ReadEvidence {
             frag: (start, end),
             end_distance,
-            near_indel: false,
         }
     }
 
@@ -706,11 +673,12 @@ mod tests {
     #[test]
     fn strand_test_modes_combine_p_and_effect_size() {
         let mut cfg = ArtifactConfig::default();
-        assert!(cfg.strand_flag(1e-5, 1.0, 0.001));
-        cfg.strand_test = StrandTest::Both;
+        assert_eq!(cfg.strand_test, StrandTest::Both);
         assert!(!cfg.strand_flag(1e-5, 1.0, 0.001));
         assert!(cfg.strand_flag(1e-5, 7.0, 0.001));
         assert!(!cfg.strand_flag(0.5, 7.0, 0.001));
+        cfg.strand_test = StrandTest::Fisher;
+        assert!(cfg.strand_flag(1e-5, 1.0, 0.001));
         cfg.strand_test = StrandTest::Sor;
         assert!(cfg.strand_flag(0.5, 7.0, 0.001));
     }

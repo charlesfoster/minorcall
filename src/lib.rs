@@ -847,7 +847,7 @@ fn write_header(
         ),
         (
             "STRAND_BIAS",
-            "Two-sided Fisher strand-bias p-value is below strand alpha",
+            "Strand imbalance: two-sided Fisher p-value below strand alpha and, unless the strand test is fisher, SOR above sor_max",
         ),
         (
             "STAT_UNRESOLVED",
@@ -1538,7 +1538,7 @@ fn process_chunk(
                 mq: rec.mapq(),
                 alignment_error,
                 reverse: rec.is_reverse(),
-                evidence: artifact::ReadEvidence::from_record(&rec, qpos, pos as i64),
+                evidence: artifact::ReadEvidence::from_record(&rec, qpos),
             };
             if let Some(existing) = molecules.get_mut(&molecule) {
                 if existing.base != observation.base {
@@ -1620,7 +1620,7 @@ fn process_chunk(
                 );
                 filters.extend(assessment.filters(&cfg.artifact));
                 artifact_info.push(';');
-                artifact_info.push_str(&assessment.info(true, !amplicons.is_empty()));
+                artifact_info.push_str(&assessment.info(!amplicons.is_empty()));
                 summary.artifact_assessed_alleles += 1;
             }
             tally_artifact_filters(&mut summary, &filters);
@@ -2215,7 +2215,7 @@ fn process_indel_site(
             event_observation,
             reverse: rec.is_reverse(),
             right_ref_span,
-            evidence: artifact::ReadEvidence::from_record(&rec, qpos, pos as i64),
+            evidence: artifact::ReadEvidence::from_record(&rec, qpos),
         };
         if let Some(old) = molecules.get_mut(&molecule) {
             if old.event != candidate.event {
@@ -2420,7 +2420,7 @@ fn process_indel_site(
             );
             filters.extend(assessment.filters(&cfg.artifact));
             artifact_info.push(';');
-            artifact_info.push_str(&assessment.info(false, !amplicons.is_empty()));
+            artifact_info.push_str(&assessment.info(!amplicons.is_empty()));
             summary.artifact_assessed_alleles += 1;
         }
         let avg = |f: fn(&indel::Observation) -> f64| {
