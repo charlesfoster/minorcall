@@ -1,0 +1,1188 @@
+//! Context- and heterogeneity-aware substitution error model.
+//!
+//! The calibrated model of [`crate::snv_model`] gives one error rate per
+//! (quality, reference base, alternate base). Real sequencing errors also depend
+//! on the bases being read (in sequencing order), the cycle, the strand and
+//! mate, and they differ from site to site. This module adds both:
+//!
+//! * a multiplicative context model, `rate = calibrated(q, r, a) * m1 * m2 * ...`,
+//!   with factors for the read-oriented trimer and alternate, the preceding two
+//!   bases, quality-bin by cycle-bin by strand, and strand/mate by alternate.
+//!   Factors are fitted from counts by iterative proportional fitting of a
+//!   Poisson log-linear model (shrunk to one when data are sparse);
+//! * over-dispersion: site-to-site variation of the error rate is modelled as a
+//!   gamma multiplier with variance `phi`, estimated from the sites themselves,
+//!   and the allele test is widened by the matching negative-binomial tail.
+//!
+//! Nothing predicts itself: the genome is cut into contiguous blocks, each
+//! block belongs to one of five folds, and every site is scored with a model
+//! fitted on the other four folds (the calibrated base rates and the dispersion
+//! are cross-fitted the same way). Sites that look like variants are excluded
+//! from fitting exactly as for the calibrated model.
+
+use super::snv_model::{
+    estimate, Counts, SnvCalibrationSummary, SnvErrorModel, MAX_Q, MIN_SITE_DEPTH,
+    VARIANT_SITE_COUNT, VARIANT_SITE_FRACTION,
+};
+use super::{is_acgt, CallerConfig, Chunk, Intervals, Observation};
+use anyhow::{Context, Result};
+use rust_htslib::{bam, bam::Read};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Number of cross-fitting folds.
+pub(crate) const FOLDS: usize = 5;
+/// The lowest tail probability the caller reports.
+const P_FLOOR: f64 = 1e-30;
+/// Contiguous reference block assigned to one fold.
+const BLOCK: u64 = 1_000;
+const QUALITY_BINS: usize = 9;
+const CYCLE_BINS: usize = 16;
+/// Cells: quality bin x (two preceding bases, read-oriented trimer) x cycle bin
+/// x (strand, mate).
+const CELLS: usize = QUALITY_BINS * 256 * CYCLE_BINS * 4;
+/// Factor 0 is the baseline (quality bin, reference, alternate); the rest are
+/// the context multipliers.
+const FACTORS: usize = 5;
+const GROUPS: [usize; FACTORS] = [
+    QUALITY_BINS * 16,
+    256,
+    256,
+    QUALITY_BINS * CYCLE_BINS * 2,
+    16,
+];
+/// Pseudo-count (in expected errors) pulling a multiplier towards one.
+const SHRINK: f64 = 8.0;
+const SWEEPS: usize = 8;
+/// Cap on the mismatches one site contributes per alternate to the context fit.
+const WINSOR_MIN: usize = 5;
+const WINSOR_FRACTION: f64 = 0.01;
+const MULTIPLIER_RANGE: (f64, f64) = (0.1, 50.0);
+
+pub(crate) fn fold_of(tid: u32, pos: u64) -> usize {
+    ((tid as u64 * 7919 + pos / BLOCK) % FOLDS as u64) as usize
+}
+
+fn quality_bin(q: u8) -> usize {
+    match q {
+        0..=14 => 0,
+        15..=19 => 1,
+        20..=24 => 2,
+        25..=29 => 3,
+        30..=33 => 4,
+        34..=36 => 5,
+        37..=38 => 6,
+        39..=40 => 7,
+        _ => 8,
+    }
+}
+
+fn base_index(b: u8) -> usize {
+    match b {
+        b'A' => 0,
+        b'C' => 1,
+        b'G' => 2,
+        _ => 3,
+    }
+}
+
+fn at(seq: &[u8], pos: i64) -> usize {
+    if pos < 0 || pos as usize >= seq.len() {
+        0
+    } else {
+        base_index(seq[pos as usize])
+    }
+}
+
+/// Reference context of a site in both read orientations. A reverse read
+/// shows the reverse complement, so its "preceding" bases are the complement of
+/// the following reference bases.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SiteContext {
+    fold: u8,
+    /// Reference base index.
+    reference: u8,
+    /// Two preceding bases and trimer, as `p2 * 64 + p1 * 16 + r * 4 + n1`.
+    forward: u8,
+    reverse: u8,
+}
+
+impl SiteContext {
+    pub(crate) fn new(seq: &[u8], tid: u32, pos: u64) -> Self {
+        let p = pos as i64;
+        let (m2, m1, r, n1, n2) = (
+            at(seq, p - 2),
+            at(seq, p - 1),
+            at(seq, p),
+            at(seq, p + 1),
+            at(seq, p + 2),
+        );
+        let pack = |a: usize, b: usize, c: usize, d: usize| (a * 64 + b * 16 + c * 4 + d) as u8;
+        Self {
+            fold: fold_of(tid, pos) as u8,
+            reference: r as u8,
+            forward: pack(m2, m1, r, n1),
+            reverse: pack(3 - n2, 3 - n1, 3 - r, 3 - m1),
+        }
+    }
+
+    fn context(&self, reverse: bool) -> usize {
+        (if reverse { self.reverse } else { self.forward }) as usize
+    }
+}
+
+fn cell_index(qb: usize, ctx: usize, cb: usize, reverse: bool, second: bool) -> usize {
+    ((qb * 256 + ctx) * CYCLE_BINS + cb) * 4 + (reverse as usize) * 2 + second as usize
+}
+
+/// Group of each factor for a (quality bin, context, cycle bin, strand, mate)
+/// and the ref-oriented alternate `alt`.
+fn group_ids(
+    qb: usize,
+    ctx: usize,
+    cb: usize,
+    reverse: bool,
+    second: bool,
+    alt: usize,
+) -> [usize; FACTORS] {
+    let rev = reverse as usize;
+    let rr = (ctx >> 2) & 3;
+    let reference = if reverse { 3 - rr } else { rr };
+    let ra = if reverse { 3 - alt } else { alt };
+    [
+        (qb * 4 + reference) * 4 + alt,
+        ra * 64 + (ctx & 63),
+        ra * 64 + (ctx >> 2),
+        (qb * CYCLE_BINS + cb) * 2 + rev,
+        (rev * 2 + second as usize) * 4 + ra,
+    ]
+}
+
+fn decode(cell: usize) -> (usize, usize, usize, bool, bool) {
+    let flags = cell & 3;
+    let rest = cell >> 2;
+    let cb = rest % CYCLE_BINS;
+    let rest = rest / CYCLE_BINS;
+    (rest >> 8, rest & 255, cb, flags >> 1 == 1, flags & 1 == 1)
+}
+
+// ---------------------------------------------------------------- counting
+
+/// One usable read base at a training site.
+#[derive(Clone, Copy)]
+struct ReadBase {
+    quality: u8,
+    base: u8,
+    reverse: bool,
+    second: bool,
+    cycle: u16,
+}
+
+/// Callback for one qualifying site: position, reference index, usable read
+/// bases and whether the site looks like a variant.
+type Visit<'a> = dyn FnMut(u64, usize, &[ReadBase], bool) + 'a;
+
+/// Visit every site that qualifies for training (or for exclusion): passes the
+/// position, the reference index, the usable read bases, the per-base counts
+/// and whether the site looks like a variant.
+fn scan_chunk(
+    reader: &mut bam::IndexedReader,
+    chunk: &Chunk<'_>,
+    targets: Option<&Intervals>,
+    primers: &Intervals,
+    cfg: &CallerConfig,
+    visit: &mut Visit<'_>,
+) -> Result<()> {
+    reader
+        .fetch((chunk.tid, chunk.start as i64, chunk.end as i64))
+        .with_context(|| format!("fetching {}:{}-{}", chunk.id, chunk.start, chunk.end))?;
+    let mut pileups = reader.pileup();
+    pileups.set_max_depth(cfg.max_depth as u32);
+    let mut observed: Vec<ReadBase> = Vec::new();
+    for pileup in pileups {
+        let pileup = pileup.with_context(|| format!("reading pileup for {}", chunk.id))?;
+        let pos = pileup.pos() as u64;
+        if pos < chunk.start || pos >= chunk.end || pos as usize >= chunk.seq.len() {
+            continue;
+        }
+        let ref_base = chunk.seq[pos as usize];
+        if !is_acgt(ref_base)
+            || targets.is_some_and(|t| !t.contains(chunk.id, pos))
+            || primers.contains(chunk.id, pos)
+        {
+            continue;
+        }
+        observed.clear();
+        let mut per_base = [0usize; 4];
+        for aln in pileup.alignments() {
+            let Some(qpos) = aln.qpos() else { continue };
+            let rec = aln.record();
+            if rec.is_unmapped()
+                || rec.is_secondary()
+                || rec.is_supplementary()
+                || rec.is_quality_check_failed()
+                || (cfg.exclude_duplicates && rec.is_duplicate())
+                || rec.mapq() == 255
+                || rec.mapq() < cfg.min_mapq
+            {
+                continue;
+            }
+            let seq = rec.seq();
+            let (true, Some(&bq)) = (qpos < seq.len(), rec.qual().get(qpos)) else {
+                continue;
+            };
+            let base = seq[qpos].to_ascii_uppercase();
+            if !is_acgt(base) || bq == 255 || bq < cfg.min_baseq {
+                continue;
+            }
+            let reverse = rec.is_reverse();
+            let cycle = if reverse { seq.len() - 1 - qpos } else { qpos };
+            per_base[base_index(base)] += 1;
+            observed.push(ReadBase {
+                quality: bq,
+                base: base_index(base) as u8,
+                reverse,
+                second: rec.is_last_in_template(),
+                cycle: cycle.min(u16::MAX as usize) as u16,
+            });
+        }
+        if observed.len() < MIN_SITE_DEPTH {
+            continue;
+        }
+        let r = base_index(ref_base);
+        let strongest_alt = (0..4)
+            .filter(|&b| b != r)
+            .map(|b| per_base[b])
+            .max()
+            .unwrap_or(0);
+        let variant_like = strongest_alt >= VARIANT_SITE_COUNT
+            && strongest_alt as f64 >= VARIANT_SITE_FRACTION * observed.len() as f64;
+        visit(pos, r, &observed, variant_like);
+    }
+    Ok(())
+}
+
+/// Cross-tabulated counts of one fold.
+#[derive(Clone)]
+struct CrossTab {
+    n: Vec<u64>,
+    /// errors[cell * 4 + alternate]
+    e: Vec<u64>,
+}
+
+impl CrossTab {
+    fn new() -> Self {
+        Self {
+            n: vec![0; CELLS],
+            e: vec![0; CELLS * 4],
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FoldCounts {
+    tab: CrossTab,
+    plain: Counts,
+}
+
+impl FoldCounts {
+    fn new() -> Self {
+        Self {
+            tab: CrossTab::new(),
+            plain: Counts::new(),
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for (a, b) in self.tab.n.iter_mut().zip(&other.tab.n) {
+            *a += b;
+        }
+        for (a, b) in self.tab.e.iter_mut().zip(&other.tab.e) {
+            *a += b;
+        }
+        self.plain.merge(&other.plain);
+    }
+}
+
+fn subtract_plain(total: &Counts, part: &Counts) -> Counts {
+    let mut out = total.clone();
+    for q in 0..=MAX_Q {
+        for r in 0..4 {
+            out.observations[q][r] -= part.observations[q][r];
+            for a in 0..4 {
+                out.errors[q][r][a] -= part.errors[q][r][a];
+            }
+        }
+    }
+    out.sites -= part.sites;
+    out.excluded_sites -= part.excluded_sites;
+    out
+}
+
+fn count_chunks(
+    bam_path: &Path,
+    chunks: &[Chunk<'_>],
+    targets: Option<&Intervals>,
+    primers: &Intervals,
+    cfg: &CallerConfig,
+) -> Result<Vec<FoldCounts>> {
+    let next = AtomicUsize::new(0);
+    let workers = cfg.threads.min(chunks.len()).max(1);
+    std::thread::scope(|scope| -> Result<Vec<FoldCounts>> {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                scope.spawn(move || -> Result<Vec<FoldCounts>> {
+                    let mut reader = bam::IndexedReader::from_path(bam_path)
+                        .context("opening BAM for the SNV context model")?;
+                    let mut folds = vec![FoldCounts::new(); FOLDS];
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(chunk) = chunks.get(i) else { break };
+                        scan_chunk(
+                            &mut reader,
+                            chunk,
+                            targets,
+                            primers,
+                            cfg,
+                            &mut |pos, r, observed, variant_like| {
+                                let site = SiteContext::new(chunk.seq, chunk.tid, pos);
+                                let fold = &mut folds[site.fold as usize];
+                                if variant_like {
+                                    fold.plain.excluded_sites += 1;
+                                    return;
+                                }
+                                fold.plain.sites += 1;
+                                // Winsorize: a site/alternate contributes at most
+                                // `cap` mismatches to the context fit, so a few
+                                // hot sites cannot pull the factors around.
+                                let cap = WINSOR_MIN
+                                    .max((WINSOR_FRACTION * observed.len() as f64).ceil() as usize);
+                                let mut kept = [0usize; 4];
+                                for o in observed {
+                                    let q = (o.quality as usize).min(MAX_Q);
+                                    let b = o.base as usize;
+                                    fold.plain.observations[q][r] += 1;
+                                    let cell = cell_index(
+                                        quality_bin(o.quality),
+                                        site.context(o.reverse),
+                                        (o.cycle as usize / 10).min(CYCLE_BINS - 1),
+                                        o.reverse,
+                                        o.second,
+                                    );
+                                    fold.tab.n[cell] += 1;
+                                    if b != r {
+                                        fold.plain.errors[q][r][b] += 1;
+                                        if kept[b] < cap {
+                                            kept[b] += 1;
+                                            fold.tab.e[cell * 4 + b] += 1;
+                                        }
+                                    }
+                                }
+                            },
+                        )?;
+                    }
+                    Ok(folds)
+                })
+            })
+            .collect();
+        let mut total = vec![FoldCounts::new(); FOLDS];
+        for handle in handles {
+            let part = handle.join().expect("SNV context worker panicked")?;
+            for (t, p) in total.iter_mut().zip(&part) {
+                t.merge(p);
+            }
+        }
+        Ok(total)
+    })
+}
+
+// ------------------------------------------------------------------ fitting
+
+struct Row {
+    cell: u32,
+    alt: u8,
+    groups: [u16; FACTORS],
+}
+
+fn build_rows(total: &CrossTab) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for cell in 0..CELLS {
+        if total.n[cell] == 0 {
+            continue;
+        }
+        let (qb, ctx, cb, reverse, second) = decode(cell);
+        let rr = (ctx >> 2) & 3;
+        let reference = if reverse { 3 - rr } else { rr };
+        for alt in (0..4).filter(|&a| a != reference) {
+            let g = group_ids(qb, ctx, cb, reverse, second, alt);
+            rows.push(Row {
+                cell: cell as u32,
+                alt: alt as u8,
+                groups: g.map(|x| x as u16),
+            });
+        }
+    }
+    rows
+}
+
+#[derive(Clone)]
+struct Multipliers {
+    /// m[f][group], factor 0 is the quality-bin baseline rate.
+    m: [Vec<f64>; FACTORS],
+    /// Overall rate the baseline factor is relative to.
+    rate0: f64,
+}
+
+/// Fit the log-linear model to `train` by iterative proportional fitting.
+fn fit(rows: &[Row], train: &CrossTab, active: [bool; FACTORS]) -> Multipliers {
+    let exposure: Vec<f64> = rows
+        .iter()
+        .map(|r| train.n[r.cell as usize] as f64)
+        .collect();
+    let observed: Vec<f64> = rows
+        .iter()
+        .map(|r| train.e[r.cell as usize * 4 + r.alt as usize] as f64)
+        .collect();
+    let total_o: f64 = observed.iter().sum();
+    let total_x: f64 = exposure.iter().sum();
+    let rate0 = if total_x > 0.0 {
+        total_o / total_x
+    } else {
+        0.0
+    };
+    let mut mu: Vec<f64> = exposure.iter().map(|x| x * rate0).collect();
+    let mut m: [Vec<f64>; FACTORS] = std::array::from_fn(|f| vec![1.0; GROUPS[f]]);
+    for _ in 0..SWEEPS {
+        for f in (0..FACTORS).filter(|&f| active[f]) {
+            let shrink = if f == 0 { 0.5 } else { SHRINK };
+            let mut ob = vec![0.0; GROUPS[f]];
+            let mut xb = vec![0.0; GROUPS[f]];
+            for (i, r) in rows.iter().enumerate() {
+                let g = r.groups[f] as usize;
+                ob[g] += observed[i];
+                xb[g] += mu[i];
+            }
+            let ratio: Vec<f64> = (0..GROUPS[f])
+                .map(|g| (ob[g] + shrink) / (xb[g] + shrink))
+                .collect();
+            for (i, r) in rows.iter().enumerate() {
+                mu[i] *= ratio[r.groups[f] as usize];
+            }
+            for g in 0..GROUPS[f] {
+                m[f][g] *= ratio[g];
+            }
+        }
+    }
+    // Make each context factor average one over the data, moving the scale
+    // into the baseline; the calling-time baseline is the calibrated rate.
+    for f in (1..FACTORS).filter(|&f| active[f]) {
+        let mut xb = vec![0.0; GROUPS[f]];
+        for (i, r) in rows.iter().enumerate() {
+            xb[r.groups[f] as usize] += mu[i];
+        }
+        let total: f64 = xb.iter().sum();
+        let without: f64 = (0..GROUPS[f]).map(|g| xb[g] / m[f][g]).sum();
+        if total > 0.0 && without > 0.0 {
+            let scale = total / without;
+            for v in m[f].iter_mut() {
+                *v = (*v / scale).clamp(MULTIPLIER_RANGE.0, MULTIPLIER_RANGE.1);
+            }
+            for v in m[0].iter_mut() {
+                *v *= scale;
+            }
+        }
+    }
+    Multipliers { m, rate0 }
+}
+
+/// Held-out Poisson log-likelihood of `held` (up to a constant) under a fitted
+/// model that uses its first `factors` factors.
+fn heldout_loglik(rows: &[Row], held: &CrossTab, fit: &Multipliers) -> f64 {
+    let mut ll = 0.0;
+    for r in rows {
+        let n = held.n[r.cell as usize] as f64;
+        if n == 0.0 {
+            continue;
+        }
+        let o = held.e[r.cell as usize * 4 + r.alt as usize] as f64;
+        let mut mu = n * fit.rate0;
+        for f in 0..FACTORS {
+            mu *= fit.m[f][r.groups[f] as usize];
+        }
+        if mu > 0.0 {
+            ll += o * mu.ln() - mu;
+        }
+    }
+    ll
+}
+
+// -------------------------------------------------------------- the model
+
+struct FoldModel {
+    calibrated: SnvErrorModel,
+    /// Context multipliers for factors 1.., as f32 for cache.
+    multiplier: [Vec<f32>; FACTORS - 1],
+}
+
+/// Context-aware error model with cross-fitted folds and site dispersion.
+pub(crate) struct ContextModel {
+    folds: Vec<FoldModel>,
+    /// Gamma variance of the site-level error multiplier.
+    dispersion: f64,
+    contextual: bool,
+}
+
+const FACTOR_NAMES: [&str; FACTORS] = [
+    "quality_reference_alt",
+    "trimer_alt",
+    "preceding_bases_alt",
+    "quality_cycle_strand",
+    "strand_mate_alt",
+];
+/// A factor is used when it gains at least this many nats of held-out
+/// log-likelihood per held-out mismatch.
+const MIN_FACTOR_GAIN: f64 = 0.002;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FactorSummary {
+    pub name: &'static str,
+    /// Held-out log-likelihood gained over the quality/reference baseline when
+    /// this factor alone is added, summed over folds.
+    pub heldout_loglik_gain: f64,
+    pub used: bool,
+    pub multiplier_min: f64,
+    pub multiplier_max: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ContextSummary {
+    pub folds: u32,
+    pub block_bp: u64,
+    pub training_sites: u64,
+    pub heldout_mismatches: u64,
+    /// Held-out log-likelihood gained by the factors in use together.
+    pub heldout_loglik_gain: f64,
+    /// Whether any context factor predicts held-out blocks better than the
+    /// quality/reference baseline.
+    pub context_used: bool,
+    pub factors: Vec<FactorSummary>,
+    /// Variance of the site-level multiplier of the error rate (0 = none).
+    pub dispersion: f64,
+    pub dispersion_sites: u64,
+}
+
+impl ContextModel {
+    fn base_rate(&self, site: &SiteContext, o: &ReadBase, alt: usize) -> f64 {
+        let fold = &self.folds[site.fold as usize];
+        let mut rate = fold
+            .calibrated
+            .rate(o.quality, site.reference as usize, alt);
+        if self.contextual {
+            let ctx = site.context(o.reverse);
+            let g = group_ids(
+                quality_bin(o.quality),
+                ctx,
+                (o.cycle as usize / 10).min(CYCLE_BINS - 1),
+                o.reverse,
+                o.second,
+                alt,
+            );
+            for (table, group) in fold.multiplier.iter().zip(&g[1..]) {
+                rate *= table[*group] as f64;
+            }
+        }
+        rate.min(1.0)
+    }
+}
+
+/// The error model used by the caller.
+pub(crate) enum ErrorModel {
+    Simple(SnvErrorModel),
+    Context(ContextModel),
+}
+
+impl ErrorModel {
+    pub(crate) fn site(&self, seq: &[u8], tid: u32, pos: u64) -> SiteContext {
+        SiteContext::new(seq, tid, pos)
+    }
+
+    /// Fill `probs` with the error probability of each molecule showing `alt`
+    /// without a real variant; returns the part of their sum that is scaled by
+    /// site-level variation.
+    pub(crate) fn probabilities(
+        &self,
+        site: &SiteContext,
+        observations: &[Observation],
+        alt: usize,
+        probs: &mut Vec<f64>,
+    ) -> f64 {
+        let mut scaled = 0.0;
+        probs.clear();
+        probs.extend(observations.iter().map(|o| {
+            let base = match self {
+                ErrorModel::Simple(m) => m.rate(o.bq, site.reference as usize, alt),
+                ErrorModel::Context(c) => c.base_rate(
+                    site,
+                    &ReadBase {
+                        quality: o.bq,
+                        base: 0,
+                        reverse: o.reverse,
+                        second: o.second,
+                        cycle: o.cycle,
+                    },
+                    alt,
+                ),
+            };
+            scaled += base * (1.0 - o.other_error());
+            o.error_probability_with(base)
+        }));
+        scaled
+    }
+
+    /// Widen a Poisson-binomial tail for site-level over-dispersion. `p` is the
+    /// tail floored at [`P_FLOOR`], `total` the expected count and `scaled` the
+    /// part of it that varies from site to site.
+    pub(crate) fn widen(&self, p: f64, count: usize, total: f64, scaled: f64) -> f64 {
+        match self {
+            ErrorModel::Context(c) if c.dispersion > 0.0 => {
+                let Some((ln_wide, ln_narrow)) =
+                    dispersion_tails(count, total, scaled, c.dispersion)
+                else {
+                    return p;
+                };
+                if p > P_FLOOR {
+                    // The Poisson-binomial tail times how much wider the
+                    // site-varying tail is than the Poisson one.
+                    (p.ln() + ln_wide - ln_narrow).min(0.0).exp().max(p)
+                } else {
+                    // The exact tail underflowed; the wide tail alone decides.
+                    ln_wide.exp().clamp(P_FLOOR, 1.0)
+                }
+            }
+            _ => p,
+        }
+    }
+}
+
+// ---------------------------------------------------------- special functions
+
+/// Natural log of the gamma function (Lanczos, g = 7).
+fn ln_gamma(x: f64) -> f64 {
+    const C: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    if x < 0.5 {
+        return (std::f64::consts::PI / (std::f64::consts::PI * x).sin()).ln() - ln_gamma(1.0 - x);
+    }
+    let x = x - 1.0;
+    let mut a = C[0];
+    let t = x + 7.5;
+    for (i, c) in C.iter().enumerate().skip(1) {
+        a += c / (x + i as f64);
+    }
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
+}
+
+/// `ln P(X >= k)` for a negative binomial with mean `mu` and variance
+/// `mu + phi mu^2` (`phi == 0` is Poisson), summing the pmf upward.
+fn ln_count_tail(k: usize, mu: f64, phi: f64) -> f64 {
+    let kf = k as f64;
+    let (ln_start, ratio): (f64, Box<dyn Fn(f64) -> f64>) = if phi > 0.0 {
+        let r = 1.0 / phi;
+        let q = mu / (r + mu);
+        (
+            ln_gamma(kf + r) - ln_gamma(r) - ln_gamma(kf + 1.0)
+                + r * (r / (r + mu)).ln()
+                + kf * q.ln(),
+            Box::new(move |x| (x + r) / (x + 1.0) * q),
+        )
+    } else {
+        (
+            kf * mu.ln() - mu - ln_gamma(kf + 1.0),
+            Box::new(move |x| mu / (x + 1.0)),
+        )
+    };
+    let (mut term, mut sum, mut x) = (1.0f64, 1.0f64, kf);
+    for _ in 0..200_000 {
+        term *= ratio(x);
+        sum += term;
+        x += 1.0;
+        if term < 1e-16 * sum {
+            break;
+        }
+    }
+    ln_start + sum.ln()
+}
+
+/// `(ln wide, ln narrow)`: the log upper tails at `k` of the count with gamma
+/// site variation `phi` on its scaled part, and of a Poisson count with the same
+/// mean. `None` when the count is not above its expectation or there is no
+/// variation to speak of.
+fn dispersion_tails(k: usize, total: f64, scaled: f64, phi: f64) -> Option<(f64, f64)> {
+    if k as f64 <= total || total <= 0.0 {
+        return None;
+    }
+    let phi_eff = phi * (scaled / total).powi(2);
+    if phi_eff < 1e-9 {
+        return None;
+    }
+    Some((
+        ln_count_tail(k, total, phi_eff),
+        ln_count_tail(k, total, 0.0),
+    ))
+}
+
+/// Counts at or above this are treated as "at least this many" when fitting the
+/// dispersion, so a few unrecognised true variants cannot dominate it.
+const DISPERSION_CENSOR: u32 = 10;
+/// Assumed share of site/alternate entries that are unrecognised real variants.
+const CONTAMINATION: f64 = 1e-3;
+
+/// Maximum-likelihood gamma variance for site/alternate counts `(k, mu)`
+/// under negative-binomial counts with mean `mu`, censored at
+/// [`DISPERSION_CENSOR`]. Zero when the counts are not over-dispersed.
+fn estimate_dispersion(stats: &[(u32, f64)]) -> f64 {
+    // Group by (censored count, ln mu to 0.1) so the likelihood is cheap.
+    let mut grouped: BTreeMap<(u32, i32), u64> = BTreeMap::new();
+    for &(k, mu) in stats {
+        if mu >= 1e-3 {
+            *grouped
+                .entry((k.min(DISPERSION_CENSOR), (mu.ln() * 10.0).round() as i32))
+                .or_insert(0) += 1;
+        }
+    }
+    let groups: Vec<(u32, f64, f64)> = grouped
+        .into_iter()
+        .map(|((k, bin), n)| (k, (bin as f64 / 10.0).exp(), n as f64))
+        .collect();
+    if groups.is_empty() {
+        return 0.0;
+    }
+    let loglik = |phi: f64| -> f64 {
+        let r = 1.0 / phi;
+        let lg_r = ln_gamma(r);
+        groups
+            .iter()
+            .map(|&(k, mu, n)| {
+                let lp = if k >= DISPERSION_CENSOR {
+                    // Some of these are real variants the exclusion rule missed:
+                    // an outlier costs at most ln(CONTAMINATION).
+                    (ln_count_tail(k as usize, mu, phi).exp() + CONTAMINATION).ln()
+                } else {
+                    let kf = k as f64;
+                    let mut v = r * (r / (r + mu)).ln();
+                    if k > 0 {
+                        v += ln_gamma(kf + r) - lg_r + kf * (mu / (r + mu)).ln();
+                    }
+                    v
+                };
+                n * lp
+            })
+            .sum()
+    };
+    // Coarse grid on log phi, then golden-section refinement.
+    let grid: Vec<f64> = (0..=24)
+        .map(|i| 10f64.powf(-3.0 + i as f64 * 0.175))
+        .collect();
+    let lls: Vec<f64> = grid.iter().map(|&p| loglik(p)).collect();
+    let best = (0..grid.len())
+        .max_by(|&a, &b| lls[a].total_cmp(&lls[b]))
+        .unwrap_or(0);
+    if best == 0 {
+        return 0.0;
+    }
+    let (mut lo, mut hi) = (
+        grid[best - 1].ln(),
+        grid[(best + 1).min(grid.len() - 1)].ln(),
+    );
+    let g = 0.618_033_988_75;
+    for _ in 0..24 {
+        let a = hi - g * (hi - lo);
+        let b = lo + g * (hi - lo);
+        if loglik(a.exp()) < loglik(b.exp()) {
+            lo = a;
+        } else {
+            hi = b;
+        }
+    }
+    ((lo + hi) / 2.0).exp()
+}
+
+// ----------------------------------------------------------------- training
+
+/// (count, expected count) per site/alternate of one chunk, with the chunk index.
+type Chunked = (usize, Vec<(u32, f64)>);
+
+/// Run `job(0..n)` on up to `workers` threads and return the results in order.
+fn parallel<T: Send>(n: usize, workers: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.clamp(1, n.max(1)))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        mine.push((i, job(i)));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("SNV context worker panicked"))
+            .collect()
+    });
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
+fn subtract_tab(total: &CrossTab, part: &CrossTab) -> CrossTab {
+    CrossTab {
+        n: total.n.iter().zip(&part.n).map(|(a, b)| a - b).collect(),
+        e: total.e.iter().zip(&part.e).map(|(a, b)| a - b).collect(),
+    }
+}
+
+pub(crate) fn train(
+    bam_path: &Path,
+    chunks: &[Chunk<'_>],
+    targets: Option<&Intervals>,
+    primers: &Intervals,
+    cfg: &CallerConfig,
+) -> Result<(ErrorModel, SnvCalibrationSummary, ContextSummary)> {
+    let folds = count_chunks(bam_path, chunks, targets, primers, cfg)?;
+    let mut total = FoldCounts::new();
+    for f in &folds {
+        total.merge(f);
+    }
+    let (_, calibration) = estimate(&total.plain);
+    let rows = build_rows(&total.tab);
+    let train_tabs: Vec<CrossTab> = folds
+        .iter()
+        .map(|held| subtract_tab(&total.tab, &held.tab))
+        .collect();
+    let mismatches: u64 = total.tab.e.iter().sum();
+    let mut only_baseline = [false; FACTORS];
+    only_baseline[0] = true;
+
+    // Which factors predict held-out blocks better than the baseline alone?
+    let gains = parallel(FOLDS, cfg.threads, |k| {
+        let base = heldout_loglik(
+            &rows,
+            &folds[k].tab,
+            &fit(&rows, &train_tabs[k], only_baseline),
+        );
+        let mut gain = [0.0; FACTORS];
+        for (f, g) in gain.iter_mut().enumerate().skip(1) {
+            let mut active = only_baseline;
+            active[f] = true;
+            *g = heldout_loglik(&rows, &folds[k].tab, &fit(&rows, &train_tabs[k], active)) - base;
+        }
+        gain
+    });
+    let factor_gain: [f64; FACTORS] = std::array::from_fn(|f| gains.iter().map(|g| g[f]).sum());
+    let mut active = [true; FACTORS];
+    for f in 1..FACTORS {
+        active[f] = factor_gain[f] > MIN_FACTOR_GAIN * mismatches as f64;
+    }
+    let (fitted, joint_gain): (Vec<(Multipliers, SnvErrorModel)>, Vec<f64>) =
+        parallel(FOLDS, cfg.threads, |k| {
+            let multipliers = fit(&rows, &train_tabs[k], active);
+            let gain = heldout_loglik(&rows, &folds[k].tab, &multipliers)
+                - heldout_loglik(
+                    &rows,
+                    &folds[k].tab,
+                    &fit(&rows, &train_tabs[k], only_baseline),
+                );
+            let (calibrated, _) = estimate(&subtract_plain(&total.plain, &folds[k].plain));
+            ((multipliers, calibrated), gain)
+        })
+        .into_iter()
+        .unzip();
+    let mut factors = Vec::new();
+    for f in 1..FACTORS {
+        let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
+        if active[f] {
+            for (m, _) in &fitted {
+                for &v in &m.m[f] {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+        }
+        factors.push(FactorSummary {
+            name: FACTOR_NAMES[f],
+            heldout_loglik_gain: factor_gain[f],
+            used: active[f],
+            multiplier_min: if active[f] { lo } else { 1.0 },
+            multiplier_max: if active[f] { hi } else { 1.0 },
+        });
+    }
+    let models: Vec<FoldModel> = fitted
+        .into_iter()
+        .map(|(m, calibrated)| FoldModel {
+            calibrated,
+            multiplier: std::array::from_fn(|f| m.m[f + 1].iter().map(|&v| v as f32).collect()),
+        })
+        .collect();
+    let mut model = ContextModel {
+        folds: models,
+        dispersion: 0.0,
+        contextual: active[1..].iter().any(|&a| a),
+    };
+
+    // Second pass: per-site counts against cross-fitted expectations give the
+    // site-to-site variation of the error rate.
+    let stats = site_statistics(bam_path, chunks, targets, primers, cfg, &model)?;
+    let pairs = stats;
+    model.dispersion = estimate_dispersion(&pairs);
+    let summary = ContextSummary {
+        folds: FOLDS as u32,
+        block_bp: BLOCK,
+        training_sites: total.plain.sites,
+        heldout_mismatches: mismatches,
+        heldout_loglik_gain: joint_gain.iter().sum(),
+        context_used: model.contextual,
+        factors,
+        dispersion: model.dispersion,
+        dispersion_sites: pairs.len() as u64,
+    };
+    Ok((ErrorModel::Context(model), calibration, summary))
+}
+
+/// (count, expected count) for every alternate at every training site, using
+/// the model of the fold each site belongs to.
+fn site_statistics(
+    bam_path: &Path,
+    chunks: &[Chunk<'_>],
+    targets: Option<&Intervals>,
+    primers: &Intervals,
+    cfg: &CallerConfig,
+    model: &ContextModel,
+) -> Result<Vec<(u32, f64)>> {
+    let next = AtomicUsize::new(0);
+    let workers = cfg.threads.min(chunks.len()).max(1);
+    let thin = chunks.iter().map(|c| c.end - c.start).sum::<u64>() >= 8 * BLOCK;
+    let mut out = std::thread::scope(|scope| -> Result<Vec<Chunked>> {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                scope.spawn(move || -> Result<Vec<Chunked>> {
+                    let mut reader = bam::IndexedReader::from_path(bam_path)
+                        .context("opening BAM for the SNV context model")?;
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(chunk) = chunks.get(i) else { break };
+                        let mut stats = Vec::new();
+                        scan_chunk(
+                            &mut reader,
+                            chunk,
+                            targets,
+                            primers,
+                            cfg,
+                            &mut |pos, r, observed, variant_like| {
+                                // On larger genomes alternate blocks suffice.
+                                if variant_like || (thin && (pos / BLOCK) % 2 == 1) {
+                                    return;
+                                }
+                                let site = SiteContext::new(chunk.seq, chunk.tid, pos);
+                                let mut k = [0u32; 4];
+                                let mut mu = [0f64; 4];
+                                for o in observed {
+                                    k[o.base as usize] += 1;
+                                    for a in (0..4).filter(|&a| a != r) {
+                                        mu[a] += model.base_rate(&site, o, a);
+                                    }
+                                }
+                                for a in (0..4).filter(|&a| a != r) {
+                                    if k[a] > 0 || mu[a] >= 1e-3 {
+                                        stats.push((k[a], mu[a]));
+                                    }
+                                }
+                            },
+                        )?;
+                        mine.push((i, stats));
+                    }
+                    Ok(mine)
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for handle in handles {
+            all.extend(handle.join().expect("SNV context worker panicked")?);
+        }
+        Ok(all)
+    })?;
+    // Deterministic order regardless of thread scheduling.
+    out.sort_by_key(|(i, _)| *i);
+    Ok(out.into_iter().flat_map(|(_, s)| s).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_ids_are_in_range_and_strand_symmetric() {
+        for cell in (0..CELLS).step_by(7) {
+            let (qb, ctx, cb, rev, second) = decode(cell);
+            assert_eq!(cell_index(qb, ctx, cb, rev, second), cell);
+            let rr = (ctx >> 2) & 3;
+            let r = if rev { 3 - rr } else { rr };
+            for a in (0..4).filter(|&a| a != r) {
+                let g = group_ids(qb, ctx, cb, rev, second, a);
+                for f in 0..FACTORS {
+                    assert!(g[f] < GROUPS[f], "factor {f} group {} cell {cell}", g[f]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_reads_see_the_complemented_following_bases() {
+        // Reference ...A C G T A... around the G at index 2.
+        let seq = b"ACGTA";
+        let site = SiteContext::new(seq, 0, 2);
+        // Forward: p2 = A, p1 = C, r = G, n1 = T.
+        assert_eq!(site.forward as usize, 16 + 2 * 4 + 3);
+        // Reverse read shows revcomp: ...T A C G T... so before C(=comp G) come
+        // comp(A)=T, comp(T)=A... p2 = comp(A at +2) = T, p1 = comp(T) = A,
+        // r = comp(G) = C, n1 = comp(C at -1) = G.
+        assert_eq!(site.reverse as usize, 3 * 64 + 4 + 2);
+    }
+
+    #[test]
+    fn ln_gamma_matches_factorials() {
+        for (n, f) in [(1.0, 1.0), (2.0, 1.0), (5.0, 24.0), (11.0, 3628800.0)] {
+            assert!((ln_gamma(n) - f64::ln(f)).abs() < 1e-12, "{n}");
+        }
+        assert!((ln_gamma(0.5) - 0.5 * std::f64::consts::PI.ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn negative_binomial_tail_matches_direct_sums() {
+        // Poisson, mean 3: P(X >= 5) = 1 - sum_{j<5} e^-3 3^j / j!
+        let direct = 1.0
+            - (0..5)
+                .map(|j| (-3f64).exp() * 3f64.powi(j) / (1..=j).product::<i32>() as f64)
+                .sum::<f64>();
+        assert!((ln_count_tail(5, 3.0, 0.0).exp() - direct).abs() < 1e-12);
+        // Negative binomial with phi = 1 is geometric on {0, 1, ...} with mean
+        // 3: P(X >= k) = (3/4)^k.
+        assert!((ln_count_tail(5, 3.0, 1.0).exp() - 0.75f64.powi(5)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dispersion_widens_only_upper_tails_and_stays_finite_for_huge_counts() {
+        let model = ErrorModel::Context(ContextModel {
+            folds: Vec::new(),
+            dispersion: 0.5,
+            contextual: false,
+        });
+        // A count at or below its expectation is untouched.
+        assert_eq!(model.widen(0.4, 2, 5.0, 5.0), 0.4);
+        let narrow = ln_count_tail(12, 3.0, 0.0).exp();
+        let wide = model.widen(narrow, 12, 3.0, 3.0);
+        assert!(wide > 5.0 * narrow && wide < 1.0, "{wide}");
+        // The part that is not scaled by the site (mapping error) is not widened.
+        assert!(model.widen(narrow, 12, 3.0, 0.3) < wide);
+        // A 200-read allele stays a call: the tail is tiny, not one.
+        let huge = model.widen(P_FLOOR, 200, 0.5, 0.5);
+        assert!(huge < 1e-20, "{huge}");
+        let tail = ln_count_tail(14, 0.5, 0.0).exp();
+        let moderate = model.widen(tail, 14, 0.5, 0.5);
+        assert!(
+            moderate > 1e3 * tail && moderate < 1e-3,
+            "{moderate} vs {tail}"
+        );
+        // Without dispersion nothing changes.
+        let plain = ErrorModel::Context(ContextModel {
+            folds: Vec::new(),
+            dispersion: 0.0,
+            contextual: false,
+        });
+        assert_eq!(plain.widen(narrow, 12, 3.0, 3.0), narrow);
+    }
+
+    #[test]
+    fn dispersion_is_recovered_from_negative_binomial_counts() {
+        // Deterministic gamma-Poisson quantile sample: mu = 0.5, phi = 0.8.
+        let (mu, phi): (f64, f64) = (0.5, 0.8);
+        let r = 1.0 / phi;
+        let q = mu / (r + mu);
+        let mut stats = Vec::new();
+        let mut pmf = (r * (r / (r + mu)).ln()).exp();
+        let n = 200_000.0;
+        for k in 0..60u32 {
+            let count = (pmf * n).round() as usize;
+            stats.extend(std::iter::repeat_n((k, mu), count));
+            pmf *= (k as f64 + r) / (k as f64 + 1.0) * q;
+        }
+        let est = estimate_dispersion(&stats);
+        assert!((est - phi).abs() < 0.05, "{est}");
+        // Poisson counts give no dispersion.
+        let mut pmf = (-mu).exp();
+        let mut poisson = Vec::new();
+        for k in 0..20u32 {
+            poisson.extend(std::iter::repeat_n((k, mu), (pmf * n).round() as usize));
+            pmf *= mu / (k as f64 + 1.0);
+        }
+        assert!(estimate_dispersion(&poisson) < 0.02);
+        // A few unrecognised variants (30 of 200,000 entries) do not create it.
+        poisson.extend(std::iter::repeat_n((40, mu), 30));
+        assert!(estimate_dispersion(&poisson) < 0.05);
+    }
+
+    #[test]
+    fn fitting_recovers_strand_effects_at_the_same_reference_and_alternate() {
+        // Reference C read as G. Reverse reads err five times as often as
+        // forward reads, with the same quality bin and the same baseline cell.
+        let (reference, alt) = (1usize, 2usize);
+        let mut tab = CrossTab::new();
+        let mut group = [[0usize; FACTORS]; 2];
+        for (i, rev) in [false, true].into_iter().enumerate() {
+            let oriented = if rev { 3 - reference } else { reference };
+            let ctx = oriented * 4; // no neighbours
+            let cell = cell_index(5, ctx, 3, rev, rev);
+            tab.n[cell] = 2_000_000;
+            tab.e[cell * 4 + alt] = if rev { 1_000 } else { 200 };
+            group[i] = group_ids(5, ctx, 3, rev, rev, alt);
+        }
+        let rows = build_rows(&tab);
+        let fitted = fit(&rows, &tab, [true; FACTORS]);
+        let multiplier =
+            |i: usize| -> f64 { (1..FACTORS).map(|f| fitted.m[f][group[i][f]]).product() };
+        let ratio = multiplier(1) / multiplier(0);
+        assert!((3.0..8.0).contains(&ratio), "{ratio}");
+        // With no data the multipliers stay at one.
+        let empty = fit(
+            &build_rows(&CrossTab::new()),
+            &CrossTab::new(),
+            [true; FACTORS],
+        );
+        assert!(empty.m.iter().flatten().all(|&v| (v - 1.0).abs() < 1e-12));
+    }
+
+    #[test]
+    fn parallel_results_keep_job_order() {
+        let out = parallel(7, 3, |i| i * i);
+        assert_eq!(out, vec![0, 1, 4, 9, 16, 25, 36]);
+    }
+}

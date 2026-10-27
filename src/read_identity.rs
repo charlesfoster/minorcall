@@ -214,6 +214,8 @@ mod tests {
             mq: 60,
             alignment_error: 0.0,
             reverse: false,
+            cycle: 0,
+            second: false,
             evidence: ReadEvidence {
                 frag: (0, 0),
                 end_distance: 0,

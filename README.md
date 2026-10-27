@@ -94,7 +94,17 @@ Indels are left normalized against the FASTA and padded with the preceding base;
 
 Before calling, minorcall learns from sites that do not look like variants (no alternate base with at least 3 reads and 2% of the depth) how often a base of nominal quality `q` over reference base `r` is read as each other base. Each (`q`, `r`) cell with at least 1,000 observations gets a Beta-posterior upper bound on its total error rate (Jeffreys prior, mean plus two standard deviations), split across the three alternates by the observed, smoothed proportions. The test stays valid when qualities are over-confident (labelled Q40, wrong 1 time in 1,000) and uses the measured per-alternate rate rather than the full error for each alternate. Mapping and alignment errors are unchanged; sparse cells use the nominal rate.
 
-The audit JSON records `snv_calibration`, including `observed_over_nominal` (about 1 means well calibrated; above 1, over-confident). `--no-snv-calibration` restores the nominal model.
+The audit JSON records `snv_calibration`, including `observed_over_nominal` (about 1 means well calibrated; above 1, over-confident). `--snv-model nominal` (or `--no-snv-calibration`) restores the nominal model.
+
+### Context- and heterogeneity-aware errors
+
+`--snv-model context` keeps the calibrated rate per (`q`, `r`, ALT) as the baseline and multiplies it by factors learned from the same non-variant sites: the read-oriented trimer and ALT (a reverse read shows the reverse complement, so "preceding" means in sequencing order), the two preceding bases, quality bin by cycle bin by strand, and strand/mate by ALT. The factors come from a Poisson log-linear fit by iterative proportional fitting, shrunk to one when data are sparse, and a factor is used only if it predicts held-out blocks better than the baseline.
+
+Real error rates also vary from site to site beyond that. The model estimates the variance `phi` of a gamma multiplier on the sequencing-error rate from the sites themselves (negative-binomial counts, censored at 10 reads, assuming 0.1% of entries are missed real variants) and widens each ALT's tail to the negative-binomial tail with the same mean; the exact Poisson-binomial tail is multiplied by the ratio of the two tails, so counts at or below their expectation and the mapping/alignment error terms are untouched. With no over-dispersion (`phi` near 0) the test is the calibrated one.
+
+Nothing predicts itself: the reference is cut into 1 kb blocks assigned to five folds, and each site is scored with a model fitted on the other four (the calibrated rates are cross-fitted too, and one site contributes at most max(5, 1% of depth) mismatches per ALT to the fit). Training adds two extra passes over the BAM, about 1 s at 4 threads for a 30 kb genome. The audit JSON records `snv_context_model`: per-factor held-out log-likelihood gain, use and multiplier range, and `dispersion`.
+
+With `--call-indels`, the same switch also makes the automatic BI/BD calibration split its homopolymer-length bins by the base after the anchor (the deleted base) and cross-fit them over the same blocks, with sparse cells shrunk to their length bin (`calibrate-indels --context` does this standalone; the method string becomes `context_homopolymer_base_crossfit_v2` and the audit lists `insertion_cells` / `deletion_cells`).
 
 ### Artefact evidence
 

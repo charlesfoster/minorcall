@@ -19,15 +19,15 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Quality values above this share the last row.
-const MAX_Q: usize = 64;
+pub(crate) const MAX_Q: usize = 64;
 /// Sites shallower than this are not used for training.
-const MIN_SITE_DEPTH: usize = 20;
+pub(crate) const MIN_SITE_DEPTH: usize = 20;
 /// A (quality, reference) cell needs this many observations to override nominal.
 const MIN_CELL_OBSERVATIONS: u64 = 1_000;
 /// A site is treated as a likely variant, and excluded, when some alternate base
 /// has at least this many reads and this fraction of the depth.
-const VARIANT_SITE_COUNT: usize = 3;
-const VARIANT_SITE_FRACTION: f64 = 0.02;
+pub(crate) const VARIANT_SITE_COUNT: usize = 3;
+pub(crate) const VARIANT_SITE_FRACTION: f64 = 0.02;
 /// Quality rows with this many observations are listed in the audit.
 const REPORT_MIN_OBSERVATIONS: u64 = 10_000;
 
@@ -41,17 +41,17 @@ pub(crate) fn base_index(base: u8) -> usize {
 }
 
 #[derive(Clone)]
-struct Counts {
+pub(crate) struct Counts {
     /// observations[q][reference base]
-    observations: Vec<[u64; 4]>,
+    pub(crate) observations: Vec<[u64; 4]>,
     /// errors[q][reference base][observed base]
-    errors: Vec<[[u64; 4]; 4]>,
-    sites: u64,
-    excluded_sites: u64,
+    pub(crate) errors: Vec<[[u64; 4]; 4]>,
+    pub(crate) sites: u64,
+    pub(crate) excluded_sites: u64,
 }
 
 impl Counts {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             observations: vec![[0; 4]; MAX_Q + 1],
             errors: vec![[[0; 4]; 4]; MAX_Q + 1],
@@ -60,7 +60,7 @@ impl Counts {
         }
     }
 
-    fn merge(&mut self, other: &Counts) {
+    pub(crate) fn merge(&mut self, other: &Counts) {
         for q in 0..=MAX_Q {
             for r in 0..4 {
                 self.observations[q][r] += other.observations[q][r];
@@ -233,7 +233,7 @@ fn count(
     })
 }
 
-fn estimate(counts: &Counts) -> (SnvErrorModel, SnvCalibrationSummary) {
+pub(crate) fn estimate(counts: &Counts) -> (SnvErrorModel, SnvCalibrationSummary) {
     let mut model = SnvErrorModel::nominal();
     let (mut observations, mut mismatches, mut expected) = (0u64, 0u64, 0f64);
     let mut calibrated = 0u32;
