@@ -101,6 +101,29 @@ class EndToEnd(unittest.TestCase):
             self.assertIn("no usable lb alignment qualities", proc.stderr)
             self.assertFalse(vcf.exists())
 
+    def test_parallel_chunks_match_single_worker(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            make(directory, depth=200, alt_reads=12, include_edges=True)
+            proc, single = self.call(directory, "--threads", "1", "--chunk-size", "37")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            single_text = single.read_text()
+            single_summary = json.loads(pathlib.Path(str(single) + ".audit.json").read_text())["summary"]
+            proc, parallel = self.call(directory, "--threads", "4", "--chunk-size", "37")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(single_text, parallel.read_text())
+            parallel_summary = json.loads(pathlib.Path(str(parallel) + ".audit.json").read_text())["summary"]
+            self.assertEqual(single_summary, parallel_summary)
+
+    def test_indels_abstain_without_bi_bd(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            make(directory, include_edges=True)
+            proc, vcf = self.call(directory, "--call-indels")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("no usable BI/BD", proc.stderr)
+            self.assertFalse(vcf.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

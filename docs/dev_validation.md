@@ -1,0 +1,47 @@
+# Dev-branch validation: threads and short indels
+
+Checked 2026-10-27 with `minorcall 0.2.0-dev.1`, installed `lofreq 2.1.5` (2024-12-10 build; commit unknown), `samtools`/`bcftools 1.23.1`, and `rustc 1.95.0`. The canonical [VCFv4.5 PDF](https://samtools.github.io/hts-specs/VCFv4.5.pdf), revision `e821e4f` dated 2026-02-25, was checked again during this work. The `main` branch remains the SNV-only baseline described in [validation.md](validation.md). This document covers new dev behavior only.
+
+## Reproduce
+
+```sh
+cargo test --offline
+python3 -m unittest discover -s tests -p 'test_*.py'
+python3 benchmarks/dev_indel_differential.py benchmarks/dev_indel_validation
+cargo clippy --offline --all-targets -- -D warnings
+```
+
+The [differential script](../benchmarks/dev_indel_differential.py) generates real indexed BAM from the [indel fixture](../tests/test_indels.py), removes its manually specified tags, runs `lofreq indelqual --uniform 40`, then `lofreq alnqual -b` to obtain BI/BD and `ai`/`ad`, and runs both callers on that same prepared BAM. Exact commands, versions, stderr, per-allele evidence, and normalized comparison are in [report.json](../benchmarks/dev_indel_validation/report.json). Uniform Q40 is a controlled test input, not calibration evidence. LoFreq's VCF lacked `##contig`; the script adds that declaration to a comparison copy so `bcftools norm` can write its normalized VCF. It does not change any allele or call field.
+
+## Indel differential result
+
+After reference-aware `bcftools norm`, LoFreq raw output contains 5 indel alleles. Minorcall emits 6 candidate alleles: all 5 LoFreq alleles plus one filtered G insertion candidate (`ctg:61 C>CG`) at a multiallelic raw anchor. Minorcall marks 1 of its 6 candidates `PASS` (`ctg:104 AC>A`). LoFreq raw `--no-default-filter` records show `PASS`, so the two FILTER columns do not implement the same policy.
+
+| Normalized allele | LoFreq raw QUAL | Minorcall decision | Main discrepancy |
+| --- | ---: | --- | --- |
+| `ctg:19 T>TC` | 31 | `ERROR_TEST` | Minorcall fixed family correction gives `PCORR≈0.212`; LoFreq's raw significance is not the same filter. |
+| `ctg:20 C>CG` | 235 | `ERROR_TEST` | Minorcall tests the conservative any-insertion family at the shared raw anchor, incorporating the other insertion allele's low IDAQ. |
+| `ctg:62 G>GC` | 120 | `ERROR_TEST` | Any-insertion test is conservative in this multiallelic context (`PCORR=1`). |
+| `ctg:104 AC>A` | 513 | `PASS` | Both see 16 ALT reads; minorcall collapses an overlapping reference pair (`DP=39`, LoFreq `DP=40`). Its `PERR` is conservatively floored at `1e-30` for BCF Float interoperability. |
+| `ctg:132 C>CA` | 31 | `ERROR_TEST` | Homopolymer allele left-normalizes from raw anchor 137; fixed correction gives `PCORR≈0.205`. |
+
+Minorcall's extra filtered allele has 4 supporting reads at raw anchor 62. LoFreq did not emit it under the command above; the available output does not establish its exact internal rejection reason. `QUAL` is intentionally `.` in minorcall, because its null-tail p-value is not a posterior assertion error. LoFreq QUAL and minorcall `PERR`/`PCORR` have different meanings and should not be ranked as interchangeable qualities.
+
+The integration suite also checks CIGAR insertions/deletions, two insertion alleles at one anchor, a repeat, overlapping mates, missing BI/BD, target edges, one versus four worker equality, malformed semantic VCF rejection, and REF concordance. The 6 candidate records passed the local semantic validator, `bcftools view`, `bcftools norm -f`, and plain VCF to BGZF VCF/BCF round trips. The Rust normalizer has unit cases for tandem repeats and the contig-start insertion/deletion padding rule. A leading terminal CIGAR indel without a pileup anchor is still an explicit abstention; no end-to-end contig-start indel call is claimed.
+
+## Thread behavior
+
+The [thread measurements](../benchmarks/dev_thread_validation/measurements.json) used the existing synthetic depth-5000, 200-base SNV BAM with LoFreq `lb` tags, 37-base chunks, release build, and three runs per setting. One and four workers produced byte-identical VCFs; the integration tests also assert identical audit summaries for SNVs and indels.
+
+| Workers | Median elapsed | Median peak RSS |
+| ---: | ---: | ---: |
+| 1 | 0.125 s | 15.94 MiB |
+| 4 | 0.072 s | 39.02 MiB |
+
+The first one-worker run was a cold-cache outlier (0.526 s). These small local runs show a memory cost and a possible speed benefit for this one high-depth fixture. They do not establish scaling on larger genomes or a general speed improvement. The default remains one worker.
+
+## Remaining validation and method limits
+
+Indel calls require BI/BD and event-read `ai`/`ad` tags; no base quality is substituted. Missing values exclude observations and can force `INDEL_QUALITY_INCOMPLETE`. The method tests an upper bound for any event of the same type at the raw anchor. This preserves a defensible family-wise correction after choosing among observed alleles, but can reject a high-quality allele when another allele has low alignment quality. The caller does not perform local assembly or realignment, does not merge denominators from distinct raw placements of one normalized allele, and filters such placement ambiguity. It skips events longer than `--max-indel-len` and errors when a required left-shift search exceeds `--max-indel-shift`.
+
+No independently characterized real mixture, technology-specific BI/BD calibration series, or broad indel precision/recall benchmark was available here. The synthetic fixture proves execution and exposes differences; it does not validate indel sensitivity, specificity, or calibration. The independent non-htslib VCFv4.5 validator gap described in [validation.md](validation.md) also remains. The dev branch should stay separate from `main` and from viralhap until these gaps are addressed.

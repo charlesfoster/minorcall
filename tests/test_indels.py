@@ -1,0 +1,216 @@
+"""Real indexed-BAM integration fixtures for short-indel calling.
+
+The reads are emitted as SAM and converted with samtools so that the caller
+sees real CIGAR operations and BAM auxiliary tags, rather than mocked pileups.
+"""
+
+import pathlib
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from validate_minorcall_vcf import validate
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _write_fixture(directory):
+    """Create four indel contexts plus a missing-tag control and SNV control."""
+    # The A run makes the repeat indel equivalent at several CIGAR placements.
+    reference = list("CGTACGTTGCACTGACGATC" * 8)
+    reference[132:146] = "A" * 14
+    reference = "".join(reference)
+    fasta = directory / "ref.fa"
+    fasta.write_text(f">ctg\n{reference}\n")
+    subprocess.run(["samtools", "faidx", str(fasta)], check=True)
+
+    sam = directory / "reads.sam"
+    records = []
+    serial = 0
+
+    def add_group(label, start, end, alt_specs=(), missing_tags=False,
+                  snv=None, paired_overlap=False):
+        """Add 20 ref and 8 alt reads spanning [start,end), with Q40 tags."""
+        nonlocal serial
+        refseq = reference[start:end]
+        specs = [(None, None)] * 12 + list(alt_specs)
+        # Keep depth and support stable for all tested events.
+        if len(specs) != 20:
+            raise AssertionError("each group must contain 12 ref and 8 alternate reads")
+        for i, (kind, payload) in enumerate(specs):
+            seq = refseq
+            cigar = f"{len(refseq)}M"
+            if kind == "ins":
+                cut, inserted = payload
+                offset = cut - start
+                seq = refseq[:offset] + inserted + refseq[offset:]
+                cigar = f"{offset}M{len(inserted)}I{len(refseq)-offset}M"
+            elif kind == "del":
+                left, deleted = payload
+                offset = left - start
+                seq = refseq[:offset] + refseq[offset + len(deleted):]
+                cigar = f"{offset}M{len(deleted)}D{len(refseq)-offset-len(deleted)}M"
+            elif kind is not None:
+                raise AssertionError(kind)
+            if snv and i >= 12:
+                snv_pos, alternate = snv
+                qpos = snv_pos - start
+                seq = seq[:qpos] + alternate + seq[qpos + 1:]
+            name = f"{label}_{serial:04d}"
+            serial += 1
+            tags = ""
+            if not missing_tags:
+                qualities = "I" * len(seq)
+                tags = (f"\tBI:Z:{qualities}\tBD:Z:{qualities}"
+                        f"\tai:Z:{qualities}\tad:Z:{qualities}")
+            else:
+                qualities = "I" * len(seq)
+            flag = 0
+            # Make a pair of overlapping ref observations. Correct callers
+            # count the molecule once, despite two alignment records.
+            if paired_overlap and i < 2:
+                flag = 1 | (64 if i == 0 else 128) | 2
+                name = f"{label}_overlap"
+            records.append(
+                f"{name}\t{flag}\tctg\t{start + 1}\t60\t{cigar}\t*\t0\t0\t"
+                f"{seq}\t{qualities}{tags}\n"
+            )
+
+    # All event groups have independent reference windows, avoiding unrelated
+    # pileup evidence while retaining realistic aligned read lengths.
+    add_group("insert", 0, 40, [("ins", (20, "C"))] * 8)
+    # Two distinct insertion alleles share one anchor (multiallelic site).
+    add_group("multi", 42, 82,
+              [("ins", (62, "C"))] * 4 + [("ins", (62, "G"))] * 4)
+    # Deletion of one base in a non-repeat context.
+    add_group("delete", 84, 124, [("del", (104, reference[104]))] * 8)
+    # This insertion is aligned to the right side of an A run; normalized VCF
+    # representation should roll left to the run's leftmost equivalent site.
+    add_group("homopolymer", 126, len(reference),
+              [("ins", (137, "A"))] * 8)
+    # Missing BI/BD must not manufacture an indel call.
+    add_group("missing", 0, 40, [("ins", (20, "G"))] * 8,
+              missing_tags=True)
+    # A paired-overlap control around a separate indel; both mates support REF.
+    add_group("overlap", 84, 124, [("del", (104, reference[104]))] * 8,
+              paired_overlap=True)
+
+    with sam.open("w") as handle:
+        handle.write(f"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:ctg\tLN:{len(reference)}\n")
+        # Coordinate-sort the records in SAM before samtools conversion.
+        records.sort(key=lambda row: (int(row.split("\t")[3]), row.split("\t")[0]))
+        handle.writelines(records)
+    bam = directory / "reads.bam"
+    subprocess.run(["samtools", "sort", "-o", str(bam), str(sam)], check=True)
+    subprocess.run(["samtools", "index", str(bam)], check=True)
+    return fasta, bam, reference
+
+
+@unittest.skipUnless(shutil.which("samtools"), "samtools is required")
+class IndelIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        subprocess.run(["cargo", "build", "--quiet"], cwd=ROOT, check=True)
+        cls.binary = ROOT / "target/debug/minorcall"
+
+    def call(self, directory, *extra):
+        vcf = directory / "indels.vcf"
+        result = subprocess.run(
+            [str(self.binary), "--reference", str(directory / "ref.fa"),
+             "--bam", str(directory / "reads.bam"), "--output", str(vcf),
+             "--call-indels", "--min-alt-count", "3", *extra],
+            capture_output=True, text=True,
+        )
+        return result, vcf
+
+    def test_insertions_deletion_repeat_missing_tags_and_multiallelic(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            fasta, _, reference = _write_fixture(directory)
+            proc, vcf = self.call(directory)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rows = [line.split("\t") for line in vcf.read_text().splitlines()
+                    if line and not line.startswith("#")]
+            self.assertEqual(validate(vcf, fasta), len(rows))
+            raw = vcf.read_text()
+            for bad in [
+                raw.replace("VARIANT_TYPE=INS", "VARIANT_TYPE=DEL", 1),
+                raw.replace("RAWPOS=20", "RAWPOS=1", 1),
+                raw.replace("MIQ=", "UNDECLARED=", 1),
+                raw.replace("\tPASS\t", "\t.\t", 1),
+            ]:
+                invalid = directory / "invalid.vcf"
+                invalid.write_text(bad)
+                with self.assertRaises((ValueError, KeyError)):
+                    validate(invalid, fasta)
+            alleles = {(row[0], int(row[1]), row[3], row[4]) for row in rows}
+
+            # Sequence-level assertions avoid binding tests to INFO spelling.
+            self.assertTrue(any(contig == "ctg" and "C" in alt and len(alt) > len(ref)
+                                for contig, _, ref, alt in alleles), alleles)
+            self.assertTrue(any(contig == "ctg" and len(ref) > len(alt)
+                                for contig, _, ref, alt in alleles), alleles)
+            # A and G/C insertions at the same event are emitted as separate
+            # biallelic records or separate ALT alleles; both sequences occur.
+            inserted = set()
+            for _, _, ref, alt in alleles:
+                if len(alt) > len(ref):
+                    inserted.add(alt.replace(ref[0], "", 1))
+            self.assertTrue({"C", "G"}.issubset(inserted), alleles)
+
+            # Every literal allele must match the reference at POS, and bcftools
+            # must accept and normalize the resulting records when available.
+            for contig, pos, ref, _ in alleles:
+                self.assertEqual(reference[pos - 1:pos - 1 + len(ref)].upper(), ref.upper())
+            if shutil.which("bcftools"):
+                normalized = directory / "normalized.vcf"
+                subprocess.run(["bcftools", "norm", "-f", str(fasta), "-c", "e",
+                                str(vcf), "-Ov", "-o", str(normalized)], check=True)
+                self.assertTrue(normalized.exists())
+                baseline = subprocess.check_output(["bcftools", "view", "-H", str(vcf)])
+                for fmt, suffix in [("z", "vcf.gz"), ("b", "bcf")]:
+                    converted = directory / f"indels.{suffix}"
+                    subprocess.run(["bcftools", "view", f"-O{fmt}", "-o", str(converted), str(vcf)], check=True)
+                    self.assertEqual(baseline, subprocess.check_output(["bcftools", "view", "-H", str(converted)]))
+
+            # A read group with valid CIGAR evidence but no BI/BD cannot
+            # support its G insertion candidate.
+            self.assertFalse(any(len(alt) > len(ref) and "G" in alt
+                                 and int(pos) < 41 for _, pos, ref, alt in alleles))
+
+    def test_parallel_indels_match_single_worker(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            _write_fixture(directory)
+            proc, vcf = self.call(directory, "--threads", "1", "--chunk-size", "37")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            expected = vcf.read_text()
+            expected_summary = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())["summary"]
+            proc, vcf = self.call(directory, "--threads", "4", "--chunk-size", "37")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(expected, vcf.read_text())
+            actual_summary = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())["summary"]
+            self.assertEqual(expected_summary, actual_summary)
+
+    def test_target_edge_requires_full_padded_ref_span(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            fasta, _, _ = _write_fixture(directory)
+            target = directory / "target.bed"
+            target.write_text("ctg\t103\t105\n")
+            proc, vcf = self.call(directory, "--targets", str(target))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rows = [row.split("\t") for row in vcf.read_text().splitlines() if row and not row.startswith("#")]
+            self.assertEqual([(int(row[1]), row[3], row[4]) for row in rows], [(104, "AC", "A")])
+            self.assertEqual(validate(vcf, fasta), 1)
+            target.write_text("ctg\t103\t104\n")
+            proc, vcf = self.call(directory, "--targets", str(target))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(validate(vcf, fasta), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

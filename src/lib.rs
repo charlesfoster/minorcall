@@ -1,15 +1,19 @@
-//! `minorcall`: a single-sample, quality-aware SNV caller.
+//! `minorcall`: a single-sample, quality-aware SNV and short-indel caller.
 //!
 //! The public entry point [`call_to_vcf`] reads a coordinate-sorted indexed BAM
 //! and reference FASTA, then writes VCFv4.5. Its statistical null follows the
 //! LoFreq 2.1.5 SNV construction: every usable observation contributes its own
 //! base-call, mapping, and alignment error terms to an allele-count
 //! Poisson-binomial tail. This is a source-informed reimplementation, not a
-//! claim of LoFreq parity. See README for preparation and differences.
+//! claim of LoFreq parity. Optional short indels require BI/BD plus LoFreq
+//! ai/ad qualities; their conservative event-type test differs from LoFreq.
+//! See README for preparation and differences.
 
+pub mod indel;
 pub mod stats;
 
 use anyhow::{anyhow, bail, Context, Result};
+use rust_htslib::bam::pileup::{Indel, Pileup};
 use rust_htslib::bam::record::{Aux, Record};
 use rust_htslib::{bam, bam::Read};
 use serde::Serialize;
@@ -18,6 +22,7 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
+use std::sync::{mpsc, Arc, Mutex};
 
 type Reference = HashMap<String, Vec<u8>>;
 
@@ -45,6 +50,16 @@ pub struct CallerConfig {
     pub max_depth: usize,
     pub alignment_mode: AlignmentMode,
     pub exclude_duplicates: bool,
+    /// Number of independent indexed-BAM workers. Output order is deterministic.
+    pub threads: usize,
+    /// Maximum number of reference positions assigned to one worker task.
+    pub chunk_size: usize,
+    /// Enables indel evidence and calls only when BI/BD tags are usable.
+    pub call_indels: bool,
+    /// Largest called insertion or deletion; longer events are counted and skipped.
+    pub max_indel_len: usize,
+    /// Maximum left shift searched across worker-chunk boundaries.
+    pub max_indel_shift: usize,
 }
 
 impl Default for CallerConfig {
@@ -59,6 +74,11 @@ impl Default for CallerConfig {
             max_depth: 1_000_000,
             alignment_mode: AlignmentMode::HtslibBaq,
             exclude_duplicates: true,
+            threads: 1,
+            chunk_size: 2_000,
+            call_indels: false,
+            max_indel_len: 50,
+            max_indel_shift: 1_000,
         }
     }
 }
@@ -80,6 +100,39 @@ pub struct CallSummary {
     pub ambiguous_read_bases: u64,
     pub usable_observations: u64,
     pub discordant_overlaps: u64,
+    pub indel_candidate_alleles: u64,
+    pub indel_pass_alleles: u64,
+    pub indel_usable_observations: u64,
+    pub missing_indel_qualities: u64,
+    pub missing_indel_alignment_qualities: u64,
+    pub skipped_long_indels: u64,
+    pub ambiguous_indel_alleles: u64,
+}
+
+impl CallSummary {
+    fn absorb(&mut self, other: &Self) {
+        self.callable_reference_bases += other.callable_reference_bases;
+        self.visited_sites += other.visited_sites;
+        self.candidate_alleles += other.candidate_alleles;
+        self.pass_alleles += other.pass_alleles;
+        self.skipped_quality_observations += other.skipped_quality_observations;
+        self.filtered_alignments += other.filtered_alignments;
+        self.missing_base_qualities += other.missing_base_qualities;
+        self.missing_mapping_qualities += other.missing_mapping_qualities;
+        self.low_base_qualities += other.low_base_qualities;
+        self.low_mapping_qualities += other.low_mapping_qualities;
+        self.missing_alignment_qualities += other.missing_alignment_qualities;
+        self.ambiguous_read_bases += other.ambiguous_read_bases;
+        self.usable_observations += other.usable_observations;
+        self.discordant_overlaps += other.discordant_overlaps;
+        self.indel_candidate_alleles += other.indel_candidate_alleles;
+        self.indel_pass_alleles += other.indel_pass_alleles;
+        self.indel_usable_observations += other.indel_usable_observations;
+        self.missing_indel_qualities += other.missing_indel_qualities;
+        self.missing_indel_alignment_qualities += other.missing_indel_alignment_qualities;
+        self.skipped_long_indels += other.skipped_long_indels;
+        self.ambiguous_indel_alleles += other.ambiguous_indel_alleles;
+    }
 }
 
 #[derive(Clone)]
@@ -395,12 +448,12 @@ fn is_acgt(b: u8) -> bool {
 fn candidate_test(probs: &[f64], count: usize) -> (f64, &'static str) {
     if probs.len().saturating_mul(count) <= 20_000_000 {
         (
-            stats::poisson_binomial_tail(probs, count).max(1e-300),
+            stats::poisson_binomial_tail(probs, count).max(1e-30),
             "EXACT",
         )
     } else {
         (
-            stats::chernoff_upper(probs, count).max(1e-300),
+            stats::chernoff_upper(probs, count).max(1e-30),
             "CHERNOFF_UPPER",
         )
     }
@@ -415,7 +468,7 @@ fn write_header(
     cfg: &CallerConfig,
 ) -> Result<()> {
     writeln!(out, "##fileformat=VCFv4.5")?;
-    writeln!(out, "##source=minorcall-0.1.0")?;
+    writeln!(out, "##source=minorcall-{}", env!("CARGO_PKG_VERSION"))?;
     writeln!(
         out,
         "##minorcall_alignment_mode={}",
@@ -425,6 +478,12 @@ fn write_header(
         }
     )?;
     writeln!(out, "##minorcall_bonferroni_tests={ntests}")?;
+    if cfg.call_indels {
+        writeln!(out, "##minorcall_indel_bonferroni_tests={}", ntests / 3 * 2)?;
+        writeln!(out, "##minorcall_indel_quality=BI_BD_plus_ai_ad")?;
+        writeln!(out, "##minorcall_max_indel_len={}", cfg.max_indel_len)?;
+        writeln!(out, "##minorcall_max_indel_shift={}", cfg.max_indel_shift)?;
+    }
     writeln!(out, "##minorcall_min_mapq={}", cfg.min_mapq)?;
     writeln!(out, "##minorcall_min_baseq={}", cfg.min_baseq)?;
     writeln!(out, "##minorcall_min_depth={}", cfg.min_depth)?;
@@ -467,7 +526,7 @@ fn write_header(
             "PERR",
             "A",
             "Float",
-            "Upper-tail probability or conservative bound under the sequencing-error null",
+            "SNV allele-count or indel event-type upper-tail probability or conservative bound under the error null; conservatively floored at 1e-30 for BCF Float round trips",
         ),
         (
             "PCORR",
@@ -512,6 +571,10 @@ fn write_header(
             "Float",
             "Mean alternate alignment-contribution Phred quality",
         ),
+        ("MIQ", "A", "Float", "Mean alternate BI or BD indel Phred quality"),
+        ("MIAQ", "A", "Float", "Mean alternate ai or ad indel-alignment Phred quality"),
+        ("RAWPOS", "1", "Integer", "One-based pileup anchor before indel left normalization"),
+        ("VARIANT_TYPE", "1", "String", "Indel type INS or DEL"),
         (
             "AS_FILTER",
             "A",
@@ -567,6 +630,8 @@ fn write_header(
             "STAT_UNRESOLVED",
             "Conservative statistical bound cannot decide significance",
         ),
+        ("INDEL_QUALITY_INCOMPLETE", "At least one eligible molecule lacks required indel quality or has discordant mate evidence"),
+        ("ALIGNMENT_AMBIGUITY", "Equivalent normalized indel appears at multiple raw alignment anchors"),
     ];
     for (id, description) in filters {
         writeln!(out, "##FILTER=<ID={id},Description=\"{description}\">")?;
@@ -578,7 +643,7 @@ fn write_header(
     Ok(())
 }
 
-/// Call SNVs and write a plain VCFv4.5. `targets` and `primers` are BED3 files
+/// Call SNVs and optional short indels and write a plain VCFv4.5. `targets` and `primers` are BED3 files
 /// with zero-based half-open coordinates. Primers mask all listed positions.
 /// The BAM must be coordinate sorted and indexed. No genotype is inferred.
 pub fn call_to_vcf(
@@ -601,6 +666,12 @@ pub fn call_to_vcf(
         || cfg.min_alt_count == 0
         || cfg.max_depth < 2
         || cfg.max_depth > u32::MAX as usize
+        || cfg.threads == 0
+        || cfg.threads > 256
+        || cfg.chunk_size == 0
+        || cfg.max_indel_len == 0
+        || cfg.max_indel_len > 1_000
+        || cfg.max_indel_shift > 1_000_000
     {
         bail!("invalid alpha, strand-alpha, depth, alternate-count, or max-depth setting");
     }
@@ -638,7 +709,7 @@ pub fn call_to_vcf(
         .callable_reference_bases
         .checked_mul(3)
         .ok_or_else(|| anyhow!("too many tests"))?;
-    let mut bam = bam::IndexedReader::from_path(bam_path)
+    let bam = bam::IndexedReader::from_path(bam_path)
         .with_context(|| format!("opening indexed BAM {}", bam_path.display()))?;
     let header = bam.header().to_owned();
     let header_text = String::from_utf8_lossy(header.as_bytes());
@@ -661,202 +732,91 @@ pub fn call_to_vcf(
         File::create(output_path).with_context(|| format!("creating {}", output_path.display()))?,
     );
     write_header(&mut out, &order, &reference, ntests, sample, cfg)?;
+    let mut chunks = Vec::new();
     for id in &order {
         let Some(tid) = header.tid(id.as_bytes()) else {
             continue;
         };
         let seq = &reference[id];
-        let reference_c = CString::new(seq.as_slice()).context("NUL byte in reference")?;
-        bam.fetch((tid, 0, seq.len() as i64))
-            .with_context(|| format!("fetching {id}"))?;
-        let mut pileups = bam.pileup();
-        pileups.set_max_depth(cfg.max_depth as u32);
-        let mut cache = AlignmentCache::default();
-        for pileup in pileups {
-            let pileup = pileup.with_context(|| format!("reading pileup for {id}"))?;
-            let pos = pileup.pos() as u64;
-            if pos as usize >= seq.len() {
-                bail!("BAM pileup outside FASTA contig {id}");
-            }
-            if pileup.depth() as usize >= cfg.max_depth {
-                bail!(
-                    "pileup at {id}:{} reached --max-depth {}; refusing possible truncation",
-                    pos + 1,
-                    cfg.max_depth
-                );
-            }
-            cache.expire(pos);
-            let ref_base = seq[pos as usize];
-            if !is_acgt(ref_base)
-                || targets.as_ref().is_some_and(|x| !x.contains(id, pos))
-                || primers.contains(id, pos)
-            {
-                continue;
-            }
-            summary.visited_sites += 1;
-            let mut molecules: HashMap<MoleculeKey, Observation> = HashMap::new();
-            let mut conflicts: HashSet<MoleculeKey> = HashSet::new();
-            for aln in pileup.alignments() {
-                let Some(qpos) = aln.qpos() else {
-                    continue;
-                };
-                let rec = aln.record();
-                if rec.is_unmapped()
-                    || rec.is_secondary()
-                    || rec.is_supplementary()
-                    || rec.is_quality_check_failed()
-                    || (cfg.exclude_duplicates && rec.is_duplicate())
-                {
-                    summary.filtered_alignments += 1;
-                    continue;
-                }
-                if rec.mapq() == 255 {
-                    summary.missing_mapping_qualities += 1;
-                    summary.skipped_quality_observations += 1;
-                    continue;
-                }
-                if rec.mapq() < cfg.min_mapq {
-                    summary.low_mapping_qualities += 1;
-                    summary.skipped_quality_observations += 1;
-                    continue;
-                }
-                let read_seq = rec.seq().as_bytes();
-                let qualities = rec.qual();
-                if qpos >= read_seq.len() || qpos >= qualities.len() {
-                    bail!("malformed CIGAR/query length at {id}:{}", pos + 1);
-                }
-                let base = read_seq[qpos].to_ascii_uppercase();
-                let bq = qualities[qpos];
-                if !is_acgt(base) {
-                    summary.ambiguous_read_bases += 1;
-                    continue;
-                }
-                if bq == 255 {
-                    summary.missing_base_qualities += 1;
-                    summary.skipped_quality_observations += 1;
-                    continue;
-                }
-                if bq < cfg.min_baseq {
-                    summary.low_base_qualities += 1;
-                    summary.skipped_quality_observations += 1;
-                    continue;
-                }
-                let Some(alignment_error) =
-                    cache.error(&rec, qpos, &reference_c, seq.len(), cfg.alignment_mode)?
-                else {
-                    summary.missing_alignment_qualities += 1;
-                    summary.skipped_quality_observations += 1;
-                    continue;
-                };
-                let molecule = MoleculeKey {
-                    qname: rec.qname().to_vec(),
-                    read_group: match rec.aux(b"RG") {
-                        Ok(Aux::String(group)) => Some(group.as_bytes().to_vec()),
-                        _ => None,
-                    },
-                    unpaired_start: if rec.is_paired() {
-                        None
-                    } else {
-                        Some(rec.pos())
-                    },
-                };
-                if conflicts.contains(&molecule) {
-                    continue;
-                }
-                let observation = Observation {
-                    base,
-                    bq,
-                    mq: rec.mapq(),
-                    alignment_error,
-                    reverse: rec.is_reverse(),
-                };
-                if let Some(existing) = molecules.get_mut(&molecule) {
-                    if existing.base != observation.base {
-                        molecules.remove(&molecule);
-                        conflicts.insert(molecule);
-                        summary.discordant_overlaps += 1;
-                    } else if observation.error_probability() < existing.error_probability() {
-                        *existing = observation;
-                    }
-                } else {
-                    molecules.insert(molecule, observation);
-                }
-            }
-            if molecules.is_empty() {
-                continue;
-            }
-            let observations: Vec<_> = molecules.into_values().collect();
-            let depth = observations.len();
-            summary.usable_observations += depth as u64;
-            let probs: Vec<f64> = observations
-                .iter()
-                .map(Observation::error_probability)
-                .collect();
-            let ref_observations: Vec<_> =
-                observations.iter().filter(|o| o.base == ref_base).collect();
-            let ref_fw = ref_observations.iter().filter(|o| !o.reverse).count();
-            let ref_rv = ref_observations.len() - ref_fw;
-            // Each ALT gets its own biallelic record so a low-support noise
-            // allele cannot filter a valid allele at the same position.
-            // OD keeps total DP explicit when other alleles are present.
-            for alt in [b'A', b'C', b'G', b'T']
-                .into_iter()
-                .filter(|&a| a != ref_base)
-            {
-                let support: Vec<_> = observations.iter().filter(|o| o.base == alt).collect();
-                if support.is_empty() {
-                    continue;
-                }
-                summary.candidate_alleles += 1;
-                let count = support.len();
-                let forward = support.iter().filter(|o| !o.reverse).count();
-                let reverse = count - forward;
-                let (p, method) = candidate_test(&probs, count);
-                let corrected = (p * ntests as f64).min(1.0);
-                let strand_p = stats::fisher_two_sided(ref_fw, ref_rv, forward, reverse);
-                let mut filters = Vec::new();
-                if depth < cfg.min_depth {
-                    filters.push("LOW_DEPTH");
-                }
-                if count < cfg.min_alt_count {
-                    filters.push("LOW_ALT");
-                }
-                if method == "CHERNOFF_UPPER" && corrected > cfg.alpha {
-                    filters.push("STAT_UNRESOLVED");
-                } else if corrected > cfg.alpha {
-                    filters.push("ERROR_TEST");
-                }
-                if strand_p < cfg.strand_alpha {
-                    filters.push("STRAND_BIAS");
-                }
-                if filters.is_empty() {
-                    summary.pass_alleles += 1;
-                }
-                let avg = |f: fn(&Observation) -> f64| {
-                    support.iter().map(|o| f(o)).sum::<f64>() / count as f64
-                };
-                filters.sort_unstable();
-                let filter = if filters.is_empty() {
-                    "PASS".to_owned()
-                } else {
-                    filters.join(";")
-                };
-                let other_depth = depth - ref_observations.len() - count;
-                let allele_fraction = format!("{:.8e}", count as f64 / depth as f64);
-                let info = format!(
-                    "DP={depth};AD={},{};OD={other_depth};AF={allele_fraction};PERR={:.8e};PCORR={:.8e};PMETHOD={method};SBP={:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};AS_FILTER={}",
-                    ref_observations.len(), count, p, corrected, strand_p,
-                    avg(|o| o.bq as f64), avg(|o| o.mq as f64),
-                    avg(Observation::alignment_phred),
-                    if filter == "PASS" { "PASS".to_owned() } else { filter.replace(';', "&") }
-                );
-                writeln!(
-                    out,
-                    "{id}\t{}\t.\t{}\t{}\t.\t{filter}\t{info}\tDP:AD:OD:AF\t{depth}:{},{}:{other_depth}:{allele_fraction}",
-                    pos + 1, ref_base as char, alt as char, ref_observations.len(), count
-                )?;
-            }
+        for start in (0..seq.len()).step_by(cfg.chunk_size) {
+            chunks.push(Chunk {
+                id,
+                seq,
+                tid,
+                start: start as u64,
+                end: start.saturating_add(cfg.chunk_size).min(seq.len()) as u64,
+            });
         }
+    }
+    let workers = cfg.threads.min(chunks.len());
+    let window = workers.saturating_mul(2);
+    let processing = std::thread::scope(|scope| -> Result<()> {
+        let (job_tx, job_rx) = mpsc::channel::<usize>();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let (result_tx, result_rx) =
+            mpsc::sync_channel::<(usize, Result<(Vec<u8>, CallSummary)>)>(window.max(1));
+        for _ in 0..workers {
+            let rx = Arc::clone(&job_rx);
+            let tx = result_tx.clone();
+            let chunks = &chunks;
+            let targets = targets.as_ref();
+            let primers = &primers;
+            scope.spawn(move || {
+                let mut reader = match bam::IndexedReader::from_path(bam_path) {
+                    Ok(reader) => reader,
+                    Err(e) => {
+                        let _ = tx.send((0, Err(anyhow!("opening worker BAM: {e}"))));
+                        return;
+                    }
+                };
+                loop {
+                    let job = rx.lock().expect("job receiver mutex").recv();
+                    let Ok(index) = job else {
+                        break;
+                    };
+                    let result =
+                        process_chunk(&mut reader, chunks[index], targets, primers, cfg, ntests);
+                    let failed = result.is_err();
+                    if tx.send((index, result)).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(result_tx);
+        let result = (|| -> Result<()> {
+            let mut enqueued = 0;
+            while enqueued < window.min(chunks.len()) {
+                job_tx.send(enqueued).context("dispatching BAM chunk")?;
+                enqueued += 1;
+            }
+            let mut pending: BTreeMap<usize, (Vec<u8>, CallSummary)> = BTreeMap::new();
+            let mut next = 0;
+            while next < chunks.len() {
+                let (index, result) = result_rx
+                    .recv()
+                    .context("BAM worker stopped unexpectedly")?;
+                pending.insert(index, result?);
+                while let Some((records, chunk_summary)) = pending.remove(&next) {
+                    out.write_all(&records)?;
+                    summary.absorb(&chunk_summary);
+                    next += 1;
+                    if enqueued < chunks.len() {
+                        job_tx.send(enqueued).context("dispatching BAM chunk")?;
+                        enqueued += 1;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        drop(job_tx);
+        drop(result_rx);
+        result
+    });
+    if let Err(error) = processing {
+        drop(out);
+        let _ = std::fs::remove_file(output_path);
+        return Err(error);
     }
     out.flush()?;
     if cfg.alignment_mode == AlignmentMode::LofreqLb
@@ -867,5 +827,597 @@ pub fn call_to_vcf(
         let _ = std::fs::remove_file(output_path);
         bail!("no usable lb alignment qualities found; run lofreq alnqual on the BAM or use --alignment-mode htslib");
     }
+    if cfg.call_indels
+        && summary.indel_usable_observations == 0
+        && summary.missing_indel_qualities > 0
+    {
+        drop(out);
+        let _ = std::fs::remove_file(output_path);
+        bail!("no usable BI/BD indel qualities found; run lofreq indelqual, then lofreq alnqual, or omit --call-indels");
+    }
     Ok(summary)
+}
+
+#[derive(Clone, Copy)]
+struct Chunk<'a> {
+    id: &'a str,
+    seq: &'a [u8],
+    tid: u32,
+    start: u64,
+    end: u64,
+}
+
+fn process_chunk(
+    bam: &mut bam::IndexedReader,
+    chunk: Chunk<'_>,
+    targets: Option<&Intervals>,
+    primers: &Intervals,
+    cfg: &CallerConfig,
+    ntests: u64,
+) -> Result<(Vec<u8>, CallSummary)> {
+    let Chunk { id, seq, tid, .. } = chunk;
+    let reference_c = CString::new(seq).context("NUL byte in reference")?;
+    let fetch_end = if cfg.call_indels {
+        chunk
+            .end
+            .saturating_add(cfg.max_indel_shift as u64 + 1)
+            .min(seq.len() as u64)
+    } else {
+        chunk.end
+    };
+    bam.fetch((tid, chunk.start as i64, fetch_end as i64))
+        .with_context(|| format!("fetching {id}:{}-{}", chunk.start, chunk.end))?;
+    let mut pileups = bam.pileup();
+    pileups.set_max_depth(cfg.max_depth as u32);
+    let mut cache = AlignmentCache::default();
+    let mut summary = CallSummary::default();
+    let mut out = Vec::new();
+    let mut records: Vec<(u64, String, String, String)> = Vec::new();
+    let mut indel_candidates = Vec::new();
+    for pileup in pileups {
+        let pileup = pileup.with_context(|| format!("reading pileup for {id}"))?;
+        let pos = pileup.pos() as u64;
+        if pos < chunk.start || pos >= fetch_end {
+            continue;
+        }
+        if pos as usize >= seq.len() {
+            bail!("BAM pileup outside FASTA contig {id}");
+        }
+        if pileup.depth() as usize >= cfg.max_depth {
+            bail!(
+                "pileup at {id}:{} reached --max-depth {}; refusing possible truncation",
+                pos + 1,
+                cfg.max_depth
+            );
+        }
+        cache.expire(pos);
+        let ref_base = seq[pos as usize];
+        if cfg.call_indels && is_acgt(ref_base) {
+            indel_candidates.extend(process_indel_site(
+                &pileup,
+                chunk,
+                targets,
+                primers,
+                cfg,
+                ntests,
+                &mut summary,
+            )?);
+        }
+        if pos >= chunk.end {
+            continue;
+        }
+        if !is_acgt(ref_base)
+            || targets.is_some_and(|x| !x.contains(id, pos))
+            || primers.contains(id, pos)
+        {
+            continue;
+        }
+        summary.visited_sites += 1;
+        let mut molecules: HashMap<MoleculeKey, Observation> = HashMap::new();
+        let mut conflicts: HashSet<MoleculeKey> = HashSet::new();
+        for aln in pileup.alignments() {
+            let Some(qpos) = aln.qpos() else {
+                continue;
+            };
+            let rec = aln.record();
+            if rec.is_unmapped()
+                || rec.is_secondary()
+                || rec.is_supplementary()
+                || rec.is_quality_check_failed()
+                || (cfg.exclude_duplicates && rec.is_duplicate())
+            {
+                summary.filtered_alignments += 1;
+                continue;
+            }
+            if rec.mapq() == 255 {
+                summary.missing_mapping_qualities += 1;
+                summary.skipped_quality_observations += 1;
+                continue;
+            }
+            if rec.mapq() < cfg.min_mapq {
+                summary.low_mapping_qualities += 1;
+                summary.skipped_quality_observations += 1;
+                continue;
+            }
+            let read_seq = rec.seq().as_bytes();
+            let qualities = rec.qual();
+            if qpos >= read_seq.len() || qpos >= qualities.len() {
+                bail!("malformed CIGAR/query length at {id}:{}", pos + 1);
+            }
+            let base = read_seq[qpos].to_ascii_uppercase();
+            let bq = qualities[qpos];
+            if !is_acgt(base) {
+                summary.ambiguous_read_bases += 1;
+                continue;
+            }
+            if bq == 255 {
+                summary.missing_base_qualities += 1;
+                summary.skipped_quality_observations += 1;
+                continue;
+            }
+            if bq < cfg.min_baseq {
+                summary.low_base_qualities += 1;
+                summary.skipped_quality_observations += 1;
+                continue;
+            }
+            let Some(alignment_error) =
+                cache.error(&rec, qpos, &reference_c, seq.len(), cfg.alignment_mode)?
+            else {
+                summary.missing_alignment_qualities += 1;
+                summary.skipped_quality_observations += 1;
+                continue;
+            };
+            let molecule = MoleculeKey {
+                qname: rec.qname().to_vec(),
+                read_group: match rec.aux(b"RG") {
+                    Ok(Aux::String(group)) => Some(group.as_bytes().to_vec()),
+                    _ => None,
+                },
+                unpaired_start: if rec.is_paired() {
+                    None
+                } else {
+                    Some(rec.pos())
+                },
+            };
+            if conflicts.contains(&molecule) {
+                continue;
+            }
+            let observation = Observation {
+                base,
+                bq,
+                mq: rec.mapq(),
+                alignment_error,
+                reverse: rec.is_reverse(),
+            };
+            if let Some(existing) = molecules.get_mut(&molecule) {
+                if existing.base != observation.base {
+                    molecules.remove(&molecule);
+                    conflicts.insert(molecule);
+                    summary.discordant_overlaps += 1;
+                } else if observation.error_probability() < existing.error_probability() {
+                    *existing = observation;
+                }
+            } else {
+                molecules.insert(molecule, observation);
+            }
+        }
+        if molecules.is_empty() {
+            continue;
+        }
+        let observations: Vec<_> = molecules.into_values().collect();
+        let depth = observations.len();
+        summary.usable_observations += depth as u64;
+        let probs: Vec<f64> = observations
+            .iter()
+            .map(Observation::error_probability)
+            .collect();
+        let ref_observations: Vec<_> = observations.iter().filter(|o| o.base == ref_base).collect();
+        let ref_fw = ref_observations.iter().filter(|o| !o.reverse).count();
+        let ref_rv = ref_observations.len() - ref_fw;
+        // Each ALT gets its own biallelic record so a low-support noise
+        // allele cannot filter a valid allele at the same position.
+        // OD keeps total DP explicit when other alleles are present.
+        for alt in [b'A', b'C', b'G', b'T']
+            .into_iter()
+            .filter(|&a| a != ref_base)
+        {
+            let support: Vec<_> = observations.iter().filter(|o| o.base == alt).collect();
+            if support.is_empty() {
+                continue;
+            }
+            summary.candidate_alleles += 1;
+            let count = support.len();
+            let forward = support.iter().filter(|o| !o.reverse).count();
+            let reverse = count - forward;
+            let (p, method) = candidate_test(&probs, count);
+            let corrected = (p * ntests as f64).min(1.0);
+            let strand_p = stats::fisher_two_sided(ref_fw, ref_rv, forward, reverse);
+            let mut filters = Vec::new();
+            if depth < cfg.min_depth {
+                filters.push("LOW_DEPTH");
+            }
+            if count < cfg.min_alt_count {
+                filters.push("LOW_ALT");
+            }
+            if method == "CHERNOFF_UPPER" && corrected > cfg.alpha {
+                filters.push("STAT_UNRESOLVED");
+            } else if corrected > cfg.alpha {
+                filters.push("ERROR_TEST");
+            }
+            if strand_p < cfg.strand_alpha {
+                filters.push("STRAND_BIAS");
+            }
+            if filters.is_empty() {
+                summary.pass_alleles += 1;
+            }
+            let avg = |f: fn(&Observation) -> f64| {
+                support.iter().map(|o| f(o)).sum::<f64>() / count as f64
+            };
+            filters.sort_unstable();
+            let filter = if filters.is_empty() {
+                "PASS".to_owned()
+            } else {
+                filters.join(";")
+            };
+            let other_depth = depth - ref_observations.len() - count;
+            let allele_fraction = format!("{:.8e}", count as f64 / depth as f64);
+            let info = format!(
+                    "DP={depth};AD={},{};OD={other_depth};AF={allele_fraction};PERR={:.8e};PCORR={:.8e};PMETHOD={method};SBP={:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};AS_FILTER={}",
+                    ref_observations.len(), count, p, corrected, strand_p,
+                    avg(|o| o.bq as f64), avg(|o| o.mq as f64),
+                    avg(Observation::alignment_phred),
+                    if filter == "PASS" { "PASS".to_owned() } else { filter.replace(';', "&") }
+                );
+            records.push((
+                pos + 1,
+                (ref_base as char).to_string(),
+                (alt as char).to_string(),
+                format!("{id}\t{}\t.\t{}\t{}\t.\t{filter}\t{info}\tDP:AD:OD:AF\t{depth}:{},{}:{other_depth}:{allele_fraction}",
+                    pos + 1, ref_base as char, alt as char, ref_observations.len(), count),
+            ));
+        }
+    }
+    let mut by_allele: BTreeMap<(u64, String, String), IndelCandidate> = BTreeMap::new();
+    for candidate in indel_candidates {
+        let key = (
+            candidate.pos,
+            candidate.reference.clone(),
+            candidate.alternate.clone(),
+        );
+        match by_allele.entry(key) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(candidate);
+            }
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                let old = o.get_mut();
+                if old.raw_pos != candidate.raw_pos {
+                    if candidate.count > old.count {
+                        let mut replacement = candidate;
+                        replacement.filters.push("ALIGNMENT_AMBIGUITY");
+                        *old = replacement;
+                    } else {
+                        old.filters.push("ALIGNMENT_AMBIGUITY");
+                    }
+                }
+            }
+        }
+    }
+    for (_, mut candidate) in by_allele {
+        summary.indel_candidate_alleles += 1;
+        candidate.filters.sort_unstable();
+        candidate.filters.dedup();
+        if candidate.filters.contains(&"ALIGNMENT_AMBIGUITY") {
+            summary.ambiguous_indel_alleles += 1;
+        }
+        if candidate.filters.is_empty() {
+            summary.indel_pass_alleles += 1;
+        }
+        records.push(candidate.render(id));
+    }
+    records.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+    for (_, _, _, line) in records {
+        writeln!(out, "{line}")?;
+    }
+    Ok((out, summary))
+}
+
+#[derive(Clone)]
+struct IndelMolecule {
+    event: Option<indel::Event>,
+    insertion_error: f64,
+    deletion_error: f64,
+    event_observation: Option<indel::Observation>,
+    reverse: bool,
+}
+
+struct IndelCandidate {
+    pos: u64,
+    reference: String,
+    alternate: String,
+    raw_pos: u64,
+    kind: &'static str,
+    depth: usize,
+    ref_depth: usize,
+    count: usize,
+    other_depth: usize,
+    forward: usize,
+    reverse: usize,
+    p: f64,
+    corrected: f64,
+    method: &'static str,
+    strand_p: f64,
+    mean_indel_q: f64,
+    mean_alignment_q: f64,
+    mean_mapping_q: f64,
+    filters: Vec<&'static str>,
+}
+
+impl IndelCandidate {
+    fn render(&self, id: &str) -> (u64, String, String, String) {
+        let filter = if self.filters.is_empty() {
+            "PASS".to_owned()
+        } else {
+            self.filters.join(";")
+        };
+        let af = format!("{:.8e}", self.count as f64 / self.depth as f64);
+        let info = format!(
+            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};MIQ={:.2};MIAQ={:.2};RAWPOS={};VARIANT_TYPE={};AS_FILTER={}",
+            self.depth, self.ref_depth, self.count, self.other_depth,
+            self.p, self.corrected, self.method, self.strand_p,
+            self.forward, self.reverse, self.mean_mapping_q,
+            self.mean_indel_q, self.mean_alignment_q, self.raw_pos, self.kind,
+            if filter == "PASS" { "PASS".to_owned() } else { filter.replace(';', "&") }
+        );
+        let line = format!(
+            "{id}\t{}\t.\t{}\t{}\t.\t{filter}\t{info}\tDP:AD:OD:AF\t{}:{},{}:{}:{af}",
+            self.pos,
+            self.reference,
+            self.alternate,
+            self.depth,
+            self.ref_depth,
+            self.count,
+            self.other_depth,
+        );
+        (
+            self.pos,
+            self.reference.clone(),
+            self.alternate.clone(),
+            line,
+        )
+    }
+}
+
+fn process_indel_site(
+    pileup: &Pileup,
+    chunk: Chunk<'_>,
+    targets: Option<&Intervals>,
+    primers: &Intervals,
+    cfg: &CallerConfig,
+    snv_tests: u64,
+    summary: &mut CallSummary,
+) -> Result<Vec<IndelCandidate>> {
+    let pos = pileup.pos() as u64;
+    let mut molecules: HashMap<MoleculeKey, IndelMolecule> = HashMap::new();
+    let mut conflicts: HashSet<MoleculeKey> = HashSet::new();
+    let mut incomplete = false;
+    for aln in pileup.alignments() {
+        let Some(qpos) = aln.qpos() else {
+            continue;
+        };
+        let rec = aln.record();
+        if rec.is_unmapped()
+            || rec.is_secondary()
+            || rec.is_supplementary()
+            || rec.is_quality_check_failed()
+            || (cfg.exclude_duplicates && rec.is_duplicate())
+            || rec.mapq() == 255
+            || rec.mapq() < cfg.min_mapq
+        {
+            continue;
+        }
+        let sequence = rec.seq().as_bytes();
+        if !sequence
+            .get(qpos)
+            .is_some_and(|&b| is_acgt(b.to_ascii_uppercase()))
+        {
+            continue;
+        }
+        let (Some((_, insertion_error)), Some((_, deletion_error))) = (
+            indel::baseline_error(&rec, qpos, indel::Kind::Insertion),
+            indel::baseline_error(&rec, qpos, indel::Kind::Deletion),
+        ) else {
+            incomplete = true;
+            if pos < chunk.end {
+                summary.missing_indel_qualities += 1;
+            }
+            continue;
+        };
+        let signed = match aln.indel() {
+            Indel::None => 0,
+            Indel::Ins(n) => n as i32,
+            Indel::Del(n) => -(n as i32),
+        };
+        if signed.unsigned_abs() as usize > cfg.max_indel_len {
+            incomplete = true;
+            if pos < chunk.end {
+                summary.skipped_long_indels += 1;
+            }
+            continue;
+        }
+        let event_observation = if signed == 0 {
+            None
+        } else {
+            match indel::observe_alignment(&rec, chunk.seq, pos as usize, qpos, signed) {
+                Some(o) => Some(o),
+                None => {
+                    incomplete = true;
+                    if pos < chunk.end {
+                        summary.missing_indel_alignment_qualities += 1;
+                    }
+                    continue;
+                }
+            }
+        };
+        let event = event_observation.as_ref().and_then(|o| o.event.clone());
+        let molecule = MoleculeKey {
+            qname: rec.qname().to_vec(),
+            read_group: match rec.aux(b"RG") {
+                Ok(Aux::String(group)) => Some(group.as_bytes().to_vec()),
+                _ => None,
+            },
+            unpaired_start: if rec.is_paired() {
+                None
+            } else {
+                Some(rec.pos())
+            },
+        };
+        if conflicts.contains(&molecule) {
+            continue;
+        }
+        let candidate = IndelMolecule {
+            event,
+            insertion_error: if signed > 0 {
+                event_observation.as_ref().unwrap().error_probability
+            } else {
+                insertion_error
+            },
+            deletion_error: if signed < 0 {
+                event_observation.as_ref().unwrap().error_probability
+            } else {
+                deletion_error
+            },
+            event_observation,
+            reverse: rec.is_reverse(),
+        };
+        if let Some(old) = molecules.get_mut(&molecule) {
+            if old.event != candidate.event {
+                molecules.remove(&molecule);
+                conflicts.insert(molecule);
+                incomplete = true;
+            } else if candidate.insertion_error + candidate.deletion_error
+                < old.insertion_error + old.deletion_error
+            {
+                *old = candidate;
+            }
+        } else {
+            molecules.insert(molecule, candidate);
+        }
+    }
+    if molecules.is_empty() {
+        return Ok(Vec::new());
+    }
+    if pos < chunk.end {
+        summary.indel_usable_observations += molecules.len() as u64;
+    }
+    let observations: Vec<_> = molecules.into_values().collect();
+    let depth = observations.len();
+    let ref_depth = observations.iter().filter(|o| o.event.is_none()).count();
+    let mut events: BTreeMap<indel::Event, Vec<&IndelMolecule>> = BTreeMap::new();
+    for observation in &observations {
+        if let Some(event) = &observation.event {
+            events.entry(event.clone()).or_default().push(observation);
+        }
+    }
+    let mut output = Vec::new();
+    for (event, support) in events {
+        let Some(vcf) = indel::normalize(&event, chunk.seq) else {
+            continue;
+        };
+        let shift = event.start.saturating_sub(vcf.normalized_start);
+        if shift > cfg.max_indel_shift {
+            bail!("indel at {}:{} left-shifts {} bases, beyond --max-indel-shift {}; increase the limit", chunk.id, pos + 1, shift, cfg.max_indel_shift);
+        }
+        let output_pos0 = vcf.pos as u64 - 1;
+        if output_pos0 < chunk.start || output_pos0 >= chunk.end {
+            continue;
+        }
+        let ref_end = output_pos0 as usize + vcf.reference.len();
+        if ref_end > chunk.seq.len()
+            || !(output_pos0 as usize..ref_end).all(|p| {
+                is_acgt(chunk.seq[p])
+                    && targets.is_none_or(|t| t.contains(chunk.id, p as u64))
+                    && !primers.contains(chunk.id, p as u64)
+            })
+        {
+            continue;
+        }
+        let count = support.len();
+        let forward = support.iter().filter(|o| !o.reverse).count();
+        let reverse = count - forward;
+        let (other_fw, other_rv) = observations
+            .iter()
+            .filter(|o| o.event.as_ref() != Some(&event))
+            .fold((0, 0), |(fw, rv), o| {
+                if o.reverse {
+                    (fw, rv + 1)
+                } else {
+                    (fw + 1, rv)
+                }
+            });
+        let strand_p = stats::fisher_two_sided(other_fw, other_rv, forward, reverse);
+        let insertion = event.deleted.is_empty();
+        let probs: Vec<f64> = observations
+            .iter()
+            .map(|o| {
+                if insertion {
+                    o.insertion_error
+                } else {
+                    o.deletion_error
+                }
+            })
+            .collect();
+        let (p, method) = candidate_test(&probs, count);
+        // The event-type null bounds selection of any insertion/deletion allele
+        // at this anchor: an allele count cannot exceed the count of any event.
+        let corrected = (p * ((snv_tests / 3) * 2) as f64).min(1.0);
+        let mut filters = Vec::new();
+        if depth < cfg.min_depth {
+            filters.push("LOW_DEPTH");
+        }
+        if count < cfg.min_alt_count {
+            filters.push("LOW_ALT");
+        }
+        if method == "CHERNOFF_UPPER" && corrected > cfg.alpha {
+            filters.push("STAT_UNRESOLVED");
+        } else if corrected > cfg.alpha {
+            filters.push("ERROR_TEST");
+        }
+        if strand_p < cfg.strand_alpha {
+            filters.push("STRAND_BIAS");
+        }
+        if incomplete {
+            filters.push("INDEL_QUALITY_INCOMPLETE");
+        }
+        let avg = |f: fn(&indel::Observation) -> f64| {
+            support
+                .iter()
+                .map(|o| f(o.event_observation.as_ref().unwrap()))
+                .sum::<f64>()
+                / count as f64
+        };
+        let reference = String::from_utf8(vcf.reference).context("non-ASCII indel REF")?;
+        let alternate = String::from_utf8(vcf.alternate).context("non-ASCII indel ALT")?;
+        output.push(IndelCandidate {
+            pos: output_pos0 + 1,
+            reference,
+            alternate,
+            raw_pos: pos + 1,
+            kind: if insertion { "INS" } else { "DEL" },
+            depth,
+            ref_depth,
+            count,
+            other_depth: depth - ref_depth - count,
+            forward,
+            reverse,
+            p,
+            corrected,
+            method,
+            strand_p,
+            mean_indel_q: avg(|o| o.indel_quality as f64),
+            mean_alignment_q: avg(|o| o.alignment_quality as f64),
+            mean_mapping_q: avg(|o| o.mapping_quality as f64),
+            filters,
+        });
+    }
+    Ok(output)
 }

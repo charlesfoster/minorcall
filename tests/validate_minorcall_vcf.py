@@ -36,15 +36,19 @@ def validate(path, reference):
     if not lines or lines[0] != "##fileformat=VCFv4.5":
         raise ValueError("missing first-line VCFv4.5 declaration")
     ntests = None
+    indel_tests = None
     settings = {}
     contigs = {}
     declarations = {}
     header = None
     records = 0
+    seen_indel = False
     previous = None
     for line in lines[1:]:
         if line.startswith("##minorcall_bonferroni_tests="):
             ntests = int(line.split("=", 1)[1])
+        elif line.startswith("##minorcall_indel_bonferroni_tests="):
+            indel_tests = int(line.split("=", 1)[1])
         elif line.startswith("##minorcall_"):
             key, value = line[2:].split("=", 1)
             settings[key] = value
@@ -81,11 +85,18 @@ def validate(path, reference):
                 raise ValueError("contig missing or wrong length")
             if pos < 1 or fasta[chrom][pos - 1:pos - 1 + len(ref)] != ref:
                 raise ValueError("REF does not match FASTA")
-            if len(ref) != 1 or ref not in "ACGT" or qual != ".":
-                raise ValueError("SNV representation or QUAL invalid")
+            if not ref or any(b not in "ACGT" for b in ref) or qual != ".":
+                raise ValueError("REF representation or QUAL invalid")
             alts = alt_text.split(",")
-            if not alts or len(alts) != len(set(alts)) or any(len(a) != 1 or a not in "ACGT" or a == ref for a in alts):
+            if not alts or len(alts) != len(set(alts)) or any(not a or any(b not in "ACGT" for b in a) or a == ref for a in alts):
                 raise ValueError("invalid ALT list")
+            indel_record = any(len(a) != len(ref) for a in alts)
+            if indel_record:
+                seen_indel = True
+                if indel_tests is None or len(alts) != 1 or not (ref[0] == alts[0][0] or (pos == 1 and ref[-1] == alts[0][-1])):
+                    raise ValueError("indel lacks valid padding or test count")
+            elif len(ref) != 1 or any(len(a) != 1 for a in alts):
+                raise ValueError("non-SNV substitution is unsupported")
             if previous and (list(fasta).index(chrom), pos) < previous:
                 raise ValueError("records out of order")
             previous = (list(fasta).index(chrom), pos)
@@ -93,9 +104,20 @@ def validate(path, reference):
             for key in info:
                 if ("INFO", key) not in declarations:
                     raise ValueError(f"undeclared INFO {key}")
-            for key in ["AF", "PERR", "PCORR", "PMETHOD", "SBP", "SAF", "SAR", "MBQ", "MMQ", "MAQ", "AS_FILTER"]:
+            allele_fields = ["AF", "PERR", "PCORR", "PMETHOD", "SBP", "SAF", "SAR", "MMQ", "AS_FILTER"]
+            allele_fields += ["MIQ", "MIAQ"] if indel_record else ["MBQ", "MAQ"]
+            for key in allele_fields:
                 if len(info[key]) != len(alts):
                     raise ValueError(f"wrong {key} Number=A cardinality")
+            if indel_record:
+                if len(info.get("RAWPOS", [])) != 1 or len(info.get("VARIANT_TYPE", [])) != 1:
+                    raise ValueError("missing indel provenance")
+                raw_pos = int(info["RAWPOS"][0])
+                if raw_pos < pos or raw_pos > len(fasta[chrom]):
+                    raise ValueError("invalid raw indel anchor")
+                expected_type = "INS" if len(alts[0]) > len(ref) else "DEL"
+                if info["VARIANT_TYPE"] != [expected_type]:
+                    raise ValueError("indel type conflicts with alleles")
             if len(info["AD"]) != len(alts) + 1:
                 raise ValueError("wrong AD Number=R cardinality")
             depth = int(info["DP"][0])
@@ -115,7 +137,8 @@ def validate(path, reference):
                     raise ValueError("AF conflicts with AD/DP")
                 if not (0 < p <= 1 and 0 <= corrected <= 1 and 0 <= sbp <= 1):
                     raise ValueError("p-value outside probability range")
-                if not math.isclose(corrected, min(1.0, p * ntests), rel_tol=2e-6, abs_tol=1e-300):
+                family_tests = indel_tests if indel_record else ntests
+                if not math.isclose(corrected, min(1.0, p * family_tests), rel_tol=2e-6, abs_tol=1e-300):
                     raise ValueError("PCORR conflicts with PERR and test count")
                 allele_filters = info["AS_FILTER"][i].split("&")
                 if allele_filters != ["PASS"]:
@@ -136,7 +159,8 @@ def validate(path, reference):
                     expected.add("STAT_UNRESOLVED" if info["PMETHOD"][0] == "CHERNOFF_UPPER" else "ERROR_TEST")
                 if float(info["SBP"][0]) < float(settings["minorcall_strand_alpha"]):
                     expected.add("STRAND_BIAS")
-                if expected != site_filters:
+                allowed_extra = {"INDEL_QUALITY_INCOMPLETE", "ALIGNMENT_AMBIGUITY"} if indel_record else set()
+                if expected != site_filters - allowed_extra:
                     raise ValueError("FILTER conflicts with declared thresholds and evidence")
             records += 1
     if header is None or ntests is None:
@@ -154,6 +178,13 @@ def validate(path, reference):
     for key, cardinality in [("DP", "1"), ("AD", "R"), ("OD", "1"), ("AF", "A")]:
         if not re.search(rf"Number={cardinality},Type=", declarations.get(("FORMAT", key), "")):
             raise ValueError(f"wrong FORMAT declaration for {key}")
+    if seen_indel:
+        for key in ["MIQ", "MIAQ"]:
+            if "Number=A,Type=Float" not in declarations.get(("INFO", key), ""):
+                raise ValueError(f"wrong INFO declaration for {key}")
+        for key, number, kind in [("RAWPOS", "1", "Integer"), ("VARIANT_TYPE", "1", "String")]:
+            if f"Number={number},Type={kind}" not in declarations.get(("INFO", key), ""):
+                raise ValueError(f"wrong INFO declaration for {key}")
     return records
 
 

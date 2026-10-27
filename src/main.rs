@@ -46,19 +46,26 @@ struct Cli {
     strand_alpha: f64,
     #[arg(long, default_value_t = 1_000_000)]
     max_depth: usize,
+    /// Independent indexed-BAM workers. Output remains reference ordered.
+    #[arg(long, default_value_t = 1)]
+    threads: usize,
+    /// Reference positions per worker task.
+    #[arg(long, default_value_t = 2_000)]
+    chunk_size: usize,
     #[arg(long, value_enum, default_value = "htslib")]
     alignment_mode: BaqArg,
     #[arg(long)]
     include_duplicates: bool,
     #[arg(long)]
     call_indels: bool,
+    #[arg(long, default_value_t = 50)]
+    max_indel_len: usize,
+    #[arg(long, default_value_t = 1_000)]
+    max_indel_shift: usize,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if cli.call_indels {
-        anyhow::bail!("short-indel calling is not implemented: LoFreq requires BI/BD indel qualities and defensible indel-alignment treatment; run without --call-indels for SNVs");
-    }
     let cfg = CallerConfig {
         min_mapq: cli.min_mapq,
         min_baseq: cli.min_baseq,
@@ -72,6 +79,11 @@ fn main() -> Result<()> {
             BaqArg::LofreqLb => AlignmentMode::LofreqLb,
         },
         exclude_duplicates: !cli.include_duplicates,
+        threads: cli.threads,
+        chunk_size: cli.chunk_size,
+        call_indels: cli.call_indels,
+        max_indel_len: cli.max_indel_len,
+        max_indel_shift: cli.max_indel_shift,
     };
     let summary = call_to_vcf(
         &cli.reference,
@@ -105,20 +117,36 @@ fn main() -> Result<()> {
             "alpha": cfg.alpha,
             "strand_alpha": cfg.strand_alpha,
             "max_depth": cfg.max_depth,
+            "threads": cfg.threads,
+            "chunk_size": cfg.chunk_size,
+            "call_indels": cfg.call_indels,
+            "max_indel_len": cfg.max_indel_len,
+            "max_indel_shift": cfg.max_indel_shift,
             "alignment_mode": match cfg.alignment_mode {
                 AlignmentMode::HtslibBaq => "htslib_extended_BAQ",
                 AlignmentMode::LofreqLb => "lofreq_lb"
             },
             "exclude_duplicates": cfg.exclude_duplicates,
             "bonferroni_tests": summary.callable_reference_bases * 3,
+            "indel_bonferroni_tests": if cfg.call_indels { Some(summary.callable_reference_bases * 2) } else { None },
+            "p_value_floor": 1e-30,
         },
         "summary": summary,
     });
     serde_json::to_writer_pretty(File::create(&audit_path)?, &audit)?;
     eprintln!(
-        "minorcall: {} sites, {} candidate alleles, {} PASS; skipped {} unavailable-quality observations -> {}",
+        "minorcall: {} sites, SNVs {} candidates/{} PASS, indels {} candidates/{} PASS; skipped {} unavailable SNV-quality observations -> {}",
         summary.visited_sites, summary.candidate_alleles, summary.pass_alleles,
+        summary.indel_candidate_alleles, summary.indel_pass_alleles,
         summary.skipped_quality_observations, cli.output.display()
     );
+    if cfg.call_indels
+        && (summary.missing_indel_qualities > 0 || summary.missing_indel_alignment_qualities > 0)
+    {
+        eprintln!(
+            "minorcall: indel evidence excluded at {} missing BI/BD and {} missing ai/ad observations; inspect audit JSON and INDEL_QUALITY_INCOMPLETE filters",
+            summary.missing_indel_qualities, summary.missing_indel_alignment_qualities
+        );
+    }
     Ok(())
 }
