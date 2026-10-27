@@ -2,7 +2,7 @@
 //! counters already kept in [`CallSummary`], so the screen cannot disagree with
 //! the audit JSON. Callers decide where to print and whether to print at all.
 
-use crate::{alignment_quality, CallSummary, ProgressEvent, Stage};
+use crate::{CallSummary, LongIndelPolicy, ProgressEvent, Stage};
 use std::path::Path;
 use std::time::Duration;
 
@@ -85,6 +85,9 @@ impl Style {
         self.dim(self.glyph("·", "|"))
     }
 }
+
+/// Share of eligible molecules above which an uncalled event is a warning.
+const ABSTAINED_NOTICE_SHARE: f64 = 0.01;
 
 /// Thousands-separated integer, e.g. `282,760`.
 pub fn thousands(value: u64) -> String {
@@ -182,6 +185,8 @@ pub struct Report<'a> {
     pub call_indels: bool,
     pub emit_filtered: bool,
     pub max_indel_len: usize,
+    pub max_aligned_event: usize,
+    pub long_indels: LongIndelPolicy,
     /// `None` when the VCF streams to standard output.
     pub output: Option<&'a Path>,
     pub audit: Option<&'a Path>,
@@ -276,14 +281,18 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
         ));
         if a.unsupported_indel_records > 0 {
             prepare.push(format!(
-                "{} {} with an indel longer than {} bp {}: events that long cannot be called",
+                "{} {} {} an indel longer than {} bp (no ai/ad){}",
                 style.warn(),
                 plural(a.unsupported_indel_records, "read", "reads"),
-                alignment_quality::MAX_EVENT,
                 if a.unsupported_indel_records == 1 {
-                    "has no ai/ad"
+                    "has"
                 } else {
-                    "have no ai/ad"
+                    "have"
+                },
+                report.max_aligned_event,
+                match report.long_indels {
+                    LongIndelPolicy::Off => ": those events cannot be called",
+                    _ => ": scored from CIGAR evidence only",
                 }
             ));
         }
@@ -329,7 +338,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             "indels".to_owned(),
             thousands(s.indel_candidate_alleles),
             thousands(s.indel_pass_alleles),
-            count(s.incomplete_indel_alleles),
+            count(s.incomplete_indel_alleles + s.cigar_only_review_alleles),
         ]);
     }
     out.push_str(&table(&rows, style));
@@ -389,6 +398,72 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             ),
             vec!["Excluded from DP/AD/AF; raise the limit to score them.".to_owned()],
         );
+    }
+    if report.call_indels && s.cigar_only_indel_alleles > 0 {
+        let (headline_tail, detail) = match report.long_indels {
+            LongIndelPolicy::Pass => (
+                "and may PASS (--long-indels pass)",
+                "MIAQ is missing for them; the error test ignores alignment uncertainty."
+                    .to_owned(),
+            ),
+            _ => (
+                "and filtered NO_ALIGNMENT_QUALITY",
+                format!(
+                    "{} with no other failing filter. The error test ignores alignment uncertainty.",
+                    thousands(s.cigar_only_review_alleles)
+                ),
+            ),
+        };
+        note(
+            style.warn(),
+            format!(
+                "{} longer than {} bp scored without alignment quality {headline_tail}",
+                plural(s.cigar_only_indel_alleles, "indel allele", "indel alleles"),
+                report.max_aligned_event
+            ),
+            vec![detail],
+        );
+    }
+    if report.call_indels && !s.abstained_indel_events.is_empty() {
+        let share = |e: &crate::AbstainedIndelEvent| {
+            e.molecules as f64 / e.eligible_molecules.max(1) as f64
+        };
+        let material: Vec<_> = s
+            .abstained_indel_events
+            .iter()
+            .filter(|e| e.molecules >= 3 && share(e) >= ABSTAINED_NOTICE_SHARE)
+            .collect();
+        let total = s.abstained_indel_events.len() as u64 + s.abstained_indel_events_omitted;
+        if let Some(largest) = material.iter().max_by(|a, b| share(a).total_cmp(&share(b))) {
+            note(
+                style.warn(),
+                format!(
+                    "{} uncalled because their molecules could not be scored, each >= {:.0}% of eligible depth",
+                    plural(material.len() as u64, "indel event is", "indel events are"),
+                    ABSTAINED_NOTICE_SHARE * 100.0
+                ),
+                vec![format!(
+                    "Largest: {} {} bp at {}:{} ({} of {} molecules, {}). See abstained_indel_events in the audit.",
+                    largest.kind,
+                    largest.length,
+                    largest.contig,
+                    thousands(largest.anchor),
+                    thousands(largest.molecules),
+                    thousands(largest.eligible_molecules),
+                    largest.reason
+                )],
+            );
+        } else {
+            note(
+                style.info(),
+                format!(
+                    "{} seen only in molecules that could not be scored (each < {:.0}% of depth)",
+                    plural(total, "indel event", "indel events"),
+                    ABSTAINED_NOTICE_SHARE * 100.0
+                ),
+                vec!["Listed in abstained_indel_events in the audit.".to_owned()],
+            );
+        }
     }
     if report.call_indels && s.ambiguous_indel_alleles > 0 {
         note(
@@ -504,6 +579,8 @@ mod tests {
             call_indels: true,
             emit_filtered: false,
             max_indel_len: 50,
+            max_aligned_event: 16,
+            long_indels: LongIndelPolicy::Label,
             output: Some(output),
             audit: Some(output),
             elapsed: Duration::from_secs(9),
@@ -531,7 +608,7 @@ mod tests {
         assert!(text.is_ascii(), "{text}");
         for expected in [
             "1,541 ai + 2,315 ad tags across 282,760 reads",
-            "45 reads with an indel longer than 16 bp have no ai/ad",
+            "45 reads have an indel longer than 16 bp (no ai/ad): scored from CIGAR evidence only",
             "29,808 sites visited in 9s",
             "| indels |      1,325 |   60 |      3 |",
             "3 indel alleles flagged INDEL_QUALITY_INCOMPLETE",
@@ -568,7 +645,7 @@ mod tests {
         let with_indels = s.clone();
         assert!(text.contains("1 indel allele flagged"), "{text}");
         assert!(
-            text.contains("1 read with an indel longer than 16 bp has no ai/ad"),
+            text.contains("1 read has an indel longer than 16 bp (no ai/ad)"),
             "{text}"
         );
         assert!(!text.contains("--no-default-filter"), "{text}");

@@ -4,7 +4,8 @@ use minorcall::alignment_prep::{annotate_bam, AlignmentPrepConfig};
 use minorcall::calibration::{calibrate_bam, CalibrationConfig};
 use minorcall::report::{self, Report, Style};
 use minorcall::{
-    call_to_vcf_with_progress, AlignmentMode, CallerConfig, OutputFormat, ProgressEvent, Stage,
+    call_to_vcf_with_progress, AlignmentMode, CallerConfig, LongIndelPolicy, OutputFormat,
+    ProgressEvent, Stage,
 };
 use std::fs::File;
 use std::io::{IsTerminal, Write};
@@ -16,6 +17,17 @@ use std::time::{Duration, Instant};
 enum BaqArg {
     Htslib,
     LofreqLb,
+}
+
+#[derive(Clone, ValueEnum)]
+enum LongIndelArg {
+    /// Exclude indels beyond the ai/ad limit as unscored.
+    Off,
+    /// Score them from CIGAR, BI/BD and MAPQ; every such allele is filtered
+    /// NO_ALIGNMENT_QUALITY.
+    Label,
+    /// As label, but the statistical filters alone decide PASS.
+    Pass,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -164,6 +176,25 @@ struct CallArgs {
         help_heading = "Alignment and indels"
     )]
     max_indel_shift: usize,
+    /// Longest indel scored for ai/ad (experimental above 16, the LoFreq limit;
+    /// longer events are not validated against LoFreq). Must not exceed
+    /// --max-indel-len.
+    #[arg(
+        long,
+        default_value_t = minorcall::alignment_quality::MAX_EVENT,
+        global = true,
+        help_heading = "Alignment and indels"
+    )]
+    max_aligned_event: usize,
+    /// Handling of indels longer than --max-aligned-event, which have no ai/ad.
+    #[arg(
+        long,
+        value_enum,
+        default_value = "label",
+        global = true,
+        help_heading = "Alignment and indels"
+    )]
+    long_indels: LongIndelArg,
     /// Require BI/BD tags and skip automatic calibration when they are absent.
     #[arg(long, global = true, help_heading = "Alignment and indels")]
     require_indelqual: bool,
@@ -232,6 +263,14 @@ struct AlnqualArgs {
     /// Compute ai/ad only; omit base alignment lb.
     #[arg(long, help_heading = "Alignment model")]
     no_base_alignment: bool,
+    /// Longest indel scored for ai/ad (experimental above 16, the LoFreq
+    /// limit). Longer events get Q0 at their anchor.
+    #[arg(
+        long,
+        default_value_t = minorcall::alignment_quality::MAX_EVENT,
+        help_heading = "Alignment model"
+    )]
+    max_aligned_event: usize,
     #[arg(short, long, help_heading = "Output and reporting")]
     quiet: bool,
 }
@@ -275,6 +314,7 @@ fn run_alnqual(args: AlnqualArgs) -> Result<()> {
         &AlignmentPrepConfig {
             redo: args.redo,
             include_lb: !args.no_base_alignment,
+            max_event: args.max_aligned_event,
         },
     )?;
     serde_json::to_writer_pretty(File::create(&audit_path)?, &summary)?;
@@ -374,6 +414,12 @@ fn run_call(args: CallArgs) -> Result<()> {
         call_indels: args.call_indels,
         max_indel_len: args.max_indel_len,
         max_indel_shift: args.max_indel_shift,
+        max_aligned_event: args.max_aligned_event,
+        long_indels: match args.long_indels {
+            LongIndelArg::Off => LongIndelPolicy::Off,
+            LongIndelArg::Label => LongIndelPolicy::Label,
+            LongIndelArg::Pass => LongIndelPolicy::Pass,
+        },
         auto_indelqual: !args.require_indelqual,
         auto_alnqual: !args.require_alnqual,
         emit_filtered: args.no_default_filter,
@@ -472,6 +518,12 @@ fn run_call(args: CallArgs) -> Result<()> {
                 "max_depth": cfg.max_depth, "threads": cfg.threads,
                 "chunk_size": cfg.chunk_size, "call_indels": cfg.call_indels,
                 "max_indel_len": cfg.max_indel_len, "max_indel_shift": cfg.max_indel_shift,
+                "max_aligned_event": cfg.max_aligned_event,
+                "long_indels": match cfg.long_indels {
+                    LongIndelPolicy::Off => "off",
+                    LongIndelPolicy::Label => "label",
+                    LongIndelPolicy::Pass => "pass",
+                },
                 "auto_indelqual": cfg.auto_indelqual,
                 "auto_alnqual": cfg.auto_alnqual,
                 "emit_filtered": cfg.emit_filtered,
@@ -497,6 +549,8 @@ fn run_call(args: CallArgs) -> Result<()> {
                     call_indels: cfg.call_indels,
                     emit_filtered: cfg.emit_filtered,
                     max_indel_len: cfg.max_indel_len,
+                    max_aligned_event: cfg.max_aligned_event,
+                    long_indels: cfg.long_indels,
                     output: (!stdout_output).then_some(output.as_path()),
                     audit: audit_path.as_deref(),
                     elapsed: started.elapsed(),

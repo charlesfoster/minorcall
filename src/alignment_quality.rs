@@ -17,7 +17,9 @@ const EXTEND: f64 = 0.4_f32 as f64;
 const INSERT_EMISSION: f64 = 0.25;
 const MISMATCH_EMISSION: f64 = 0.33333333333;
 const INITIAL_BAND: usize = 7;
-/// Longest CIGAR insertion or deletion for which `ai`/`ad` are generated.
+/// Default longest CIGAR insertion or deletion for which `ai`/`ad` are
+/// generated. Matches the inspected LoFreq implementation; the limit can be
+/// raised per run, but longer events are not validated against LoFreq.
 pub const MAX_EVENT: usize = 16;
 const MAX_PHRED: u8 = 93;
 
@@ -340,17 +342,30 @@ fn window(record: &Record, reference_len: usize) -> Option<Window> {
     (end > start).then_some(Window { start, end, band })
 }
 
+/// Length of the longest CIGAR insertion or deletion on the record.
+pub fn longest_event(record: &Record) -> usize {
+    record
+        .cigar()
+        .iter()
+        .map(|op| match *op {
+            Cigar::Ins(n) | Cigar::Del(n) => n as usize,
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 fn tag_valid(record: &Record, tag: &[u8]) -> bool {
     matches!(record.aux(tag), Ok(Aux::String(s))
         if s.len() == record.seq_len() && s.as_bytes().iter().all(|b| (33..=126).contains(b)))
 }
 
 /// Whether a supported CIGAR event lacks a valid native/LoFreq ai or ad tag.
-pub fn has_missing_event_tags(record: &Record) -> bool {
+pub fn has_missing_event_tags(record: &Record, max_event: usize) -> bool {
     let mut query = 0usize;
     for op in &record.cigar() {
         match *op {
-            Cigar::Ins(n) if n as usize <= MAX_EVENT && query > 0 => {
+            Cigar::Ins(n) if n as usize <= max_event && query > 0 => {
                 if !tag_valid(record, b"ai") {
                     return true;
                 }
@@ -363,7 +378,7 @@ pub fn has_missing_event_tags(record: &Record) -> bool {
             | Cigar::Diff(n) => {
                 query += n as usize;
             }
-            Cigar::Del(n) if n as usize <= MAX_EVENT && query > 0 => {
+            Cigar::Del(n) if n as usize <= max_event && query > 0 => {
                 if !tag_valid(record, b"ad") {
                     return true;
                 }
@@ -429,11 +444,17 @@ fn extended_baq(record: &Record, posterior: &Posterior, reference_start: usize) 
     qualities.into_iter().map(|q| q + 33).collect()
 }
 
+/// Phred+33 'Q0' written at the anchor of an event the model does not score.
+/// Q0 is an error probability of one, so it carries no confidence and a caller
+/// can treat it as "not computed" for events beyond the generator limit.
+const UNSCORED_ANCHOR: u8 = b'!';
+
 fn event_tags(
     record: &Record,
     reference: &[u8],
     region: &Window,
     posterior: &Posterior,
+    max_event: usize,
 ) -> (Option<Vec<u8>>, Option<Vec<u8>>, u64) {
     let mut insertion = vec![b'~'; record.seq_len()];
     let mut deletion = vec![b'~'; record.seq_len()];
@@ -441,7 +462,6 @@ fn event_tags(
     let mut x = record.pos() as usize;
     let mut y = 0usize;
     let (mut has_insertion, mut has_deletion, mut unsupported) = (false, false, 0u64);
-    let (mut unsupported_insertion, mut unsupported_deletion) = (false, false);
     for op in &record.cigar() {
         match *op {
             Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
@@ -450,9 +470,12 @@ fn event_tags(
             }
             Cigar::Ins(n) => {
                 let n = n as usize;
-                if n > MAX_EVENT || y == 0 || y + n > read.len() {
+                if n > max_event || y == 0 || y + n > read.len() {
                     unsupported += 1;
-                    unsupported_insertion = true;
+                    if y > 0 && y <= read.len() {
+                        insertion[y - 1] = UNSCORED_ANCHOR;
+                        has_insertion = true;
+                    }
                     y += n;
                     continue;
                 }
@@ -478,9 +501,12 @@ fn event_tags(
             }
             Cigar::Del(n) => {
                 let n = n as usize;
-                if n > MAX_EVENT || y == 0 || x + n > reference.len() {
+                if n > max_event || y == 0 || x + n > reference.len() {
                     unsupported += 1;
-                    unsupported_deletion = true;
+                    if y > 0 && y <= read.len() {
+                        deletion[y - 1] = UNSCORED_ANCHOR;
+                        has_deletion = true;
+                    }
                     x += n;
                     continue;
                 }
@@ -510,10 +536,10 @@ fn event_tags(
         }
     }
     (
-        // An uncomputed anchor would otherwise retain '~' (Q93), which the
-        // caller could mistake for high-confidence evidence on a mixed read.
-        (has_insertion && !unsupported_insertion).then_some(insertion),
-        (has_deletion && !unsupported_deletion).then_some(deletion),
+        // Anchors the model does not score hold Q0 rather than the '~' (Q93)
+        // fill, so a mixed read never carries placeholder confidence.
+        has_insertion.then_some(insertion),
+        has_deletion.then_some(deletion),
         unsupported,
     )
 }
@@ -530,14 +556,16 @@ fn put_tag(record: &mut Record, tag: &[u8], value: &[u8]) -> Result<()> {
 /// Compute missing alignment-quality tags in place. `redo` recomputes selected
 /// tags. `include_lb` enables LoFreq-style extended BAQ; ai/ad are considered
 /// whenever supported CIGAR events occur. Existing valid tags are preserved
-/// unless `redo` is set. A native ai/ad tag is withheld if any event of that
-/// type on the read is unsupported. Missing base qualities or an unresolved HMM
-/// leave needed tags absent so a caller can abstain instead of inventing confidence.
+/// unless `redo` is set. Events longer than `max_event` get Q0 at their anchor
+/// while the read's other events keep their scores. Missing base qualities or
+/// an unresolved HMM leave needed tags absent so a caller can abstain instead
+/// of inventing confidence.
 pub fn annotate_record(
     record: &mut Record,
     reference: &[u8],
     redo: bool,
     include_lb: bool,
+    max_event: usize,
 ) -> Result<AnnotationSummary> {
     let mut summary = AnnotationSummary::default();
     if record.is_unmapped() || record.tid() < 0 || record.seq_len() == 0 {
@@ -550,7 +578,7 @@ pub fn annotate_record(
         );
     }
     let need_lb = include_lb && (redo || !tag_valid(record, b"lb"));
-    let need_idaq = redo || has_missing_event_tags(record);
+    let need_idaq = redo || has_missing_event_tags(record, max_event);
     if !need_lb && !need_idaq {
         return Ok(summary);
     }
@@ -579,7 +607,7 @@ pub fn annotate_record(
         summary.lb_added = true;
     }
     if need_idaq {
-        let (ai, ad, unsupported) = event_tags(record, reference, &region, &posterior);
+        let (ai, ad, unsupported) = event_tags(record, reference, &region, &posterior, max_event);
         summary.unsupported_events = unsupported;
         if let Some(ai) = ai {
             if redo || !tag_valid(record, b"ai") {
@@ -633,7 +661,7 @@ mod tests {
                 b"ACGTATCGTAC",
                 reverse,
             );
-            let summary = annotate_record(&mut ins, reference, false, true)?;
+            let summary = annotate_record(&mut ins, reference, false, true, MAX_EVENT)?;
             assert!(summary.lb_added && summary.ai_added && !summary.ad_added);
             let Aux::String(ai) = ins.aux(b"ai")? else {
                 panic!("string tag")
@@ -645,7 +673,7 @@ mod tests {
                 b"ACGTAGTACG",
                 reverse,
             );
-            let summary = annotate_record(&mut del, reference, false, true)?;
+            let summary = annotate_record(&mut del, reference, false, true, MAX_EVENT)?;
             assert!(summary.lb_added && summary.ad_added && !summary.ai_added);
             let Aux::String(ad) = del.aux(b"ad")? else {
                 panic!("string tag")
@@ -665,7 +693,7 @@ mod tests {
             false,
         );
         r.push_aux(b"ai", Aux::String("IIIIIIIIIII"))?;
-        let summary = annotate_record(&mut r, reference, false, false)?;
+        let summary = annotate_record(&mut r, reference, false, false, MAX_EVENT)?;
         assert!(!summary.ai_added);
         let Aux::String(ai) = r.aux(b"ai")? else {
             panic!("string tag")
@@ -685,56 +713,96 @@ mod tests {
         no_q.set_tid(0);
         no_q.set_pos(0);
         no_q.set_mapq(60);
-        let summary = annotate_record(&mut no_q, reference, false, false)?;
+        let summary = annotate_record(&mut no_q, reference, false, false, MAX_EVENT)?;
         assert!(summary.skipped_missing_base_qualities);
         assert!(no_q.aux(b"ai").is_err());
         Ok(())
     }
 
+    /// Deterministic non-repetitive reference so events are unambiguous.
+    fn unique_reference(len: usize) -> Vec<u8> {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                b"ACGT"[(state >> 33) as usize % 4]
+            })
+            .collect()
+    }
+
     #[test]
-    fn mixed_supported_and_long_indels_do_not_get_placeholder_quality() -> Result<()> {
-        let reference = vec![b'A'; 100];
-        let mut sequence = vec![b'A'; 5];
-        sequence.extend([b'T'; 17]);
-        sequence.extend([b'A'; 5]);
-        sequence.push(b'C');
-        sequence.extend([b'A'; 5]);
-        let mut insertion = read(
-            vec![
-                Cigar::Match(5),
-                Cigar::Ins(17),
-                Cigar::Match(5),
-                Cigar::Ins(1),
-                Cigar::Match(5),
-            ],
-            &sequence,
-            false,
-        );
-        let summary = annotate_record(&mut insertion, &reference, false, true)?;
+    fn long_events_get_q0_anchors_and_short_events_keep_their_scores() -> Result<()> {
+        let reference = unique_reference(120);
+        let other = |b: u8| if b == b'A' { b'C' } else { b'A' };
+        // 25M 17I 25M 1I 25M: the anchors are query indexes 24 and 66.
+        let mut sequence = reference[0..25].to_vec();
+        sequence.extend(b"GATTACAGATTACAGAT");
+        sequence.extend(&reference[25..50]);
+        sequence.push(other(reference[50]));
+        sequence.extend(&reference[50..75]);
+        let cigar = vec![
+            Cigar::Match(25),
+            Cigar::Ins(17),
+            Cigar::Match(25),
+            Cigar::Ins(1),
+            Cigar::Match(25),
+        ];
+        let mut insertion = read(cigar.clone(), &sequence, false);
+        let summary = annotate_record(&mut insertion, &reference, false, true, MAX_EVENT)?;
         assert_eq!(summary.unsupported_events, 1);
-        assert!(!summary.ai_added);
-        assert!(insertion.aux(b"ai").is_err());
+        assert!(summary.ai_added);
+        let Aux::String(ai) = insertion.aux(b"ai")? else {
+            panic!("string tag")
+        };
+        let ai = ai.as_bytes().to_vec();
+        // The unscored anchor holds Q0; the short event keeps a real score;
+        // nothing carries the '~' (Q93) placeholder.
+        assert_eq!(ai[24], b'!');
+        assert!(ai[66] > b'!' && ai[66] != b'~', "{}", ai[66] as char);
 
+        // The same read with a higher limit scores the long event.
+        let mut raised = read(cigar, &sequence, false);
+        let summary = annotate_record(&mut raised, &reference, false, true, 20)?;
+        assert_eq!(summary.unsupported_events, 0);
+        let Aux::String(ai) = raised.aux(b"ai")? else {
+            panic!("string tag")
+        };
+        assert!(ai.as_bytes()[24] > b'!');
+
+        // Redo replaces a stale tag rather than keeping it.
+        insertion.remove_aux(b"ai")?;
         insertion.push_aux(b"ai", Aux::String(&"I".repeat(sequence.len())))?;
-        let summary = annotate_record(&mut insertion, &reference, true, false)?;
-        assert_eq!(summary.unsupported_events, 1);
-        assert!(insertion.aux(b"ai").is_err());
+        annotate_record(&mut insertion, &reference, true, false, MAX_EVENT)?;
+        let Aux::String(ai) = insertion.aux(b"ai")? else {
+            panic!("string tag")
+        };
+        assert_eq!(ai.as_bytes()[24], b'!');
 
+        // 25M 17D 25M 1D 25M: anchors at query indexes 24 and 49.
+        let mut kept = reference[0..25].to_vec();
+        kept.extend(&reference[42..67]);
+        kept.extend(&reference[68..93]);
         let mut deletion = read(
             vec![
-                Cigar::Match(5),
+                Cigar::Match(25),
                 Cigar::Del(17),
-                Cigar::Match(5),
+                Cigar::Match(25),
                 Cigar::Del(1),
-                Cigar::Match(5),
+                Cigar::Match(25),
             ],
-            &[b'A'; 15],
+            &kept,
             false,
         );
-        let summary = annotate_record(&mut deletion, &reference, false, false)?;
+        let summary = annotate_record(&mut deletion, &reference, false, false, MAX_EVENT)?;
         assert_eq!(summary.unsupported_events, 1);
-        assert!(!summary.ad_added);
-        assert!(deletion.aux(b"ad").is_err());
+        assert!(summary.ad_added);
+        let Aux::String(ad) = deletion.aux(b"ad")? else {
+            panic!("string tag")
+        };
+        assert_eq!(ad.as_bytes()[24], b'!');
+        assert!(ad.as_bytes()[49] > b'!' && ad.as_bytes()[49] != b'~');
         Ok(())
     }
 
@@ -769,7 +837,7 @@ mod tests {
                 continue;
             }
             let mut native = original.clone();
-            annotate_record(&mut native, &sequence, true, true)?;
+            annotate_record(&mut native, &sequence, true, true, MAX_EVENT)?;
             tested += 1;
             for (tag, counter, total) in [
                 (b"lb".as_slice(), &mut exact_lb, &mut total_lb),

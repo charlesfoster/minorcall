@@ -15,6 +15,9 @@ pub struct Event {
 #[derive(Clone, Debug)]
 pub struct Observation {
     pub event: Option<Event>,
+    /// False when the event was scored from BI/BD and MAPQ alone; then
+    /// `alignment_quality` is zero and carries no information.
+    pub alignment_scored: bool,
     pub indel_quality: u8,
     pub alignment_quality: u8,
     pub mapping_quality: u8,
@@ -124,13 +127,16 @@ pub fn event_at(
 /// indel length (positive insertion, negative deletion, zero reference).
 /// BI/BD and ai/ad are read at qpos, the base before the event. `ai/ad` encode
 /// alignment uncertainty. Mapping, indel, and alignment errors are merged as
-/// independent opportunities; base quality is not consulted.
+/// independent opportunities; base quality is not consulted. An event longer
+/// than `max_aligned_event` whose ai/ad is Q0 was never scored by the
+/// generator, so it abstains rather than counting as a certain error.
 pub fn observe_alignment(
     r: &Record,
     reference: &[u8],
     ref_pos: usize,
     qpos: usize,
     indel: i32,
+    max_aligned_event: usize,
 ) -> Option<Observation> {
     if indel == 0 || r.mapq() == 255 || qpos >= r.seq_len() {
         return None;
@@ -142,14 +148,46 @@ pub fn observe_alignment(
     };
     let iq = indel_qualities(r, iq_tag)?.get(qpos).copied()?;
     let aq = indel_qualities(r, aq_tag)?.get(qpos).copied()?;
+    if aq == 0 && indel.unsigned_abs() as usize > max_aligned_event {
+        return None;
+    }
     let event = event_at(r, reference, ref_pos, qpos, indel)?;
     let mapping_error = mapping_error(r.mapq());
     let error_probability =
         1.0 - (1.0 - phred_error(iq)) * (1.0 - mapping_error) * (1.0 - phred_error(aq));
     Some(Observation {
         event: Some(event),
+        alignment_scored: true,
         indel_quality: iq,
         alignment_quality: aq,
+        mapping_quality: r.mapq(),
+        error_probability: error_probability.clamp(0.0, 1.0),
+        reverse: r.is_reverse(),
+    })
+}
+
+/// Like [`observe_alignment`] but without any ai/ad term: the error
+/// probability combines only BI/BD and mapping quality. This is optimistic, so
+/// callers must label the result as lacking alignment quality.
+pub fn observe_without_alignment_quality(
+    r: &Record,
+    reference: &[u8],
+    ref_pos: usize,
+    qpos: usize,
+    indel: i32,
+) -> Option<Observation> {
+    if indel == 0 || r.mapq() == 255 || qpos >= r.seq_len() {
+        return None;
+    }
+    let iq_tag: &[u8] = if indel > 0 { b"BI" } else { b"BD" };
+    let iq = indel_qualities(r, iq_tag)?.get(qpos).copied()?;
+    let event = event_at(r, reference, ref_pos, qpos, indel)?;
+    let error_probability = 1.0 - (1.0 - phred_error(iq)) * (1.0 - mapping_error(r.mapq()));
+    Some(Observation {
+        event: Some(event),
+        alignment_scored: false,
+        indel_quality: iq,
+        alignment_quality: 0,
         mapping_quality: r.mapq(),
         error_probability: error_probability.clamp(0.0, 1.0),
         reverse: r.is_reverse(),
@@ -289,13 +327,13 @@ mod tests {
         r.set_mapq(30);
         r.push_aux(b"BI", Aux::String("I!")).unwrap();
         r.push_aux(b"ai", Aux::String("I!")).unwrap();
-        let o = observe_alignment(&r, b"ACGT", 0, 0, 1).unwrap();
+        let o = observe_alignment(&r, b"ACGT", 0, 0, 1, 16).unwrap();
         assert_eq!(o.event.unwrap().inserted, b"C");
         assert!((o.error_probability - (1.0 - 0.9999 * 0.999 * 0.9999)).abs() < 1e-9);
         r.set_mapq(0);
-        let o = observe_alignment(&r, b"ACGT", 0, 0, 1).unwrap();
+        let o = observe_alignment(&r, b"ACGT", 0, 0, 1, 16).unwrap();
         assert!((o.error_probability - (1.0 - 0.9999 * 0.5 * 0.9999)).abs() < 1e-9);
         r.remove_aux(b"ai").unwrap();
-        assert!(observe_alignment(&r, b"ACGT", 0, 0, 1).is_none());
+        assert!(observe_alignment(&r, b"ACGT", 0, 0, 1, 16).is_none());
     }
 }

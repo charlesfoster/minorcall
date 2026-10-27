@@ -3,7 +3,7 @@
 use crate::alignment_quality;
 use crate::read_fasta;
 use anyhow::{bail, Context, Result};
-use rust_htslib::bam::record::{Aux, Cigar, Record};
+use rust_htslib::bam::record::{Aux, Record};
 use rust_htslib::{bam, bam::Read};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,9 @@ pub struct AlignmentPrepConfig {
     pub redo: bool,
     /// Include a base-alignment-quality lb tag in addition to ai/ad.
     pub include_lb: bool,
+    /// Longest CIGAR insertion or deletion scored for ai/ad; longer events get
+    /// Q0 at their anchor.
+    pub max_event: usize,
 }
 
 impl Default for AlignmentPrepConfig {
@@ -21,6 +24,7 @@ impl Default for AlignmentPrepConfig {
         Self {
             redo: false,
             include_lb: true,
+            max_event: alignment_quality::MAX_EVENT,
         }
     }
 }
@@ -33,6 +37,7 @@ pub struct AlignmentPrepSummary {
     pub lb_added: u64,
     pub ai_added: u64,
     pub ad_added: u64,
+    /// Records with an indel longer than `max_event`; their anchors hold Q0.
     pub unsupported_indel_records: u64,
     pub unsupported_events: u64,
     pub skipped_missing_base_qualities: u64,
@@ -47,29 +52,22 @@ fn valid_tag(r: &Record, tag: &[u8]) -> bool {
         && s.as_bytes().iter().all(|b| (33..=126).contains(b)))
 }
 
-fn has_cigar_event(r: &Record, insertion: bool) -> bool {
-    r.cigar().iter().any(|op| {
-        matches!(op, Cigar::Ins(n) if insertion && *n > 0)
-            || matches!(op, Cigar::Del(n) if !insertion && *n > 0)
-    })
-}
-
-/// Whether a record needs native alignment-quality generation for requested tags.
-pub fn missing_tags(r: &Record, include_lb: bool) -> bool {
+/// Whether a record needs native alignment-quality generation for requested
+/// tags. Events longer than `max_event` are not scored, so they never count as
+/// missing.
+pub fn missing_tags(r: &Record, include_lb: bool, max_event: usize) -> bool {
     if r.is_unmapped() || r.seq_len() == 0 {
         return false;
     }
-    (include_lb && !valid_tag(r, b"lb"))
-        || (has_cigar_event(r, true) && !valid_tag(r, b"ai"))
-        || (has_cigar_event(r, false) && !valid_tag(r, b"ad"))
+    (include_lb && !valid_tag(r, b"lb")) || alignment_quality::has_missing_event_tags(r, max_event)
 }
 
 /// Scan an input BAM for requested missing tags without changing it.
-pub fn bam_has_missing_tags(bam_path: &Path, include_lb: bool) -> Result<bool> {
+pub fn bam_has_missing_tags(bam_path: &Path, include_lb: bool, max_event: usize) -> Result<bool> {
     let mut reader = bam::Reader::from_path(bam_path)
         .with_context(|| format!("opening {} to inspect alignment tags", bam_path.display()))?;
     for record in reader.records() {
-        if missing_tags(&record?, include_lb) {
+        if missing_tags(&record?, include_lb, max_event) {
             return Ok(true);
         }
     }
@@ -133,6 +131,7 @@ pub fn annotate_bam(
                 &reference[id],
                 config.redo,
                 config.include_lb,
+                config.max_event,
             )?;
             summary.unsupported_events += outcome.unsupported_events;
             summary.skipped_missing_base_qualities +=
@@ -148,9 +147,7 @@ pub fn annotate_bam(
         summary.lb_added += u64::from(after[0] && (!before[0] || config.redo));
         summary.ai_added += u64::from(after[1] && (!before[1] || config.redo));
         summary.ad_added += u64::from(after[2] && (!before[2] || config.redo));
-        if (has_cigar_event(&record, true) && !after[1])
-            || (has_cigar_event(&record, false) && !after[2])
-        {
+        if alignment_quality::longest_event(&record) > config.max_event {
             summary.unsupported_indel_records += 1;
         }
         writer.write(&record)?;

@@ -169,6 +169,60 @@ def _write_incomplete_evidence_fixture(directory):
     return fasta, bam
 
 
+def _write_long_indel_fixture(directory):
+    """Reads around deletions beyond the 16 bp ai/ad limit; BI/BD but no ai/ad.
+
+    Window 0: 40 reads with a clonal 24 bp deletion and 20 reference reads.
+    Window 1: 40 reads carrying both an 8 bp deletion and a 20 bp deletion.
+    Window 2: 30 reads with a 24 bp deletion only 10 bp from the read start.
+    """
+    import random
+    rng = random.Random(23)
+    reference = "".join(rng.choice("ACGT") for _ in range(500))
+    fasta = directory / "ref.fa"
+    fasta.write_text(f">ctg\n{reference}\n")
+    subprocess.run(["samtools", "faidx", str(fasta)], check=True)
+    records = []
+
+    def add(name, start, plan):
+        """plan is a list of (op, length) over reference starting at `start`."""
+        seq, cigar, pos = "", "", start
+        for op, n in plan:
+            if op == "M":
+                seq += reference[pos:pos + n]
+                pos += n
+            else:
+                pos += n
+            cigar += f"{n}{op}"
+        quality = "I" * len(seq)
+        records.append(
+            f"{name}\t0\tctg\t{start + 1}\t60\t{cigar}\t*\t0\t0\t{seq}\t{quality}"
+            f"\tBI:Z:{quality}\tBD:Z:{quality}\n"
+        )
+
+    for i in range(40):
+        add(f"w0_alt{i}", 0, [("M", 40), ("D", 24), ("M", 36)])
+    for i in range(20):
+        add(f"w0_ref{i}", 0, [("M", 100)])
+    for i in range(40):
+        add(f"w1_alt{i}", 150, [("M", 30), ("D", 8), ("M", 22), ("D", 20), ("M", 20)])
+    for i in range(20):
+        add(f"w1_ref{i}", 150, [("M", 100)])
+    for i in range(30):
+        add(f"w2_alt{i}", 300, [("M", 10), ("D", 24), ("M", 66)])
+    for i in range(20):
+        add(f"w2_ref{i}", 300, [("M", 100)])
+
+    sam = directory / "reads.sam"
+    records.sort(key=lambda row: (int(row.split("\t")[3]), row.split("\t")[0]))
+    sam.write_text(f"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:ctg\tLN:{len(reference)}\n"
+                   + "".join(records))
+    bam = directory / "reads.bam"
+    subprocess.run(["samtools", "sort", "-o", str(bam), str(sam)], check=True)
+    subprocess.run(["samtools", "index", str(bam)], check=True)
+    return fasta, bam
+
+
 @unittest.skipUnless(shutil.which("samtools"), "samtools is required")
 class IndelIntegration(unittest.TestCase):
     @classmethod
@@ -470,6 +524,103 @@ class IndelIntegration(unittest.TestCase):
             )
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn("Error", failed.stderr)
+
+    def call_long(self, directory, *extra):
+        """Automatic ai/ad preparation, as a user would run it."""
+        vcf = directory / "long.vcf"
+        result = subprocess.run(
+            [str(self.binary), "call", "--reference", str(directory / "ref.fa"),
+             "--bam", str(directory / "reads.bam"), "--output", str(vcf),
+             "--call-indels", "--no-default-filter", *extra],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = []
+        for line in vcf.read_text().splitlines():
+            if line and not line.startswith("#"):
+                f = line.split("\t")
+                info = dict(item.split("=", 1) for item in f[7].split(";"))
+                rows.append((int(f[1]), f[3], f[4], f[6], info))
+        audit = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())["summary"]
+        return result, vcf, rows, audit
+
+    @staticmethod
+    def _deletions(rows, window, length):
+        return [r for r in rows if 150 * window < r[0] <= 150 * (window + 1)
+                and len(r[1]) - len(r[2]) == length]
+
+    def test_long_indels_are_scored_from_cigar_but_labelled(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            fasta, _ = _write_long_indel_fixture(directory)
+            result, vcf, rows, audit = self.call_long(directory)
+            self.assertEqual(validate(vcf, fasta), len(rows))
+            # Clonal 24 bp deletion: statistically strong, but never PASS
+            # without alignment quality, and MIAQ says so.
+            (_, _, _, filt, info), = self._deletions(rows, 0, 24)
+            self.assertEqual(filt, "NO_ALIGNMENT_QUALITY")
+            self.assertEqual((info["DP"], info["AD"], info["MIAQ"]), ("60", "20,40", "."))
+            self.assertGreaterEqual(audit["cigar_only_indel_alleles"], 1)
+            self.assertGreaterEqual(audit["cigar_only_review_alleles"], 1)
+            self.assertIn("NO_ALIGNMENT_QUALITY", result.stderr)
+
+            # Opt in: the statistical filters alone decide.
+            _, vcf, rows, _ = self.call_long(directory, "--long-indels", "pass")
+            (_, _, _, filt, info), = self._deletions(rows, 0, 24)
+            self.assertEqual((filt, info["MIAQ"]), ("PASS", "."))
+
+            # Off: no record, and the abstention is audited at its true size.
+            result, _, rows, audit = self.call_long(directory, "--long-indels", "off")
+            self.assertEqual(self._deletions(rows, 0, 24), [])
+            events = {(e["anchor"] - 1) // 150: e for e in audit["abstained_indel_events"]}
+            self.assertEqual((events[0]["kind"], events[0]["length"], events[0]["molecules"]),
+                             ("DEL", 24, 40))
+            self.assertEqual(events[0]["eligible_molecules"], 60)
+            self.assertIn("uncalled", result.stderr)
+
+    def test_mixed_read_keeps_its_short_event_score(self):
+        """A 20 bp deletion on the same read used to withhold the whole ad tag."""
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            _write_long_indel_fixture(directory)
+            for policy in ("off", "label"):
+                _, _, rows, _ = self.call_long(directory, "--long-indels", policy)
+                (_, _, _, filt, info), = self._deletions(rows, 1, 8)
+                self.assertEqual(filt, "PASS", policy)
+                self.assertEqual((info["DP"], info["AD"]), ("60", "20,40"), policy)
+                self.assertNotEqual(info["MIAQ"], ".")
+            _, _, rows, _ = self.call_long(directory, "--long-indels", "off")
+            self.assertEqual(self._deletions(rows, 1, 20), [])
+
+    def test_long_event_without_long_flanks_stays_unscored_but_audited(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            _write_long_indel_fixture(directory)
+            _, _, rows, audit = self.call_long(directory)
+            self.assertEqual(self._deletions(rows, 2, 24), [])
+            events = [e for e in audit["abstained_indel_events"]
+                      if 300 < e["anchor"] <= 450]
+            self.assertEqual([(e["length"], e["molecules"], e["reason"]) for e in events],
+                             [(24, 30, "missing_ai_ad")])
+
+    def test_raised_max_aligned_event_scores_long_deletion_with_ai_ad(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            fasta, _ = _write_long_indel_fixture(directory)
+            _, vcf, rows, audit = self.call_long(directory, "--max-aligned-event", "30")
+            self.assertEqual(validate(vcf, fasta), len(rows))
+            (_, _, _, filt, info), = self._deletions(rows, 0, 24)
+            self.assertEqual(filt, "PASS")
+            self.assertNotEqual(info["MIAQ"], ".")
+            self.assertEqual(audit["cigar_only_indel_alleles"], 0)
+            # It is also an input error to exceed the largest callable indel.
+            failed = subprocess.run(
+                [str(self.binary), "call", "--reference", str(directory / "ref.fa"),
+                 "--bam", str(directory / "reads.bam"), "--call-indels",
+                 "--max-indel-len", "20", "--max-aligned-event", "30"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(failed.returncode, 0)
 
     def test_reads_ending_at_indel_anchor_are_not_reference_depth(self):
         with tempfile.TemporaryDirectory() as name:

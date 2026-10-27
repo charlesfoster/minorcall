@@ -90,6 +90,18 @@ impl<'a> ProgressEvent<'a> {
     }
 }
 
+/// How indels longer than `max_aligned_event`, which have no ai/ad, are handled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LongIndelPolicy {
+    /// Exclude them as unscored molecules.
+    Off,
+    /// Score them from CIGAR, BI/BD and MAPQ alone and mark every such allele
+    /// `NO_ALIGNMENT_QUALITY`, so it is reported but cannot PASS.
+    Label,
+    /// As `Label`, but the statistical filters alone decide PASS.
+    Pass,
+}
+
 /// Fixed policy for one run. All tests and thresholds are written in the VCF.
 #[derive(Clone, Debug)]
 pub struct CallerConfig {
@@ -113,6 +125,10 @@ pub struct CallerConfig {
     pub max_indel_len: usize,
     /// Maximum left shift searched across worker-chunk boundaries.
     pub max_indel_shift: usize,
+    /// Longest indel for which ai/ad are generated or trusted. Longer events
+    /// follow `long_indels`.
+    pub max_aligned_event: usize,
+    pub long_indels: LongIndelPolicy,
     /// Candidate records failing filters remain in audit counters but are
     /// omitted from output when false.
     pub emit_filtered: bool,
@@ -142,12 +158,36 @@ impl Default for CallerConfig {
             call_indels: false,
             max_indel_len: 50,
             max_indel_shift: 1_000,
+            max_aligned_event: alignment_quality::MAX_EVENT,
+            long_indels: LongIndelPolicy::Label,
             emit_filtered: false,
             output_format: OutputFormat::Vcf,
             auto_indelqual: true,
             auto_alnqual: true,
         }
     }
+}
+
+/// Most abstained events kept in the summary; the rest are only counted.
+const MAX_ABSTAINED_EVENTS: usize = 10_000;
+/// Molecules needed before an unscored event is worth reporting.
+const MIN_ABSTAINED_MOLECULES: u64 = 2;
+/// Aligned bases required on each side of a CIGAR-only long event.
+const LONG_EVENT_MIN_FLANK: usize = 20;
+
+/// An indel that appeared in several molecules whose evidence could not be
+/// scored, so it was neither called nor refuted.
+#[derive(Clone, Debug, Serialize)]
+pub struct AbstainedIndelEvent {
+    pub contig: String,
+    /// One-based pileup anchor (the base before the event), as in RAWPOS.
+    pub anchor: u64,
+    pub kind: &'static str,
+    pub length: usize,
+    pub molecules: u64,
+    /// Scored eligible molecules plus these, for judging how much was missed.
+    pub eligible_molecules: u64,
+    pub reason: &'static str,
 }
 
 /// Run-level counters. Candidate and filter evidence is also retained in VCF INFO.
@@ -176,6 +216,15 @@ pub struct CallSummary {
     pub skipped_long_indels: u64,
     pub ambiguous_indel_alleles: u64,
     pub incomplete_indel_alleles: u64,
+    /// Observations of events beyond `max_aligned_event` scored without ai/ad.
+    pub cigar_only_indel_observations: u64,
+    /// Alleles supported by such observations.
+    pub cigar_only_indel_alleles: u64,
+    /// Of those, alleles whose only filter is NO_ALIGNMENT_QUALITY.
+    pub cigar_only_review_alleles: u64,
+    /// Events that repeatedly appeared only in unscored molecules.
+    pub abstained_indel_events: Vec<AbstainedIndelEvent>,
+    pub abstained_indel_events_omitted: u64,
     pub auto_indel_calibration: Option<calibration::CalibrationSummary>,
     pub auto_alignment_preparation: Option<alignment_prep::AlignmentPrepSummary>,
 }
@@ -205,6 +254,17 @@ impl CallSummary {
         self.skipped_long_indels += other.skipped_long_indels;
         self.ambiguous_indel_alleles += other.ambiguous_indel_alleles;
         self.incomplete_indel_alleles += other.incomplete_indel_alleles;
+        self.cigar_only_indel_observations += other.cigar_only_indel_observations;
+        self.cigar_only_indel_alleles += other.cigar_only_indel_alleles;
+        self.cigar_only_review_alleles += other.cigar_only_review_alleles;
+        self.abstained_indel_events_omitted += other.abstained_indel_events_omitted;
+        for event in &other.abstained_indel_events {
+            if self.abstained_indel_events.len() < MAX_ABSTAINED_EVENTS {
+                self.abstained_indel_events.push(event.clone());
+            } else {
+                self.abstained_indel_events_omitted += 1;
+            }
+        }
     }
 }
 
@@ -654,7 +714,7 @@ fn write_header(
             "Mean alternate alignment-contribution Phred quality",
         ),
         ("MIQ", "A", "Float", "Mean alternate BI or BD indel Phred quality"),
-        ("MIAQ", "A", "Float", "Mean alternate ai or ad indel-alignment Phred quality"),
+        ("MIAQ", "A", "Float", "Mean alternate ai or ad indel-alignment Phred quality; missing when no alternate molecule has one"),
         ("RAWPOS", "1", "Integer", "One-based pileup anchor before indel left normalization"),
         ("VARIANT_TYPE", "1", "String", "Indel type INS or DEL"),
         (
@@ -719,6 +779,7 @@ fn write_header(
             "Conservative statistical bound cannot decide significance",
         ),
         ("INDEL_QUALITY_INCOMPLETE", "Molecules excluded for missing indel quality or discordant mate evidence could change whether this allele passes"),
+        ("NO_ALIGNMENT_QUALITY", "Supported only by events beyond the ai/ad limit, scored from CIGAR, BI/BD and MAPQ without alignment quality"),
         ("ALIGNMENT_AMBIGUITY", "Equivalent normalized indel appears at multiple raw alignment anchors"),
     ];
     for (id, description) in filters {
@@ -914,6 +975,8 @@ pub fn call_to_vcf_with_progress(
         || cfg.max_indel_len == 0
         || cfg.max_indel_len > 1_000
         || cfg.max_indel_shift > 1_000_000
+        || cfg.max_aligned_event == 0
+        || cfg.max_aligned_event > cfg.max_indel_len
     {
         bail!("invalid alpha, strand-alpha, depth, alternate-count, or max-depth setting");
     }
@@ -983,6 +1046,7 @@ pub fn call_to_vcf_with_progress(
         && alignment_prep::bam_has_missing_tags(
             &effective_bam_path,
             cfg.alignment_mode == AlignmentMode::LofreqLb,
+            cfg.max_aligned_event,
         )?
     {
         if let Some(report) = progress {
@@ -1000,6 +1064,7 @@ pub fn call_to_vcf_with_progress(
             &alignment_prep::AlignmentPrepConfig {
                 redo: false,
                 include_lb: cfg.alignment_mode == AlignmentMode::LofreqLb,
+                max_event: cfg.max_aligned_event,
             },
         )?;
         preparation.temporary_output_removed = true;
@@ -1478,6 +1543,17 @@ fn process_chunk(
         if candidate.filters.contains(&"ALIGNMENT_AMBIGUITY") {
             summary.ambiguous_indel_alleles += 1;
         }
+        if candidate.cigar_only {
+            summary.cigar_only_indel_alleles += 1;
+            if !candidate.filters.is_empty()
+                && candidate
+                    .filters
+                    .iter()
+                    .all(|f| *f == "NO_ALIGNMENT_QUALITY")
+            {
+                summary.cigar_only_review_alleles += 1;
+            }
+        }
         if candidate.filters.contains(&"INDEL_QUALITY_INCOMPLETE") {
             summary.incomplete_indel_alleles += 1;
         }
@@ -1545,7 +1621,10 @@ enum Shown {
     Reference,
     Event(indel::Event),
     /// Longer than --max-indel-len, so never equal to a candidate allele.
-    Other,
+    Other {
+        deletion: bool,
+        len: usize,
+    },
     /// Not expressible as an ACGT allele; could be any allele.
     Unknown,
 }
@@ -1567,10 +1646,35 @@ impl Shown {
         if signed == 0 {
             Shown::Reference
         } else if signed.unsigned_abs() as usize > max_indel_len {
-            Shown::Other
+            Shown::Other {
+                deletion: signed < 0,
+                len: signed.unsigned_abs() as usize,
+            }
         } else {
             indel::event_at(record, reference, pos, qpos, signed)
                 .map_or(Shown::Unknown, Shown::Event)
+        }
+    }
+}
+
+/// Why an alignment's indel evidence could not be scored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Reason {
+    /// Mates disagree about the allele.
+    #[default]
+    Discordant,
+    NoIndelQuality,
+    NoAlignmentQuality,
+    TooLong,
+}
+
+impl Reason {
+    fn label(self) -> &'static str {
+        match self {
+            Reason::Discordant => "discordant_mates",
+            Reason::NoIndelQuality => "missing_bi_bd",
+            Reason::NoAlignmentQuality => "missing_ai_ad",
+            Reason::TooLong => "exceeds_max_indel_len",
         }
     }
 }
@@ -1584,10 +1688,15 @@ struct Unscored {
     /// Longest right-flank alignment among the molecule's alignments.
     right_ref_span: usize,
     reverse: bool,
+    /// Why the first alignment was unscored.
+    reason: Reason,
 }
 
 impl Unscored {
-    fn add(&mut self, shown: Shown, right_ref_span: usize, reverse: bool) {
+    fn add(&mut self, shown: Shown, right_ref_span: usize, reverse: bool, reason: Reason) {
+        if self.shown.is_empty() {
+            self.reason = reason;
+        }
         if !self.shown.contains(&shown) {
             self.shown.push(shown);
         }
@@ -1613,6 +1722,38 @@ impl Unscored {
     }
 }
 
+/// Contiguous aligned reference bases on each side of the I/D event that
+/// follows reference column `anchor`, the base before the event.
+fn event_flanks(record: &Record, anchor: u64) -> Option<(usize, usize)> {
+    let cigar: Vec<Cigar> = record.cigar().iter().copied().collect();
+    let mut ref_pos = record.pos().max(0) as u64;
+    for (i, op) in cigar.iter().enumerate() {
+        match *op {
+            Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
+                let end = ref_pos + n as u64;
+                if anchor >= ref_pos && anchor < end {
+                    let mut next = i + 1;
+                    while matches!(cigar.get(next), Some(Cigar::Ins(_) | Cigar::Del(_))) {
+                        next += 1;
+                    }
+                    if anchor + 1 != end || next == i + 1 {
+                        return None;
+                    }
+                    let right = match cigar.get(next) {
+                        Some(Cigar::Match(m) | Cigar::Equal(m) | Cigar::Diff(m)) => *m as usize,
+                        _ => 0,
+                    };
+                    return Some(((anchor - ref_pos + 1) as usize, right));
+                }
+                ref_pos = end;
+            }
+            Cigar::Del(n) | Cigar::RefSkip(n) => ref_pos += n as u64,
+            _ => (),
+        }
+    }
+    None
+}
+
 struct IndelCandidate {
     pos: u64,
     reference: String,
@@ -1630,7 +1771,9 @@ struct IndelCandidate {
     method: &'static str,
     strand_p: f64,
     mean_indel_q: f64,
-    mean_alignment_q: f64,
+    /// None when no supporting molecule has an alignment quality.
+    mean_alignment_q: Option<f64>,
+    cigar_only: bool,
     mean_mapping_q: f64,
     /// Unscored molecules that could have supported or contradicted this allele.
     unscored: usize,
@@ -1645,12 +1788,15 @@ impl IndelCandidate {
             self.filters.join(";")
         };
         let af = format!("{:.8e}", self.count as f64 / self.depth as f64);
+        let miaq = self
+            .mean_alignment_q
+            .map_or_else(|| ".".to_owned(), |q| format!("{q:.2}"));
         let info = format!(
-            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};MIQ={:.2};MIAQ={:.2};RAWPOS={};VARIANT_TYPE={};UNSCORED={};AS_FILTER={}",
+            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};MIQ={:.2};MIAQ={};RAWPOS={};VARIANT_TYPE={};UNSCORED={};AS_FILTER={}",
             self.depth, self.ref_depth, self.count, self.other_depth,
             self.p, self.corrected, self.method, self.strand_p,
             self.forward, self.reverse, self.mean_mapping_q,
-            self.mean_indel_q, self.mean_alignment_q, self.raw_pos, self.kind, self.unscored,
+            self.mean_indel_q, miaq, self.raw_pos, self.kind, self.unscored,
             if filter == "PASS" { "PASS".to_owned() } else { filter.replace(';', "&") }
         );
         let line = format!(
@@ -1672,6 +1818,60 @@ impl IndelCandidate {
     }
 }
 
+/// Report events that several molecules showed but that could not be scored,
+/// so a missed allele is visible in the audit rather than silently absent.
+fn record_abstained_events(
+    unscored: &HashMap<MoleculeKey, Unscored>,
+    molecules: &HashMap<MoleculeKey, IndelMolecule>,
+    contig: &str,
+    pos: u64,
+    summary: &mut CallSummary,
+) {
+    let mut tally: Vec<(Shown, Reason, u64)> = Vec::new();
+    for molecule in unscored.values() {
+        let [only @ (Shown::Event(_) | Shown::Other { .. })] = molecule.shown.as_slice() else {
+            continue;
+        };
+        match tally.iter_mut().find(|(shown, _, _)| shown == only) {
+            Some(entry) => entry.2 += 1,
+            None => tally.push((only.clone(), molecule.reason, 1)),
+        }
+    }
+    for (shown, reason, count) in tally {
+        if count < MIN_ABSTAINED_MOLECULES {
+            continue;
+        }
+        let (kind, length) = match &shown {
+            Shown::Event(e) if e.deleted.is_empty() => ("INS", e.inserted.len()),
+            Shown::Event(e) => ("DEL", e.deleted.len()),
+            Shown::Other {
+                deletion: true,
+                len,
+            } => ("DEL", *len),
+            Shown::Other { len, .. } => ("INS", *len),
+            _ => continue,
+        };
+        let required = if kind == "DEL" { length } else { 1 };
+        let eligible = molecules
+            .values()
+            .filter(|m| m.event.is_some() || m.right_ref_span >= required)
+            .count() as u64;
+        if summary.abstained_indel_events.len() >= MAX_ABSTAINED_EVENTS {
+            summary.abstained_indel_events_omitted += 1;
+            continue;
+        }
+        summary.abstained_indel_events.push(AbstainedIndelEvent {
+            contig: contig.to_owned(),
+            anchor: pos + 1,
+            kind,
+            length,
+            molecules: count,
+            eligible_molecules: eligible + count,
+            reason: reason.label(),
+        });
+    }
+}
+
 fn process_indel_site(
     pileup: &Pileup,
     chunk: Chunk<'_>,
@@ -1685,7 +1885,7 @@ fn process_indel_site(
     let mut molecules: HashMap<MoleculeKey, IndelMolecule> = HashMap::new();
     let mut unscored: HashMap<MoleculeKey, Unscored> = HashMap::new();
     // Alignments with unscorable evidence, reconciled with scored mates below.
-    let mut deferred: Vec<(MoleculeKey, Shown, usize, bool)> = Vec::new();
+    let mut deferred: Vec<(MoleculeKey, Shown, usize, bool, Reason)> = Vec::new();
     for aln in pileup.alignments() {
         let Some(qpos) = aln.qpos() else {
             continue;
@@ -1725,7 +1925,7 @@ fn process_indel_site(
                 Some(rec.pos())
             },
         };
-        let defer = |deferred: &mut Vec<_>| {
+        let defer = |deferred: &mut Vec<_>, reason: Reason| {
             deferred.push((
                 molecule.clone(),
                 Shown::from_alignment(
@@ -1738,6 +1938,7 @@ fn process_indel_site(
                 ),
                 right_reference_span(&rec, pos),
                 rec.is_reverse(),
+                reason,
             ));
         };
         let (Some((_, insertion_error)), Some((_, deletion_error))) = (
@@ -1747,37 +1948,74 @@ fn process_indel_site(
             if pos < chunk.end {
                 summary.missing_indel_qualities += 1;
             }
-            defer(&mut deferred);
+            defer(&mut deferred, Reason::NoIndelQuality);
             continue;
         };
         if signed.unsigned_abs() as usize > cfg.max_indel_len {
             if pos < chunk.end {
                 summary.skipped_long_indels += 1;
             }
-            defer(&mut deferred);
+            defer(&mut deferred, Reason::TooLong);
             continue;
         }
         let event_observation = if signed == 0 {
             None
         } else {
-            match indel::observe_alignment(&rec, chunk.seq, pos as usize, qpos, signed) {
+            let scored = indel::observe_alignment(
+                &rec,
+                chunk.seq,
+                pos as usize,
+                qpos,
+                signed,
+                cfg.max_aligned_event,
+            );
+            // Beyond the ai/ad limit, long and well-flanked events may still be
+            // scored from CIGAR, BI/BD and MAPQ; they are labelled downstream.
+            let cigar_only = scored.is_none()
+                && cfg.long_indels != LongIndelPolicy::Off
+                && signed.unsigned_abs() as usize > cfg.max_aligned_event
+                && event_flanks(&rec, pos).is_some_and(|(left, right)| {
+                    left >= LONG_EVENT_MIN_FLANK && right >= LONG_EVENT_MIN_FLANK
+                });
+            match scored.or_else(|| {
+                cigar_only
+                    .then(|| {
+                        indel::observe_without_alignment_quality(
+                            &rec,
+                            chunk.seq,
+                            pos as usize,
+                            qpos,
+                            signed,
+                        )
+                    })
+                    .flatten()
+            }) {
                 Some(o) => Some(o),
                 None => {
                     if pos < chunk.end {
                         summary.missing_indel_alignment_qualities += 1;
                     }
-                    defer(&mut deferred);
+                    defer(&mut deferred, Reason::NoAlignmentQuality);
                     continue;
                 }
             }
         };
-        if pos < chunk.end && event_observation.is_some() {
-            summary.indel_event_quality_observations += 1;
+        if pos < chunk.end {
+            match &event_observation {
+                Some(o) if o.alignment_scored => summary.indel_event_quality_observations += 1,
+                Some(_) => summary.cigar_only_indel_observations += 1,
+                None => (),
+            }
         }
         let event = event_observation.as_ref().and_then(|o| o.event.clone());
         let right_ref_span = right_reference_span(&rec, pos);
         if let Some(conflicted) = unscored.get_mut(&molecule) {
-            conflicted.add(Shown::of(&event), right_ref_span, rec.is_reverse());
+            conflicted.add(
+                Shown::of(&event),
+                right_ref_span,
+                rec.is_reverse(),
+                Reason::Discordant,
+            );
             continue;
         }
         let candidate = IndelMolecule {
@@ -1799,11 +2037,17 @@ fn process_indel_site(
         if let Some(old) = molecules.get_mut(&molecule) {
             if old.event != candidate.event {
                 let mut discordant = Unscored::default();
-                discordant.add(Shown::of(&old.event), old.right_ref_span, old.reverse);
+                discordant.add(
+                    Shown::of(&old.event),
+                    old.right_ref_span,
+                    old.reverse,
+                    Reason::Discordant,
+                );
                 discordant.add(
                     Shown::of(&candidate.event),
                     candidate.right_ref_span,
                     candidate.reverse,
+                    Reason::Discordant,
                 );
                 molecules.remove(&molecule);
                 unscored.insert(molecule, discordant);
@@ -1822,9 +2066,9 @@ fn process_indel_site(
             molecules.insert(molecule, candidate);
         }
     }
-    for (key, shown, right_ref_span, reverse) in deferred {
+    for (key, shown, right_ref_span, reverse, reason) in deferred {
         if let Some(entry) = unscored.get_mut(&key) {
-            entry.add(shown, right_ref_span, reverse);
+            entry.add(shown, right_ref_span, reverse, reason);
         } else if let Some(scored) = molecules.get(&key) {
             // An unscorable mate that agrees with a scored mate adds no doubt.
             if Shown::of(&scored.event) == shown {
@@ -1836,15 +2080,19 @@ fn process_indel_site(
                 Shown::of(&scored.event),
                 scored.right_ref_span,
                 scored.reverse,
+                Reason::Discordant,
             );
-            discordant.add(shown, right_ref_span, reverse);
+            discordant.add(shown, right_ref_span, reverse, Reason::Discordant);
             unscored.insert(key, discordant);
         } else {
             unscored
                 .entry(key)
                 .or_default()
-                .add(shown, right_ref_span, reverse);
+                .add(shown, right_ref_span, reverse, reason);
         }
+    }
+    if pos < chunk.end {
+        record_abstained_events(&unscored, &molecules, chunk.id, pos, summary);
     }
     if molecules.is_empty() {
         return Ok(Vec::new());
@@ -1918,6 +2166,10 @@ fn process_indel_site(
             .collect();
         // The event-type null bounds selection of any insertion/deletion allele
         // at this anchor: an allele count cannot exceed the count of any event.
+        let cigar_only = support
+            .iter()
+            .any(|o| !o.event_observation.as_ref().unwrap().alignment_scored);
+        let label = cigar_only && cfg.long_indels == LongIndelPolicy::Label;
         let judge = |depth: usize, count: usize, probs: &[f64]| {
             let (p, method) = candidate_test(probs, count);
             let corrected = (p * ((snv_tests / 3) * 2) as f64).min(1.0);
@@ -1935,6 +2187,9 @@ fn process_indel_site(
             }
             if strand_p < cfg.strand_alpha {
                 filters.push("STRAND_BIAS");
+            }
+            if label {
+                filters.push("NO_ALIGNMENT_QUALITY");
             }
             (p, method, corrected, filters)
         };
@@ -1988,7 +2243,21 @@ fn process_indel_site(
             method,
             strand_p,
             mean_indel_q: avg(|o| o.indel_quality as f64),
-            mean_alignment_q: avg(|o| o.alignment_quality as f64),
+            mean_alignment_q: {
+                let scored: Vec<_> = support
+                    .iter()
+                    .filter_map(|o| o.event_observation.as_ref())
+                    .filter(|o| o.alignment_scored)
+                    .collect();
+                (!scored.is_empty()).then(|| {
+                    scored
+                        .iter()
+                        .map(|o| o.alignment_quality as f64)
+                        .sum::<f64>()
+                        / scored.len() as f64
+                })
+            },
+            cigar_only,
             mean_mapping_q: avg(|o| o.mapping_quality as f64),
             unscored: relevant,
             filters,
@@ -2011,7 +2280,7 @@ mod caller_tests {
         };
         let target = deletion(10, 6);
         let mut unscored = Unscored::default();
-        unscored.add(Shown::Event(target.clone()), 40, false);
+        unscored.add(Shown::Event(target.clone()), 40, false, Reason::Discordant);
         assert!(unscored.may_support(&target));
         assert!(!unscored.may_contradict(&target, 6));
 
@@ -2019,11 +2288,14 @@ mod caller_tests {
         // but contradicts it when it aligns through the right flank.
         for other in [
             Shown::Event(deletion(10, 7)),
-            Shown::Other,
+            Shown::Other {
+                deletion: true,
+                len: 60,
+            },
             Shown::Reference,
         ] {
             let mut unscored = Unscored::default();
-            unscored.add(other, 6, false);
+            unscored.add(other, 6, false, Reason::Discordant);
             assert!(!unscored.may_support(&target));
             assert!(unscored.may_contradict(&target, 6));
             assert!(!unscored.may_contradict(&target, 7));
@@ -2032,11 +2304,11 @@ mod caller_tests {
         // Discordant mates (event vs reference) could go either way; an
         // unclassifiable event could be anything.
         let mut discordant = Unscored::default();
-        discordant.add(Shown::Event(target.clone()), 0, false);
-        discordant.add(Shown::Reference, 20, true);
+        discordant.add(Shown::Event(target.clone()), 0, false, Reason::Discordant);
+        discordant.add(Shown::Reference, 20, true, Reason::Discordant);
         assert!(discordant.may_support(&target) && discordant.may_contradict(&target, 6));
         let mut unknown = Unscored::default();
-        unknown.add(Shown::Unknown, 20, false);
+        unknown.add(Shown::Unknown, 20, false, Reason::Discordant);
         assert!(unknown.may_support(&target) && unknown.may_contradict(&target, 6));
     }
 

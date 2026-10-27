@@ -159,7 +159,10 @@ def validate(path, reference):
                     expected.add("STAT_UNRESOLVED" if info["PMETHOD"][0] == "CHERNOFF_UPPER" else "ERROR_TEST")
                 if float(info["SBP"][0]) < float(settings["minorcall_strand_alpha"]):
                     expected.add("STRAND_BIAS")
-                allowed_extra = {"INDEL_QUALITY_INCOMPLETE", "ALIGNMENT_AMBIGUITY"} if indel_record else set()
+                allowed_extra = (
+                    {"INDEL_QUALITY_INCOMPLETE", "ALIGNMENT_AMBIGUITY", "NO_ALIGNMENT_QUALITY"}
+                    if indel_record else set()
+                )
                 if expected != site_filters - allowed_extra:
                     raise ValueError("FILTER conflicts with declared thresholds and evidence")
             records += 1
