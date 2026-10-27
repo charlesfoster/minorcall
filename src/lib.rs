@@ -1114,7 +1114,6 @@ pub fn call_to_vcf_with_progress(
                 .header()
                 .clone();
             let mut annotator = alignment_prep::Annotator::new(&reference, header, &prep_config)?;
-            let mut annotate = |record: &mut Record| annotator.annotate(record);
             let start_aligning = || {
                 if let Some(report) = progress {
                     report(ProgressEvent::stage(Stage::AligningReads));
@@ -1127,9 +1126,8 @@ pub fn call_to_vcf_with_progress(
                 &calibration_config,
                 &temp_io,
                 Some(calibration::FusedPass {
-                    header_comment: alignment_prep::HEADER_COMMENT,
                     on_rewrite: &start_aligning,
-                    record: &mut annotate,
+                    annotator: &mut annotator,
                 }),
             )?;
             calibration.temporary_output_removed = true;

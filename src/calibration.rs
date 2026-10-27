@@ -7,7 +7,8 @@
 //! Existing BI/BD values are preserved. This module does not infer ai/ad
 //! alignment-quality tags.
 
-use crate::bam_io::BamIo;
+use crate::alignment_prep::{self, Annotator};
+use crate::bam_io::{self, BamIo};
 use anyhow::{anyhow, bail, Context, Result};
 use rust_htslib::bam::pileup::Indel;
 use rust_htslib::bam::record::{Aux, Cigar, Record};
@@ -383,7 +384,7 @@ const NO_BIN: u8 = u8::MAX;
 /// Context bin of every anchor in the current reference tile, computed once
 /// per tile rather than once per aligned base.
 struct ReferenceTile<'a> {
-    fa: &'a faidx::Reader,
+    fa: faidx::Reader,
     targets: &'a [(String, usize)],
     tid: i32,
     start: usize,
@@ -392,15 +393,15 @@ struct ReferenceTile<'a> {
 }
 
 impl<'a> ReferenceTile<'a> {
-    fn new(fa: &'a faidx::Reader, targets: &'a [(String, usize)]) -> Self {
-        Self {
-            fa,
+    fn new(reference: &Path, targets: &'a [(String, usize)]) -> Result<Self> {
+        Ok(Self {
+            fa: faidx::Reader::from_path(reference).context("opening indexed FASTA")?,
             targets,
             tid: -1,
             start: 0,
             end: 0,
             bins: Vec::new(),
-        }
+        })
     }
 
     fn bin(&mut self, tid: i32, anchor: usize) -> Result<Option<usize>> {
@@ -415,7 +416,7 @@ impl<'a> ReferenceTile<'a> {
             let tile_start = anchor / TILE * TILE;
             let seq_start = tile_start.saturating_sub(FLANK);
             let seq_end = (tile_start + TILE + FLANK).min(*len);
-            let seq = fetched_tile(self.fa, name, *len, seq_start, seq_end)?;
+            let seq = fetched_tile(&self.fa, name, *len, seq_start, seq_end)?;
             self.start = tile_start;
             self.end = (tile_start + TILE).min(*len);
             self.bins.clear();
@@ -455,6 +456,14 @@ fn tag_valid(r: &Record, tag: &[u8]) -> Result<bool> {
         Err(rust_htslib::errors::Error::BamAuxTagNotFound) => Ok(false),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Per-thread state of the rewriting pass.
+struct TagWorker<'a, 'r> {
+    tile: ReferenceTile<'a>,
+    annotator: Option<Annotator<'r>>,
+    /// Records, BI tags added, BD tags added.
+    counts: [u64; 3],
 }
 
 fn add_tags(
@@ -520,15 +529,14 @@ pub fn calibrate_bam(
     calibrate_bam_with(reference, bam_path, output, config, &BamIo::default(), None)
 }
 
-/// Further work applied to every record in the same pass that adds BI/BD, so
-/// that preparing a BAM in several steps writes only one working copy.
-pub struct FusedPass<'a> {
-    /// `@CO` comment recording the extra step in the output header.
-    pub header_comment: &'a [u8],
+/// Alignment-quality annotation applied to every record in the same pass that
+/// adds BI/BD, so that preparing a BAM in several steps writes only one
+/// working copy.
+pub struct FusedPass<'a, 'r> {
     /// Called once the BI/BD tables are estimated and rewriting begins.
-    pub on_rewrite: &'a dyn Fn(),
-    /// Applied to each record after its BI/BD tags are in place.
-    pub record: &'a mut dyn FnMut(&mut Record) -> Result<()>,
+    pub on_rewrite: &'a (dyn Fn() + Sync),
+    /// Adds the alignment tags and receives their summary.
+    pub annotator: &'a mut Annotator<'r>,
 }
 
 /// [`calibrate_bam`] with BGZF threads, estimation on `io.threads` workers,
@@ -539,7 +547,7 @@ pub fn calibrate_bam_with(
     output: &Path,
     config: &CalibrationConfig,
     io: &BamIo,
-    mut fused: Option<FusedPass<'_>>,
+    mut fused: Option<FusedPass<'_, '_>>,
 ) -> Result<CalibrationSummary> {
     validate_config(config)?;
     if bam_path == output {
@@ -549,7 +557,6 @@ pub fn calibrate_bam_with(
     if !fai.is_file() {
         bail!("indel calibration requires FASTA index {}", fai.display());
     }
-    let fa = faidx::Reader::from_path(reference).context("opening indexed FASTA")?;
     let reader = bam::IndexedReader::from_path(bam_path)
         .context("indel calibration requires an indexed BAM")?;
     let header = reader.header().clone();
@@ -592,32 +599,47 @@ pub fn calibrate_bam_with(
         config.prior_error_rate, config.prior_observations, config.max_phred
     ).as_bytes());
     if let Some(fused) = &fused {
-        out_header.push_comment(fused.header_comment);
+        out_header.push_comment(alignment_prep::HEADER_COMMENT);
         (fused.on_rewrite)();
     }
     let mut writer = io.writer(output, &out_header)?;
-    let mut reference_tile = ReferenceTile::new(&fa, &targets);
-    let (mut records_written, mut bi_added, mut bd_added) = (0, 0, 0);
     // IndexedReader is positioned for random access, so use a fresh sequential
     // reader to guarantee that unmapped and trailing records are retained.
     let mut sequential = io.reader(bam_path)?;
-    for record in sequential.records() {
-        let mut record = record?;
-        let (i, d) = add_tags(
-            &mut record,
-            &mut reference_tile,
-            &insertion_bins,
-            &deletion_bins,
-        )?;
-        if let Some(fused) = &mut fused {
-            (fused.record)(&mut record)?;
-        }
-        writer.write(&record)?;
-        records_written += 1;
-        bi_added += u64::from(i);
-        bd_added += u64::from(d);
-    }
+    let template = fused.as_ref().map(|f| &*f.annotator);
+    let parts = bam_io::rewrite(
+        &mut sequential,
+        &mut writer,
+        io.threads,
+        || {
+            Ok(TagWorker {
+                tile: ReferenceTile::new(reference, &targets)?,
+                annotator: template.map(Annotator::fork),
+                counts: [0; 3],
+            })
+        },
+        |worker, record| {
+            let (i, d) = add_tags(record, &mut worker.tile, &insertion_bins, &deletion_bins)?;
+            worker.counts[0] += 1;
+            worker.counts[1] += u64::from(i);
+            worker.counts[2] += u64::from(d);
+            if let Some(annotator) = &mut worker.annotator {
+                annotator.annotate(record)?;
+            }
+            Ok(())
+        },
+        |worker| (worker.counts, worker.annotator),
+    )?;
     drop(writer);
+    let (mut records_written, mut bi_added, mut bd_added) = (0, 0, 0);
+    for (counts, annotator) in parts {
+        records_written += counts[0];
+        bi_added += counts[1];
+        bd_added += counts[2];
+        if let (Some(fused), Some(part)) = (&mut fused, annotator) {
+            fused.annotator.absorb(part);
+        }
+    }
     let index_type = if targets.iter().any(|(_, len)| *len >= 1 << 29) {
         bam::index::Type::Csi(14)
     } else {
@@ -886,7 +908,7 @@ mod tests {
 
     #[test]
     fn fused_pass_matches_calibrating_then_annotating() -> Result<()> {
-        use crate::alignment_prep::{annotate_bam, AlignmentPrepConfig, Annotator, HEADER_COMMENT};
+        use crate::alignment_prep::{annotate_bam, AlignmentPrepConfig, Annotator};
         let (dir, reference, bam_path) = tiled_fixture()?;
         let config = CalibrationConfig::default();
         let prep = AlignmentPrepConfig {
@@ -898,37 +920,42 @@ mod tests {
         let two_step = dir.join("two_step.bam");
         let first = calibrate_bam(&reference, &bam_path, &calibrated, &config)?;
         let second = annotate_bam(&reference, &calibrated, &two_step, &prep)?;
-        let fused_bam = dir.join("fused.bam");
         let (_, sequences) = crate::read_fasta(&reference)?;
-        let header = bam::Reader::from_path(&bam_path)?.header().clone();
-        let mut annotator = Annotator::new(&sequences, header, &prep)?;
-        let mut annotate = |record: &mut Record| annotator.annotate(record);
-        let fused_first = calibrate_bam_with(
-            &reference,
-            &bam_path,
-            &fused_bam,
-            &config,
-            &BamIo {
-                threads: 3,
-                fast_compression: true,
-            },
-            Some(FusedPass {
-                header_comment: HEADER_COMMENT,
-                on_rewrite: &|| (),
-                record: &mut annotate,
-            }),
-        )?;
-        let fused_second = annotator.finish(&fused_bam);
-        assert_eq!(first.bi_added, fused_first.bi_added);
-        assert_eq!(first.bd_added, fused_first.bd_added);
-        assert_eq!(first.training_loci, fused_first.training_loci);
-        assert_eq!(second.ai_added, fused_second.ai_added);
-        assert_eq!(second.ad_added, fused_second.ad_added);
-        assert_eq!(second.lb_added, fused_second.lb_added);
-        assert_eq!(second.records_written, fused_second.records_written);
-        assert!(second.ad_added > 0 && second.lb_added > 0);
-        assert_eq!(tags(&two_step)?, tags(&fused_bam)?);
-        assert!(fused_first.output_index.exists());
+        for threads in [1, 3] {
+            let fused_bam = dir.join(format!("fused{threads}.bam"));
+            let header = bam::Reader::from_path(&bam_path)?.header().clone();
+            let mut annotator = Annotator::new(&sequences, header, &prep)?;
+            let fused_first = calibrate_bam_with(
+                &reference,
+                &bam_path,
+                &fused_bam,
+                &config,
+                &BamIo {
+                    threads,
+                    fast_compression: true,
+                },
+                Some(FusedPass {
+                    on_rewrite: &|| (),
+                    annotator: &mut annotator,
+                }),
+            )?;
+            let fused_second = annotator.finish(&fused_bam);
+            assert_eq!(first.bi_added, fused_first.bi_added);
+            assert_eq!(first.bd_added, fused_first.bd_added);
+            assert_eq!(first.records_written, fused_first.records_written);
+            assert_eq!(first.training_loci, fused_first.training_loci);
+            assert_eq!(second.ai_added, fused_second.ai_added);
+            assert_eq!(second.ad_added, fused_second.ad_added);
+            assert_eq!(second.lb_added, fused_second.lb_added);
+            assert_eq!(second.records_written, fused_second.records_written);
+            assert_eq!(
+                second.unsupported_indel_records,
+                fused_second.unsupported_indel_records
+            );
+            assert!(second.ad_added > 0 && second.lb_added > 0);
+            assert_eq!(tags(&two_step)?, tags(&fused_bam)?);
+            assert!(fused_first.output_index.exists());
+        }
         fs::remove_dir_all(dir)?;
         Ok(())
     }

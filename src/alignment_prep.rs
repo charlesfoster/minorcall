@@ -1,7 +1,7 @@
 //! Streaming BAM annotation with native base and indel alignment qualities.
 
 use crate::alignment_quality;
-use crate::bam_io::BamIo;
+use crate::bam_io::{self, BamIo};
 use crate::{read_fasta, Reference};
 use anyhow::{bail, Context, Result};
 use rust_htslib::bam::record::{Aux, Record};
@@ -94,7 +94,10 @@ pub const HEADER_COMMENT: &[u8] = b"minorcall_alignment_quality=native_pair_hmm_
 /// BI/BD rewriting pass, by the caller's automatic preparation.
 pub struct Annotator<'a> {
     reference: &'a Reference,
-    header: bam::HeaderView,
+    /// Contig names by reference id.
+    names: Vec<String>,
+    /// The output needs a CSI index because a contig is too long for BAI.
+    csi: bool,
     config: AlignmentPrepConfig,
     summary: AlignmentPrepSummary,
 }
@@ -106,6 +109,7 @@ impl<'a> Annotator<'a> {
         header: bam::HeaderView,
         config: &AlignmentPrepConfig,
     ) -> Result<Self> {
+        let mut names = Vec::new();
         for tid in 0..header.target_count() {
             let id = std::str::from_utf8(header.tid2name(tid))?;
             let Some(seq) = reference.get(id) else {
@@ -114,10 +118,12 @@ impl<'a> Annotator<'a> {
             if header.target_len(tid) != Some(seq.len() as u64) {
                 bail!("BAM and FASTA lengths differ for {id}");
             }
+            names.push(id.to_owned());
         }
         Ok(Self {
             reference,
-            header,
+            names,
+            csi: matches!(index_type_for(&header), bam::index::Type::Csi(_)),
             config: *config,
             summary: AlignmentPrepSummary {
                 method: "native_pair_hmm_v1",
@@ -136,7 +142,7 @@ impl<'a> Annotator<'a> {
             valid_tag(record, b"ad"),
         ];
         if !record.is_unmapped() && record.tid() >= 0 {
-            let id = std::str::from_utf8(self.header.tid2name(record.tid() as u32))?;
+            let id = &self.names[record.tid() as usize];
             let outcome = alignment_quality::annotate_record(
                 record,
                 &self.reference[id],
@@ -165,12 +171,37 @@ impl<'a> Annotator<'a> {
         Ok(())
     }
 
+    /// An annotator for another thread, with an empty summary.
+    pub fn fork(&self) -> Annotator<'a> {
+        Annotator {
+            reference: self.reference,
+            names: self.names.clone(),
+            csi: self.csi,
+            config: self.config,
+            summary: AlignmentPrepSummary {
+                method: self.summary.method,
+                config: self.summary.config,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Add the counts of a forked annotator to this one.
+    pub fn absorb(&mut self, other: Annotator<'_>) {
+        let (a, b) = (&mut self.summary, other.summary);
+        a.records_written += b.records_written;
+        a.lb_added += b.lb_added;
+        a.ai_added += b.ai_added;
+        a.ad_added += b.ad_added;
+        a.unsupported_indel_records += b.unsupported_indel_records;
+        a.unsupported_events += b.unsupported_events;
+        a.skipped_missing_base_qualities += b.skipped_missing_base_qualities;
+        a.skipped_unresolved_alignments += b.skipped_unresolved_alignments;
+    }
+
     /// The summary, with the output BAM and its index recorded.
     pub fn finish(mut self, output_path: &Path) -> AlignmentPrepSummary {
-        let extension = match index_type_for(&self.header) {
-            bam::index::Type::Csi(_) => ".csi",
-            bam::index::Type::Bai => ".bai",
-        };
+        let extension = if self.csi { ".csi" } else { ".bai" };
         self.summary.output_bam = output_path.to_path_buf();
         self.summary.output_index = PathBuf::from(format!("{}{extension}", output_path.display()));
         self.summary
@@ -232,12 +263,19 @@ pub fn annotate_bam_with(
     out_header.push_comment(HEADER_COMMENT);
     let mut writer = io.writer(output_path, &out_header)?;
     let mut reader = io.reader(bam_path)?;
-    for record in reader.records() {
-        let mut record = record?;
-        annotator.annotate(&mut record)?;
-        writer.write(&record)?;
-    }
+    let template = &annotator;
+    let parts = bam_io::rewrite(
+        &mut reader,
+        &mut writer,
+        io.threads,
+        || Ok(template.fork()),
+        |worker, record| worker.annotate(record),
+        |worker| worker,
+    )?;
     drop(writer);
+    for part in parts {
+        annotator.absorb(part);
+    }
     io.index(output_path, index_type_for(&header))?;
     Ok(annotator.finish(output_path))
 }
