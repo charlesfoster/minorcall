@@ -126,6 +126,4 @@ bcftools view -Oz -o calls.vcf.gz calls.vcf
 bcftools view -Ob -o calls.bcf calls.vcf
 ```
 
-The workspace reserves `.git`, so this repository stores its Git data in `.minorcall-git`. On `dev`, use `./git-minorcall status`, `./git-minorcall switch main`, and `./git-minorcall switch dev`. The metadata directory is ignored and stays in this working directory; for a normal clone, Git will use an ordinary `.git` directory.
-
 `benchmarks/run_sweep.py` requires the installed `lofreq`, `samtools`, and `bcftools`. `minorcall` itself requires none of these executables. For publication, MIT is proposed for the crate; see [LICENSE](LICENSE). No LoFreq C files or bundled third-party source were copied into this crate.

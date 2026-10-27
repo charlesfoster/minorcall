@@ -1,8 +1,0 @@
-#!/bin/sh
-# The workspace reserves .git. Keep the repository in .minorcall-git instead.
-set -eu
-cd "$(dirname "$0")"
-if [ -d .minorcall-git ]; then
-    exec git --git-dir=.minorcall-git --work-tree=. "$@"
-fi
-exec git "$@"
