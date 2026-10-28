@@ -124,23 +124,37 @@ Context factors remove motif noise at no recall cost; dispersion removes site-le
 
 Independent check on public data: 40 MiSeq runs of synthetic influenza mixtures (`PRJNA865369`; wild-type and variant RNA at 0.4-50% variant frequency and 10^3-10^7 copies; 43 truth SNVs per run in PB2, HA and NA, 5,391 bp). At default settings the context model leaves recall at 0.983 (calibrated 0.984; LoFreq 0.946; iVar 0.753) and cuts SNV false positives from 1,502 to 124 and total false positives from 3,438 to 1,797. Indel false positives (1,673) remain, 98% of them 1 bp and 63% in homopolymers of 4 or more. One replicate per cell; amplification errors cannot be separated from sequencing errors, so false positives are an upper bound.
 
+**`LPERR` as a ranking score.** `PERR` is floored at 1e-30, so on the influenza runs above 1,942 of the candidates tie at the top score (precision 0.855) and sweeping `PERR` reaches best F1 0.907 against 0.964 for ranking the same candidates by allele fraction. `LPERR` is the unfloored `-log10` of the same tail, computed from the linear Poisson-binomial tail while it is above 1e-250 and by an exponentially tilted exact recomputation below that (checked against closed binomial tails from 1e-5 to below 1e-1000 to relative 1e-9; the 1,000x and 3,000x benchmark BAMs reach `LPERR` 527 and 1,568). It leaves `PERR`, `PCORR`, and every filter unchanged (20,930 records of the 1,000x BAM identical apart from the new field) and does not change calling time measurably (2.34 s against 2.27 s, 4 threads, minimum of 5). On 9 of the 40 influenza runs (copy numbers 3, 5, 7 at expected frequencies 0.5, 0.0313, 0.0039; every candidate swept, 387 truth instances, default PASS point recall 0.977, precision 0.503):
+
+| Ranking | best F1 | recall at precision >= 0.90 |
+|---|---|---|
+| `PERR` | 0.854 | not reached |
+| `LPERR` | 0.877 | 0.824 |
+| `LPERR`, AF >= 0.005 | 0.944 | 0.979 |
+| `PERR`, AF >= 0.005 | 0.944 | 0.979 |
+| AF | 0.955 | 0.995 |
+
+`LPERR` separates the 364 candidates tied at the `PERR` floor (316 true) and lifts the best F1 from 0.854 to 0.877, but the dominant false positives are significant, low-fraction recurrent artefacts, so an allele-fraction floor does more than any significance score; once one is applied the floor in `PERR` no longer matters on these data. Where the context model's dispersion applies, `LPERR` multiplies the exact tail by the negative-binomial to Poisson ratio even below the floor, where `PERR` uses the (more conservative) negative-binomial tail alone.
+
 Indel calibration by base. On `nCoV_714_psg_0` with BI/BD stripped (3.4k depth), the length-only calibration passes 185 SNVs and 315 indels; 213 of the 228 one-base deletions delete a G. With `--snv-model context` (which also bins BI/BD by the deleted base and cross-fits) the totals are 44 SNVs and 175 indels, G deletions fall from 213 to 67, and `persistence_check.py` finds 64% of SNVs and 40% of indels persisting in the other passages (excess over chance 0.62 and 0.37) against 51% and 22% (0.48 and 0.19) before. Flanking-base context for indels, and the other passages, are not yet checked.
 
 ## Indel site-to-site variation (default; `--disable-context-model` removes it)
 
 Diagnosis (event-type p-value, PERR, per anchor and type, at non-variant anchors; 8 influenza runs, observed/expected counts of anchors below a level; every indel call there is a false positive). Before the change, deletions in runs of 4 bases were 7x over at p<0.01 and 350x over at p<1e-4, runs of 5+ 14x and 800-1,300x, insertions similar from run length 3, and the excess grew monotonically with run length. By deleted/following base A was worst (deletions 21x over at p<1e-3, insertions 14x), C and G insertions least (2-4x). In SARS-CoV-2 psg_0 even 1-2 base runs were 13-15x over at p<1e-3 (one-base G deletions); psg_27 was nearly calibrated except runs of 3+. The pooled (base, run length) rate is correct on average; the failure is a heavy tail of hotspot anchors.
 
-Change: `phi` per type and run-length class, fitted in the BI/BD calibration pass from cross-fitted expectations and applied through the SNV model's negative-binomial widening (`error_model::widen_tail`). Unbounded, the fit reaches the search limit (about 16) and removed a fifth of true 1-2% indels in the errsim suite; capping at 1 is the compromise (cap 0.5: 110/126 recall, 15 FP; 1: 108/126, 11 FP; 2: 103/126, 6 FP; off: 111/126, 21 FP on errsim, 1 bp-plus indels, PASS, 14 datasets).
+Change: `phi` per type and run-length class, fitted in the BI/BD calibration pass from cross-fitted expectations and applied through the SNV model's negative-binomial widening (`error_model::widen_scored_tail`, which also widens `LPERR`). Unbounded, the fit reaches the search limit (about 16) and removed a fifth of true 1-2% indels in the errsim suite; capping at 1 is the compromise (cap 0.5: 110/126 recall, 15 FP; 1: 108/126, 11 FP; 2: 103/126, 6 FP; off: 111/126, 21 FP on errsim, 1 bp-plus indels, PASS, 14 datasets).
 
 Results (default settings, PASS indels; SNV calls identical in every run):
 
 | data | before | after |
 |---|---|---|
 | influenza, 8 runs, indel FP | 374 (G one-base deletions 43) | 41 (5) |
-| SARS-CoV-2 psg_0 | 175 (G one-base deletions 67; 29% persist) | 24 (0; 54% persist, 13 of the 50 persistent calls kept) |
+| SARS-CoV-2 psg_0 | 175 (G one-base deletions 67) | 24 (0) |
 | SARS-CoV-2 psg_12 | 22 | 7 |
-| SARS-CoV-2 psg_27 | 32 (66% persist, 21) | 13 (69%, 9 kept) |
+| SARS-CoV-2 psg_27 | 32 | 13 |
 | errsim suite (14 datasets), true indels found / FP indels | 111/126 / 21 | 108/126 / 11 |
+
+The claim for this change rests on the influenza mixtures (the truth set has no indels, so every indel call there is a false positive: 374 -> 41) and on the injected-error oracle simulation, where it costs about 3% of true indels (111 -> 108 of 126). The passage series is not evidence for or against it. Persistence across passages was measured (psg_0: 50 of 175 indel calls recur in sibling passages before, 13 of 24 after; psg_27: 21 of 32 before, 9 of 13 after), but recurrence is only weak concordance: recurrent indels may be reproducible artefacts of the sequencing, alignment or LoFreq-derived indel-quality pipeline rather than biology. The 37 persistent psg_0 calls the change removes may be such artefacts, and that cannot be resolved with these data.
 
 Calling time on a 5.4 kb influenza run (4 threads) is unchanged (21.4 s before and after). Remaining miscalibration: runs of 4+ at p<1e-4 are still 5-90x over, and the cap trades power for calibration, so real low-frequency indels in homopolymers at shallow depth are the cost. Commands: `benchmarks/harness/persistence_check.py` for persistence; the errsim suite for recall.
 
@@ -175,3 +189,7 @@ Recall by class (spike truth, all sets above): SNV 37/56, indel 1 bp 88/105, 2-1
 **Real passages** (13 BAMs of 125,000 to 370,000 read pairs, Midnight v2 scheme): PASS alleles main 2,332, new default 2,350, with the three filters 2,271. `read-position` removes 66 of 2,350 (34 of 1,517 outside passage 0, whose library differs: 32 calls, with a G>T cluster, and only 79% of its fragments lie inside a Midnight amplicon against 95.5 to 99.7% in the others), `independence` 6, `amplicon` 11. The alleles `read-position` removes recur across passages as often as the rest (0.74 against 0.78), so there is no evidence they are more artefactual than kept calls and the filters stay opt-in. Only 14% of PASS calls fall in an amplicon overlap with enough assignable molecules to be tested; a cluster at 28918-28981 (SARSCoV_1200_28/29) with alternate reads only in amplicon 29 is tested but already removed by the strand test. C23525T at 78 to 98% has no alternate reads in amplicon 24, consistent with a primer-site dropout; `--amplicon-max-af` keeps it.
 
 **Amplicon scheme from reads.** Read starts and ends do not reveal the scheme in these tagmented libraries: 0.1 to 0.5% of forward read starts lie within 3 bp of a primer start. Fragments do respect it (95.5 to 99.7% lie inside one amplicon of the Midnight scheme and 3 to 30 times fewer fragments span its overlaps than span shifted control windows, in passages 1 to 33), so a scheme can be checked against a sample but was not inferred. Calling cost is unchanged within noise (8.3 to 9.1 s against 8.3 to 8.5 s on `nCoV_714_psg_27`, 4 threads).
+
+## Reads that overhang a contig end
+
+On the public influenza mixtures the reference is CDS-only, so reads starting at NA:1 carry an 8-21 bp leading soft clip. Extended BAQ aligned the clipped bases too, could not place them past the contig start, and set the quality of every aligned base to zero, so the alternate reads at NA:42 looked like certain errors (error probability 1 for 2,696 of 6,672 observations in one run, PERR = 1 at up to 30% allele fraction). htslib's own `calmd` BAQ and the native `lb` (which copies LoFreq's window logic) behave the same, which is why LoFreq misses the site. Soft-clipped bases beyond the contig ends are now excluded before the alignment model runs. On SARS-CoV-2 passage 27 the PASS set is unchanged and only evidence values for 110 candidates within about 150 bp of the genome start differ; on the influenza runs checked NA:42 T>C is recovered in 6 of 7, with at most one extra low-frequency PASS call per run at contig edges.

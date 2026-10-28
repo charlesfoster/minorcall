@@ -106,6 +106,8 @@ def validate(path, reference):
                     raise ValueError(f"undeclared INFO {key}")
             allele_fields = ["AF", "PERR", "PCORR", "PMETHOD", "SBP", "SAF", "SAR", "MMQ", "AS_FILTER", "SOR"]
             allele_fields += ["MIQ", "MIAQ", "UNSCORED"] if indel_record else ["MBQ", "MAQ"]
+            if ("INFO", "LPERR") in declarations:
+                allele_fields.append("LPERR")
             for key in allele_fields:
                 if len(info[key]) != len(alts):
                     raise ValueError(f"wrong {key} Number=A cardinality")
@@ -150,6 +152,11 @@ def validate(path, reference):
                     raise ValueError("AF conflicts with AD/DP")
                 if not (0 < p <= 1 and 0 <= corrected <= 1 and 0 <= sbp <= 1):
                     raise ValueError("p-value outside probability range")
+                if "LPERR" in info:
+                    lperr = float(info["LPERR"][i])
+                    # Unfloored, so at least as significant as the floored PERR.
+                    if not math.isfinite(lperr) or lperr < 0 or lperr < -math.log10(p) - 1e-3:
+                        raise ValueError("LPERR conflicts with PERR")
                 family_tests = indel_tests if indel_record else ntests
                 if not math.isclose(corrected, min(1.0, p * family_tests), rel_tol=2e-6, abs_tol=1e-300):
                     raise ValueError("PCORR conflicts with PERR and test count")
@@ -204,7 +211,7 @@ def validate(path, reference):
     for key in ["minorcall_min_depth", "minorcall_min_alt_count", "minorcall_alpha", "minorcall_strand_alpha"]:
         if key not in settings:
             raise ValueError(f"missing declared filter setting {key}")
-    for key in ["AF", "PERR", "PCORR", "PMETHOD", "SBP", "SAF", "SAR", "MBQ", "MMQ", "MAQ", "AS_FILTER"]:
+    for key in ["AF", "PERR", "PCORR", "PMETHOD", "SBP", "SAF", "SAR", "MBQ", "MMQ", "MAQ", "AS_FILTER"] + (["LPERR"] if ("INFO", "LPERR") in declarations else []):
         if not re.search(rf"Number=A,Type=", declarations.get(("INFO", key), "")):
             raise ValueError(f"wrong INFO declaration for {key}")
     if "Number=R,Type=Integer" not in declarations.get(("INFO", "AD"), ""):

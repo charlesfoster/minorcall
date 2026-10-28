@@ -645,30 +645,60 @@ impl ErrorModel {
     /// Widen a Poisson-binomial tail for site-level over-dispersion. `p` is the
     /// tail floored at [`P_FLOOR`], `total` the expected count and `scaled` the
     /// part of it that varies from site to site.
+    #[cfg(test)]
     pub(crate) fn widen(&self, p: f64, count: usize, total: f64, scaled: f64) -> f64 {
+        self.widen_scored(p, p.ln(), count, total, scaled).0
+    }
+
+    /// [`ErrorModel::widen`] plus a floor-free log-scale companion for the
+    /// reported score. `ln_p` is the natural log of the unfloored tail. The
+    /// second value uses the exact tail times the wide-to-Poisson ratio
+    /// throughout, so it is continuous across the floor; it is never less
+    /// significant than `ln` of the (floored, more conservative) first value.
+    pub(crate) fn widen_scored(
+        &self,
+        p: f64,
+        ln_p: f64,
+        count: usize,
+        total: f64,
+        scaled: f64,
+    ) -> (f64, f64) {
         match self {
-            ErrorModel::Context(c) => widen_tail(p, count, total, scaled, c.dispersion),
-            _ => p,
+            ErrorModel::Context(c) => {
+                widen_scored_tail(p, ln_p, count, total, scaled, c.dispersion)
+            }
+            _ => (p, ln_p),
         }
     }
 }
 
-/// [`ErrorModel::widen`] for a given gamma variance `phi` of the site-varying
-/// part of the error rate; shared with the indel model.
-pub(crate) fn widen_tail(p: f64, count: usize, total: f64, scaled: f64, phi: f64) -> f64 {
+/// [`ErrorModel::widen_scored`] for a given gamma variance `phi` of the
+/// site-varying part of the error rate; shared with the indel model.
+pub(crate) fn widen_scored_tail(
+    p: f64,
+    ln_p: f64,
+    count: usize,
+    total: f64,
+    scaled: f64,
+    phi: f64,
+) -> (f64, f64) {
     if phi <= 0.0 {
-        return p;
+        return (p, ln_p);
     }
     let Some((ln_wide, ln_narrow)) = dispersion_tails(count, total, scaled, phi) else {
-        return p;
+        return (p, ln_p);
     };
+    let ln_scored = (ln_p + ln_wide - ln_narrow).min(0.0).max(ln_p);
     if p > P_FLOOR {
         // The Poisson-binomial tail times how much wider the site-varying tail
         // is than the Poisson one.
-        (p.ln() + ln_wide - ln_narrow).min(0.0).exp().max(p)
+        (
+            (p.ln() + ln_wide - ln_narrow).min(0.0).exp().max(p),
+            ln_scored,
+        )
     } else {
         // The exact tail underflowed; the wide tail alone decides.
-        ln_wide.exp().clamp(P_FLOOR, 1.0)
+        (ln_wide.exp().clamp(P_FLOOR, 1.0), ln_scored)
     }
 }
 
@@ -1151,6 +1181,30 @@ mod tests {
             contextual: false,
         });
         assert_eq!(plain.widen(narrow, 12, 3.0, 3.0), narrow);
+    }
+
+    #[test]
+    fn scored_tail_matches_the_decision_tail_and_goes_below_the_floor() {
+        let model = ErrorModel::Context(ContextModel {
+            folds: Vec::new(),
+            dispersion: 0.5,
+            contextual: false,
+        });
+        // Above the floor the log score is the log of the decision tail.
+        let narrow = ln_count_tail(12, 3.0, 0.0).exp();
+        let (p, ln_p) = model.widen_scored(narrow, narrow.ln(), 12, 3.0, 3.0);
+        assert_eq!(p, model.widen(narrow, 12, 3.0, 3.0));
+        assert!((ln_p - p.ln()).abs() < 1e-9, "{ln_p} vs {}", p.ln());
+        // Below the floor the decision tail is clamped; the score is not, and
+        // is never less significant than the clamped decision tail, and widening
+        // only moves it up from the exact log tail.
+        let ln_deep = -2000.0;
+        let (p, ln_p) = model.widen_scored(P_FLOOR, ln_deep, 200, 0.5, 0.5);
+        assert!(p >= P_FLOOR);
+        assert!(
+            ln_p >= ln_deep && ln_p <= p.ln() && ln_p.is_finite(),
+            "{ln_p}"
+        );
     }
 
     #[test]

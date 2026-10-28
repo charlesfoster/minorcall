@@ -345,6 +345,69 @@ fn window(record: &Record, reference_len: usize) -> Option<Window> {
     (end > start).then_some(Window { start, end, band })
 }
 
+/// A copy of `record` without the soft-clipped query bases that hang off either
+/// end of the contig, with the number of bases removed from each end.
+///
+/// The extended BAQ model aligns soft-clipped ends too. A clip that overhangs
+/// the contig (a read running into a UTR the reference record lacks) has no
+/// reference to align to, so the model cannot place the read and gives every
+/// aligned base a quality of zero. Returns `None` when nothing overhangs.
+pub fn trim_overhang(record: &Record, reference_len: usize) -> Option<(Record, usize, usize)> {
+    let cigar = record.cigar();
+    let ops: Vec<Cigar> = cigar
+        .iter()
+        .copied()
+        .filter(|op| !matches!(op, Cigar::HardClip(_)))
+        .collect();
+    if ops.len() < 2 || record.pos() < 0 {
+        return None;
+    }
+    let clip = |op: &Cigar| match *op {
+        Cigar::SoftClip(n) => n as usize,
+        _ => 0,
+    };
+    let (lead, trail) = (clip(&ops[0]), clip(&ops[ops.len() - 1]));
+    let room_before = record.pos() as usize;
+    let room_after = reference_len.saturating_sub(cigar.end_pos() as usize);
+    let lead_trim = lead - lead.min(room_before);
+    let trail_trim = trail - trail.min(room_after);
+    if lead_trim == 0 && trail_trim == 0 {
+        return None;
+    }
+    let mut trimmed_ops = ops.clone();
+    let last = trimmed_ops.len() - 1;
+    if lead_trim > 0 {
+        trimmed_ops[0] = Cigar::SoftClip((lead - lead_trim) as u32);
+    }
+    if trail_trim > 0 {
+        trimmed_ops[last] = Cigar::SoftClip((trail - trail_trim) as u32);
+    }
+    trimmed_ops.retain(|op| !matches!(op, Cigar::SoftClip(0)));
+    let sequence = record.seq().as_bytes();
+    let qualities = record.qual();
+    let keep = lead_trim..sequence.len().checked_sub(trail_trim)?;
+    let mut trimmed = Record::new();
+    trimmed.set(
+        record.qname(),
+        Some(&rust_htslib::bam::record::CigarString(trimmed_ops)),
+        &sequence[keep.clone()],
+        &qualities[keep],
+    );
+    trimmed.set_tid(record.tid());
+    trimmed.set_pos(record.pos());
+    trimmed.set_flags(record.flags());
+    trimmed.set_mapq(record.mapq());
+    Some((trimmed, lead_trim, trail_trim))
+}
+
+fn pad_tag(tag: Vec<u8>, lead: usize, trail: usize, fill: impl Fn(usize) -> u8) -> Vec<u8> {
+    let tail = lead + tag.len();
+    let mut padded: Vec<u8> = (0..lead).map(&fill).collect();
+    padded.extend(tag);
+    padded.extend((0..trail).map(|i| fill(tail + i)));
+    padded
+}
+
 /// Length of the longest CIGAR insertion or deletion on the record.
 pub fn longest_event(record: &Record) -> usize {
     record
@@ -589,29 +652,42 @@ pub fn annotate_record(
         summary.skipped_missing_base_qualities = true;
         return Ok(summary);
     }
-    let Some(region) = window(record, reference.len()) else {
+    // Model the read without clipped bases that lie beyond the contig ends;
+    // those bases keep their original qualities and carry no event tags.
+    let trimmed = trim_overhang(record, reference.len());
+    let (model, lead, trail) = match &trimmed {
+        Some((copy, lead, trail)) => (copy, *lead, *trail),
+        None => (&*record, 0, 0),
+    };
+    let Some(region) = window(model, reference.len()) else {
         summary.skipped_unresolved_alignment = true;
         return Ok(summary);
     };
-    let query = record.seq().as_bytes();
+    let query = model.seq().as_bytes();
     let Some(posterior) = glocal(
         &reference[region.start..region.end],
         &query,
-        record.qual(),
+        model.qual(),
         region.band,
     ) else {
         summary.skipped_unresolved_alignment = true;
         return Ok(summary);
     };
     debug_assert_eq!(posterior.ref_len, region.end - region.start);
-    if need_lb {
-        let lb = extended_baq(record, &posterior, region.start);
+    let lb = need_lb.then(|| {
+        let original = record.qual();
+        let lb = extended_baq(model, &posterior, region.start);
+        pad_tag(lb, lead, trail, |i| original[i].min(MAX_PHRED) + 33)
+    });
+    let events = need_idaq.then(|| event_tags(model, reference, &region, &posterior, max_event));
+    if let Some(lb) = lb {
         put_tag(record, b"lb", &lb)?;
         summary.lb_added = true;
     }
-    if need_idaq {
-        let (ai, ad, unsupported) = event_tags(record, reference, &region, &posterior, max_event);
+    if let Some((ai, ad, unsupported)) = events {
         summary.unsupported_events = unsupported;
+        let pad = |tag: Option<Vec<u8>>| tag.map(|t| pad_tag(t, lead, trail, |_| b'~'));
+        let (ai, ad) = (pad(ai), pad(ad));
         if let Some(ai) = ai {
             if redo || !tag_valid(record, b"ai") {
                 put_tag(record, b"ai", &ai)?;
@@ -685,6 +761,74 @@ mod tests {
             assert_ne!(ad.as_bytes()[4], b'~');
         }
         Ok(())
+    }
+
+    const CDS: &[u8] = b"ATGAATCCAAACCAAAAGATAATAACCATTGGTTCGGTCTGCATGACAATTGGAATGGCTAACTTAATATTAC";
+
+    fn lb_of(record: &Record) -> Vec<u8> {
+        let Aux::String(lb) = record.aux(b"lb").expect("lb tag") else {
+            panic!("string tag")
+        };
+        lb.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn clip_beyond_contig_start_does_not_zero_the_read() -> Result<()> {
+        // 12 bases of UTR missing from the reference precede the CDS.
+        let mut sequence = b"GAGCAAAAGCAG".to_vec();
+        sequence.extend_from_slice(&CDS[..50]);
+        let mut r = read(
+            vec![Cigar::SoftClip(12), Cigar::Match(50)],
+            &sequence,
+            false,
+        );
+        let summary = annotate_record(&mut r, CDS, false, true, LOFREQ_MAX_EVENT)?;
+        assert!(summary.lb_added);
+        let lb = lb_of(&r);
+        assert_eq!(lb.len(), sequence.len());
+        // Clipped bases keep their base qualities; aligned bases stay confident.
+        assert!(lb[..12].iter().all(|&q| q == 40 + 33));
+        assert!(lb[12..].iter().all(|&q| q >= 30 + 33), "{lb:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn clip_beyond_contig_end_does_not_zero_the_read() -> Result<()> {
+        let tail = &CDS[CDS.len() - 40..];
+        let mut sequence = tail.to_vec();
+        sequence.extend_from_slice(b"TTTGGCCAAT");
+        let mut r = read(
+            vec![Cigar::Match(40), Cigar::SoftClip(10)],
+            &sequence,
+            false,
+        );
+        r.set_pos((CDS.len() - 40) as i64);
+        annotate_record(&mut r, CDS, false, true, LOFREQ_MAX_EVENT)?;
+        let lb = lb_of(&r);
+        assert_eq!(lb.len(), sequence.len());
+        assert!(lb[..40].iter().all(|&q| q >= 30 + 33), "{lb:?}");
+        assert!(lb[40..].iter().all(|&q| q == 40 + 33));
+        Ok(())
+    }
+
+    #[test]
+    fn trim_overhang_only_removes_what_hangs_off_the_contig() {
+        let sequence = vec![b'A'; 30];
+        let mut r = read(
+            vec![Cigar::SoftClip(10), Cigar::Match(20)],
+            &sequence,
+            false,
+        );
+        // Fully inside the contig: nothing to remove.
+        r.set_pos(10);
+        assert!(trim_overhang(&r, 100).is_none());
+        // Four of the ten clipped bases lie before the contig start.
+        r.set_pos(6);
+        let (copy, lead, trail) = trim_overhang(&r, 100).expect("overhang");
+        assert_eq!((lead, trail), (4, 0));
+        assert_eq!(copy.seq_len(), 26);
+        assert_eq!(copy.cigar().to_string(), "6S20M");
+        assert_eq!(copy.pos(), 6);
     }
 
     #[test]
