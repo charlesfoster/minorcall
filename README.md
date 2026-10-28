@@ -118,6 +118,20 @@ Three filters use this evidence and are off unless named in `--artifact-filters`
 
 `--amplicons` takes a BED of whole amplicons (BED3/BED4, primers included) or an ARTIC-style six-column primer scheme whose `+` and `-` primers with the same name (less `_LEFT`/`_RIGHT` or `_F`/`_R` and `_alt`) are paired; primers without a partner are ignored and counted. A molecule is assigned to an amplicon only if its fragment lies inside that amplicon and no other (within 10 bp). The evidence is computed only for alleles that pass the error test; the audit JSON counts alleles carrying each filter and those it alone removed.
 
+### Goals: `--min-af`, `--profile` and the single-sample limit
+
+`--min-af F` (default 0, off) states the lowest allele fraction you care about: alleles whose `AD/DP` is below `F` get the filter `LOW_AF` and do not PASS. Nothing else changes (`DP`, `AD`, `AF`, `PERR`, `PCORR`, `LPERR` and every other filter are as without it); `--min-af-indel` sets a separate floor for indels. A `--profile` is a documented bundle of that floor, not another model; explicit flags override it:
+
+| `--profile` | floor | meant for |
+|---|---|---|
+| `surveillance` | 5% | consensus-level changes, transmission |
+| `within-host` | 1% | within-host minor variants |
+| `ultra-low` | SNV 0.25%, indel 0.5% | variants below 1%; needs replicates or a negative control |
+
+Measured on the influenza mixtures and the injected-error simulator, the context model makes an allele-fraction floor cheap above about 1-2% and the floor is what separates the goals (tables in `docs/dev_validation.md`). Below 1% the limit is the data, not the caller: recurrent site-specific errors at a constant 0.2-0.9% (RT-PCR, polymerase and sequencing hotspots) look exactly like real minor variants in any one sample, for every caller. In our benchmarks LoFreq at its defaults made as many or more false positives than minorcall (influenza subset, SNV false positives per run at no floor: LoFreq 33.9, calibrated minorcall 36.7, context model 2.8; mixed simulator preset, per dataset: LoFreq 79.5, calibrated 28.5, context 0.5). `ultra-low` therefore prints, and its help says, that its calls must be confirmed with replicate libraries or a negative control.
+
+No per-sample "noise floor" is estimated: counting significant calls by allele fraction cannot separate genuine low-frequency variants from artefacts, and an automatic floor built on it lowered F1 (see the validation notes). Instead the audit JSON has `significant_calls_by_af` (alleles that pass every filter except `LOW_AF`, per allele-fraction band and per 10 kb, SNV and indel separately, plus how many `--min-af` removed), and the terminal report prints a notice when at least three such calls and at least one per 10 kb lie below 1%.
+
 ## Compatibility and intentional differences
 
 | Area | LoFreq 2.1.5 | minorcall dev |
