@@ -402,7 +402,7 @@ class IndelIntegration(unittest.TestCase):
             auto = directory / "auto.vcf"
             command = [str(self.binary), "call", "--reference", str(fasta),
                        "--bam", str(bam), "--output", str(auto), "--call-indels",
-                       "--no-default-filter", "--min-alt-count", "3"]
+                       "--no-default-filter", "--min-alt-count", "3", "--keep-indelqual"]
             result = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertGreater(validate(auto, fasta), 0)

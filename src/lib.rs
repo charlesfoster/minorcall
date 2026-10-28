@@ -147,9 +147,12 @@ pub struct CallerConfig {
     /// omitted from output when false.
     pub emit_filtered: bool,
     pub output_format: OutputFormat,
-    /// Fill missing BI/BD tags with the internal empirical calibration before
-    /// indel calling. Existing valid tags are preserved.
+    /// Estimate BI/BD tags with the internal empirical calibration before
+    /// indel calling. When false, supplied tags are required.
     pub auto_indelqual: bool,
+    /// With `auto_indelqual`, replace BI/BD tags already on the reads (for
+    /// example LoFreq Dindel qualities) rather than keeping them.
+    pub recalibrate_indelqual: bool,
     /// Compute missing lb and ai/ad alignment qualities internally using the
     /// native pair-HMM. Existing valid tags are preserved.
     pub auto_alnqual: bool,
@@ -194,6 +197,7 @@ impl Default for CallerConfig {
             emit_filtered: false,
             output_format: OutputFormat::Vcf,
             auto_indelqual: true,
+            recalibrate_indelqual: true,
             auto_alnqual: true,
             indel_calibration_max_phred: calibration::CalibrationConfig::default().max_phred,
             snv_calibration: true,
@@ -1218,7 +1222,8 @@ pub fn call_to_vcf_with_progress(
     };
     let need_indel_quality = cfg.call_indels
         && cfg.auto_indelqual
-        && missing_indel_tags(bam_path, cfg.min_mapq, cfg.exclude_duplicates, &scan_io)?;
+        && (cfg.recalibrate_indelqual
+            || missing_indel_tags(bam_path, cfg.min_mapq, cfg.exclude_duplicates, &scan_io)?);
     // BI/BD tags do not affect which alignment tags are missing, so this can be
     // decided on the input even when BI/BD are about to be added.
     let need_alignment_quality = cfg.auto_alnqual
@@ -1234,6 +1239,7 @@ pub fn call_to_vcf_with_progress(
         max_depth: cfg.max_depth as u32,
         max_phred: cfg.indel_calibration_max_phred,
         context: cfg.context_model,
+        overwrite: cfg.recalibrate_indelqual,
         ..Default::default()
     };
     let prep_config = alignment_prep::AlignmentPrepConfig {

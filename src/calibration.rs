@@ -4,8 +4,8 @@
 //! Dindel model and not a per-read posterior probability. Sites with a likely
 //! real alternate indel are excluded from training; residual rare variants
 //! inflate the estimated error rate rather than creating spurious confidence.
-//! Existing BI/BD values are preserved. This module does not infer ai/ad
-//! alignment-quality tags.
+//! Existing BI/BD values are preserved unless `CalibrationConfig::overwrite`
+//! is set. This module does not infer ai/ad alignment-quality tags.
 
 use crate::alignment_prep::{self, Annotator};
 use crate::bam_io::{self, BamIo};
@@ -49,6 +49,9 @@ pub struct CalibrationConfig {
     /// homopolymer-length bin.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub context: bool,
+    /// Replace BI/BD tags already on a read instead of keeping them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub overwrite: bool,
 }
 
 impl Default for CalibrationConfig {
@@ -62,6 +65,7 @@ impl Default for CalibrationConfig {
             prior_observations: 200.0,
             max_phred: 60,
             context: false,
+            overwrite: false,
         }
     }
 }
@@ -763,7 +767,7 @@ fn tag_valid(r: &Record, tag: &[u8]) -> Result<bool> {
 struct TagWorker<'a, 'r> {
     tile: ReferenceTile<'a>,
     annotator: Option<Annotator<'r>>,
-    /// Records, BI tags added, BD tags added.
+    /// Records, BI tags written, BD tags written.
     counts: [u64; 3],
 }
 
@@ -772,9 +776,10 @@ fn add_tags(
     reference: &mut ReferenceTile<'_>,
     iq: &PhredTables,
     dq: &PhredTables,
+    overwrite: bool,
 ) -> Result<(bool, bool)> {
-    let add_i = !tag_valid(r, b"BI")?;
-    let add_d = !tag_valid(r, b"BD")?;
+    let add_i = overwrite || !tag_valid(r, b"BI")?;
+    let add_d = overwrite || !tag_valid(r, b"BD")?;
     if !add_i && !add_d {
         return Ok((false, false));
     }
@@ -809,9 +814,15 @@ fn add_tags(
         }
     }
     if add_i {
+        if overwrite {
+            let _ = r.remove_aux(b"BI");
+        }
         r.push_aux(b"BI", Aux::String(std::str::from_utf8(&bi)?))?;
     }
     if add_d {
+        if overwrite {
+            let _ = r.remove_aux(b"BD");
+        }
         r.push_aux(b"BD", Aux::String(std::str::from_utf8(&bd)?))?;
     }
     Ok((add_i, add_d))
@@ -941,6 +952,7 @@ pub fn calibrate_bam_with(
                 &mut worker.tile,
                 &insertion_tables,
                 &deletion_tables,
+                config.overwrite,
             )?;
             worker.counts[0] += 1;
             worker.counts[1] += u64::from(i);

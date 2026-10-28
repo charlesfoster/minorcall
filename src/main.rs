@@ -386,6 +386,10 @@ struct CallArgs {
     /// Require BI/BD tags and skip automatic calibration when they are absent.
     #[arg(long, global = true, help_heading = "Alignment and indels")]
     require_indelqual: bool,
+    /// Keep BI/BD tags already in the BAM (for example from `lofreq indelqual`)
+    /// instead of recalibrating them; reads without tags are still calibrated.
+    #[arg(long, global = true, help_heading = "Alignment and indels")]
+    keep_indelqual: bool,
     /// Require existing lb and ai/ad tags; skip native alignment preparation.
     #[arg(long, global = true, help_heading = "Alignment and indels")]
     require_alnqual: bool,
@@ -536,6 +540,7 @@ fn run_calibration(args: CalibrateArgs) -> Result<()> {
         prior_observations: args.prior_observations,
         max_phred: args.max_phred,
         context: !args.disable_context_model,
+        overwrite: false,
     };
     let audit_path = args
         .audit
@@ -667,6 +672,7 @@ fn run_call(args: CallArgs) -> Result<()> {
             LongIndelArg::Pass => LongIndelPolicy::Pass,
         },
         auto_indelqual: !args.require_indelqual,
+        recalibrate_indelqual: !args.keep_indelqual,
         auto_alnqual: !args.require_alnqual,
         indel_calibration_max_phred: args.indel_calibration_max_phred,
         snv_calibration: !args.no_snv_calibration
@@ -802,6 +808,7 @@ fn run_call(args: CallArgs) -> Result<()> {
                     LongIndelPolicy::Pass => "pass",
                 },
                 "auto_indelqual": cfg.auto_indelqual,
+                "recalibrate_indelqual": cfg.recalibrate_indelqual,
                 "auto_alnqual": cfg.auto_alnqual,
                 "emit_filtered": cfg.emit_filtered,
                 "min_af": cfg.min_af, "min_af_indel": cfg.min_af_indel,

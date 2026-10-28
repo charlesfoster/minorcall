@@ -269,7 +269,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
     let mut prepare: Vec<String> = Vec::new();
     if let Some(c) = &s.auto_indel_calibration {
         prepare.push(format!(
-            "{} BI/BD calibrated: {} BI + {} BD tags added ({} training loci)",
+            "{} BI/BD calibrated: {} BI + {} BD tags written ({} training loci)",
             style.ok(),
             thousands(c.bi_added),
             thousands(c.bd_added),
