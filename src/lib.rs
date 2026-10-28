@@ -17,6 +17,8 @@ pub mod bam_io;
 pub mod calibration;
 mod error_model;
 pub mod indel;
+pub mod noise_floor;
+pub mod profile;
 mod read_identity;
 pub mod report;
 mod snv_model;
@@ -160,6 +162,12 @@ pub struct CallerConfig {
     /// With `snv_calibration`, also model sequence context, cycle, strand and
     /// site-to-site variation (see the `error_model` module).
     pub context_model: bool,
+    /// Lowest allele fraction wanted: SNV (and, below, indel) alleles under it get
+    /// `LOW_AF`. 0 disables the floor.
+    pub min_af: f64,
+    pub min_af_indel: f64,
+    /// Name of the `--profile` that supplied the floors, for the header and audit.
+    pub profile: Option<&'static str>,
     /// Strand test, independent-support, read-position and amplicon evidence.
     pub artifact: artifact::ArtifactConfig,
 }
@@ -190,6 +198,9 @@ impl Default for CallerConfig {
             indel_calibration_max_phred: calibration::CalibrationConfig::default().max_phred,
             snv_calibration: true,
             context_model: true,
+            min_af: 0.0,
+            min_af_indel: 0.0,
+            profile: None,
             artifact: artifact::ArtifactConfig::default(),
         }
     }
@@ -264,6 +275,9 @@ pub struct CallSummary {
     pub snv_context_model: Option<ContextSummary>,
     pub auto_indel_calibration: Option<calibration::CalibrationSummary>,
     pub auto_alignment_preparation: Option<alignment_prep::AlignmentPrepSummary>,
+    /// Alleles that pass all other filters, by allele fraction (audited separately).
+    #[serde(skip)]
+    pub af_bands: noise_floor::AfBands,
 }
 
 impl CallSummary {
@@ -296,6 +310,7 @@ impl CallSummary {
         self.cigar_only_review_alleles += other.cigar_only_review_alleles;
         self.abstained_indel_events_omitted += other.abstained_indel_events_omitted;
         self.artifact_assessed_alleles += other.artifact_assessed_alleles;
+        self.af_bands.absorb(&other.af_bands);
         for (name, count) in &other.artifact_filtered {
             *self.artifact_filtered.entry(name.clone()).or_default() += count;
         }
@@ -733,6 +748,15 @@ fn write_header(
     writeln!(out, "##minorcall_min_baseq={}", cfg.min_baseq)?;
     writeln!(out, "##minorcall_min_depth={}", cfg.min_depth)?;
     writeln!(out, "##minorcall_min_alt_count={}", cfg.min_alt_count)?;
+    if cfg.min_af > 0.0 || cfg.min_af_indel > 0.0 {
+        writeln!(out, "##minorcall_min_af={}", cfg.min_af)?;
+        if cfg.call_indels {
+            writeln!(out, "##minorcall_min_af_indel={}", cfg.min_af_indel)?;
+        }
+    }
+    if let Some(profile) = cfg.profile {
+        writeln!(out, "##minorcall_profile={profile}")?;
+    }
     writeln!(out, "##minorcall_alpha={}", cfg.alpha)?;
     writeln!(out, "##minorcall_strand_alpha={}", cfg.strand_alpha)?;
     writeln!(
@@ -904,6 +928,10 @@ fn write_header(
         (
             "LOW_ALT",
             "Alternate molecule count is below the configured minimum",
+        ),
+        (
+            "LOW_AF",
+            "Alternate molecule fraction is below the configured minimum allele fraction (--min-af)",
         ),
         (
             "ERROR_TEST",
@@ -1780,6 +1808,9 @@ fn process_chunk(
                 artifact_info.push_str(&assessment.info(!amplicons.is_empty()));
                 summary.artifact_assessed_alleles += 1;
             }
+            summary
+                .af_bands
+                .observe(false, &mut filters, count, depth, cfg.min_af);
             tally_artifact_filters(&mut summary, &filters);
             if filters.is_empty() {
                 summary.pass_alleles += 1;
@@ -1837,6 +1868,13 @@ fn process_chunk(
     }
     for (_, mut candidate) in by_allele {
         summary.indel_candidate_alleles += 1;
+        summary.af_bands.observe(
+            true,
+            &mut candidate.filters,
+            candidate.count,
+            candidate.depth,
+            cfg.min_af_indel,
+        );
         candidate.filters.sort_unstable();
         candidate.filters.dedup();
         if candidate.filters.contains(&"ALIGNMENT_AMBIGUITY") {

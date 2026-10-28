@@ -54,6 +54,18 @@ class SemanticValidation(unittest.TestCase):
             vcf.write_text(header + valid.replace("LPERR=1.5", "LPERR=0.5"))
             with self.assertRaises(ValueError):
                 validate(vcf, reference)
+            # A declared allele-fraction floor requires LOW_AF below it and forbids it elsewhere.
+            floored = header.replace("##minorcall_alpha=1\n", "##minorcall_alpha=1\n##minorcall_min_af=0.2\n") \
+                .replace("#CHROM", '##FILTER=<ID=LOW_AF,Description="x">\n#CHROM')
+            low = valid.replace("\tPASS\t", "\tLOW_AF\t").replace("AS_FILTER=PASS", "AS_FILTER=LOW_AF")
+            vcf.write_text(floored + low)
+            self.assertEqual(validate(vcf, reference), 1)
+            vcf.write_text(floored + valid)
+            with self.assertRaises(ValueError):
+                validate(vcf, reference)
+            vcf.write_text(header.replace("#CHROM", '##FILTER=<ID=LOW_AF,Description="x">\n#CHROM') + low)
+            with self.assertRaises(ValueError):
+                validate(vcf, reference)
             vcf.write_text(header.replace("ID=AF,Number=A", "ID=AF,Number=1") + valid)
             with self.assertRaises(ValueError):
                 validate(vcf, reference)

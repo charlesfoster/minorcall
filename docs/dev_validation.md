@@ -193,3 +193,39 @@ Recall by class (spike truth, all sets above): SNV 37/56, indel 1 bp 88/105, 2-1
 ## Reads that overhang a contig end
 
 On the public influenza mixtures the reference is CDS-only, so reads starting at NA:1 carry an 8-21 bp leading soft clip. Extended BAQ aligned the clipped bases too, could not place them past the contig start, and set the quality of every aligned base to zero, so the alternate reads at NA:42 looked like certain errors (error probability 1 for 2,696 of 6,672 observations in one run, PERR = 1 at up to 30% allele fraction). htslib's own `calmd` BAQ and the native `lb` (which copies LoFreq's window logic) behave the same, which is why LoFreq misses the site. Soft-clipped bases beyond the contig ends are now excluded before the alignment model runs. On SARS-CoV-2 passage 27 the PASS set is unchanged and only evidence values for 110 candidates within about 150 bp of the genome start differ; on the influenza runs checked NA:42 T>C is recovered in 6 of 7, with at most one extra low-frequency PASS call per run at contig edges.
+
+## Allele-fraction floors, profiles and the noise-floor question
+
+`--min-af` / `--min-af-indel` add `LOW_AF` (declared in the header; `##minorcall_min_af`, `##minorcall_min_af_indel` and `##minorcall_profile` are written only when used) and `--profile surveillance|within-host|ultra-low` sets the floors (5%; 1%; SNV 0.25% and indel 0.5%). With no flag the output equals the previous build exactly: `compare.py --rtol 0` on the 1,000x simulated BAM and on passage 27, default and `--no-default-filter`, IDENTICAL (10, 20,930, 87 and 35,116 records), ignoring only the new FILTER header line and audit keys.
+
+**Data.** 14 injected-error simulator datasets (7 presets x 2 seeds, 10 kb; 140 truth SNVs, 126 truth indels; the oracle names the cause of each false positive) and 9 influenza mixtures with truth (copy number 10^3/10^5/10^7 x expected 0.39/3.1/50%; 387 truth SNVs). Floors applied post hoc to PASS calls of a `--no-default-filter` run; LoFreq is its default PASS output with `lofreq indelqual`. Cells are true positives / false positives per dataset / precision / F1 (recall = TP / truth). Counts are small (simulator SNVs: 140), so differences of a few calls are not significant.
+
+SNV, simulator pooled:
+
+| floor | context | calibrated | LoFreq |
+|---|---|---|---|
+| none | 59 / 1.1 / 0.80 / 0.551 | 64 / 8.3 / 0.36 / 0.400 | 58 / 16.1 / 0.20 / 0.274 |
+| 1% | 59 / 1.1 / 0.80 / 0.551 | 63 / 7.5 / 0.38 / 0.409 | 58 / 15.7 / 0.21 / 0.278 |
+| 2% | 52 / 0.8 / 0.83 / 0.512 | 53 / 2.6 / 0.59 / 0.461 | 52 / 4.9 / 0.43 / 0.400 |
+| 5% | 21 / 0.1 / 0.95 / 0.259 | 21 / 0.1 / 0.95 / 0.259 | 21 / 0.1 / 0.95 / 0.259 |
+
+`mixed` preset, SNV false positives per dataset at none / 1% / 2% / 5%: context 0.5 / 0.5 / 0.5 / 0.0, calibrated 28.5 / 26.5 / 12.0 / 0.0, LoFreq 79.5 / 77.5 / 27.5 / 0.0.
+
+SNV, influenza subset:
+
+| floor | context | calibrated | LoFreq |
+|---|---|---|---|
+| none | 384 / 2.8 / 0.94 / 0.965 | 386 / 36.7 / 0.54 / 0.700 | 367 / 33.9 / 0.55 / 0.693 |
+| 0.25% | 384 / 2.3 / 0.95 / 0.970 | 386 / 27.6 / 0.61 / 0.756 | 367 / 26.8 / 0.60 / 0.738 |
+| 0.5% | 384 / 1.8 / 0.96 / 0.976 | 386 / 5.1 / 0.89 / 0.943 | 367 / 4.2 / 0.91 / 0.927 |
+| 1% | 343 / 0.7 / 0.98 / 0.932 | 344 / 0.7 / 0.98 / 0.934 | 322 / 0.0 / 1.00 / 0.908 |
+| 2% | 299 / 0.1 / 1.00 / 0.870 | 299 / 0.1 / 1.00 / 0.870 | 273 / 0.0 / 1.00 / 0.827 |
+| 5% | 221 / 0.0 / 1.00 / 0.727 | 221 / 0.0 / 1.00 / 0.727 | 205 / 0.0 / 1.00 / 0.693 |
+
+Indel false positives per influenza run (no truth indels; the indel calibration is changing separately, so only the shape matters): context model 42.0 / 13.7 / 2.1 / 0.3 / 0 at none / 0.25 / 0.5 / 1 / 2%, LoFreq 51.9 / 2.7 / 1.2 / 0.3 / 0. Simulator indels: F1 0.860 (none), 0.881 (0.5%), 0.819 (1%).
+
+**Findings.** (a) The context model costs simulator recall only for true allele fractions of 0.5-2% (4-5 of 140 SNVs: 59 vs 63-64); the gap is 1 call at a 2% floor and none at 5%; on influenza it costs 2 of 387 at any floor. Below 2% its false-positive load is 7x (simulator) to 13x (influenza) lower, so F1 is higher at every floor below 2%. (b) Recipes: >=5%, any model with the 5% floor (0.0-0.1 false positives per dataset); 1-2%, context model with a 1% (influenza precision 0.98) or 2% floor; 0.1-0.5%, context model with 0.25-0.5% for SNVs and at least 0.5% for indels. (c) Ultra-low loads: with the context model 2-3 SNV false positives per 13 kb influenza run and 1.1 per 10 kb simulator dataset remain (of the 15 simulator ones, 8 amplicon and 7 hotspot artefacts), plus 14-42 indel false positives per influenza run below 0.5%; the calibrated model and LoFreq leave 27-37 SNV false positives per run. These recurrent errors are properties of the data and chemistry, not of one caller: in the 40-run influenza report 94 recurrent SNV alleles under the calibrated model (93 for LoFreq) account for most SNV false positives, and what the context model removes it learns from the sample itself, which is possible only when the artefact repeats across sites or contexts inside that sample. A hotspot that is recurrent only across samples cannot be resolved from one sample by any caller; replicates or a negative control are needed.
+
+**Noise-floor estimator (negative result).** A truth-free estimator was tested: the upper edge of the highest allele-fraction octave whose count of PASS SNVs exceeds tau per 10 kb (tau 1, 2, 4), compared with the empirical floor (lowest floor with at most one false positive per 10 kb, or precision >= 0.9) on the 14 simulator datasets and 9 influenza runs, for both models. Log-correlation with the empirical floor was 0.26-0.44 (context) and 0.54-0.60 (calibrated); for tau 1-2 it over-estimated by 1.4-2.5 octaves because genuine low-frequency variants (every mixture) are counted as noise. Applied as an automatic floor (capped at 1.6%) it lowered F1: influenza context 0.965 to 0.875, simulator context 0.551 to 0.519. A depth- or dispersion-based floor only restates the model's own significance threshold. No estimator is therefore shipped and there is no `--auto-min-af`; the audit reports `noise_floor_estimate: null` and the counts of significant calls by allele fraction instead. Recurrence across passages was not used as evidence here: recurring SNVs and indels in a passage series can be reproducible artefacts of sequencing, alignment or indel-quality preparation, so persistence in passages 12 and 27 (83-97% of PASS SNVs seen in sibling passages at every floor) is, at most, weak concordance and justifies no setting.
+
+**Not done.** `--control BAM` (negative-control filtering) was not implemented.

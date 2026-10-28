@@ -177,6 +177,9 @@ def validate(path, reference):
                     expected.add("LOW_ALT")
                 if float(info["PCORR"][0]) > float(settings["minorcall_alpha"]):
                     expected.add("STAT_UNRESOLVED" if info["PMETHOD"][0] == "CHERNOFF_UPPER" else "ERROR_TEST")
+                floor = float(settings.get("minorcall_min_af_indel" if indel_record else "minorcall_min_af", 0))
+                if floor > 0 and ad[1] / depth < floor:
+                    expected.add("LOW_AF")
                 significant = float(info["SBP"][0]) < float(settings["minorcall_strand_alpha"])
                 large = float(info["SOR"][0]) > float(settings.get("minorcall_sor_max", "inf"))
                 strand_test = settings.get("minorcall_strand_test", "fisher")

@@ -193,6 +193,10 @@ pub struct Report<'a> {
     pub max_indel_len: usize,
     pub max_aligned_event: usize,
     pub long_indels: LongIndelPolicy,
+    pub profile: Option<crate::profile::Profile>,
+    /// Allele-fraction floors in force (0 = off).
+    pub min_af: f64,
+    pub min_af_indel: f64,
     /// `None` when the VCF streams to standard output.
     pub output: Option<&'a Path>,
     pub audit: Option<&'a Path>,
@@ -592,6 +596,73 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             Vec::new(),
         );
     }
+    if let Some(profile) = report.profile {
+        notices.push((
+            format!(
+                "{} Profile {}: {}",
+                style.info(),
+                profile.name(),
+                profile.description()
+            ),
+            vec![
+                "Same statistical model; the profile only sets the allele-fraction floor (LOW_AF)."
+                    .to_owned(),
+            ],
+        ));
+        if let Some(caution) = profile.caution() {
+            notices.push((
+                format!(
+                    "{} Ultra-low-frequency calls from one sample need confirming",
+                    style.warn()
+                ),
+                vec![caution.to_owned()],
+            ));
+        }
+    }
+    let floored = s.af_bands.removed_by_floor_snv + s.af_bands.removed_by_floor_indel;
+    if (report.min_af > 0.0 || report.min_af_indel > 0.0) && floored > 0 {
+        let floor =
+            if report.call_indels && (report.min_af - report.min_af_indel).abs() > f64::EPSILON {
+                format!(
+                    "SNV {}%, indel {}%",
+                    report.min_af * 100.0,
+                    report.min_af_indel * 100.0
+                )
+            } else {
+                format!("{}%", report.min_af * 100.0)
+            };
+        notices.push((
+            format!(
+                "{} {} otherwise passing {} below the {floor} allele-fraction floor (LOW_AF)",
+                style.info(),
+                thousands(floored),
+                if floored == 1 { "allele" } else { "alleles" }
+            ),
+            vec![format!(
+                "SNV {}, indel {}. Counts by allele fraction: significant_calls_by_af in the audit.",
+                s.af_bands.removed_by_floor_snv, s.af_bands.removed_by_floor_indel
+            )],
+        ));
+    }
+    if crate::noise_floor::crowded_below_one_percent(
+        &s.af_bands,
+        s.callable_reference_bases,
+        report.min_af.min(report.min_af_indel),
+    ) {
+        let n = s.af_bands.below_one_percent();
+        notices.push((
+            format!(
+                "{} {} significant calls lie below 1% allele fraction ({:.1} per 10 kb)",
+                style.warn(),
+                thousands(n),
+                crate::noise_floor::per_10kb(n, s.callable_reference_bases)
+            ),
+            vec![
+                "One sample cannot tell recurrent site-specific artefacts (RT-PCR, polymerase, sequencing) from real minor variants here, for any caller.".to_owned(),
+                "No noise-floor estimate is given: none tracked the true floor in testing. Use replicates or a negative control; --min-af applies a floor.".to_owned(),
+            ],
+        ));
+    }
     for (headline, detail) in &notices {
         out.push_str(&format!("  {headline}\n"));
         for line in detail {
@@ -669,6 +740,9 @@ mod tests {
             max_indel_len: 50,
             max_aligned_event: 16,
             long_indels: LongIndelPolicy::Label,
+            profile: None,
+            min_af: 0.0,
+            min_af_indel: 0.0,
             output: Some(output),
             audit: Some(output),
             elapsed: Duration::from_secs(9),
@@ -707,6 +781,48 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
         }
+    }
+
+    #[test]
+    fn default_report_has_no_floor_or_profile_notice() {
+        let s = summary();
+        let output = PathBuf::from("out.vcf");
+        let text = render(&report(&s, &output), &Style::plain());
+        for absent in ["floor", "Profile", "below 1%"] {
+            assert!(!text.contains(absent), "{absent:?} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn floor_profile_and_low_af_crowding_are_reported_plainly() {
+        let mut s = summary();
+        s.callable_reference_bases = 10_000;
+        s.af_bands.snv[1] = 4;
+        s.af_bands.removed_by_floor_snv = 7;
+        let output = PathBuf::from("out.vcf");
+        let mut r = report(&s, &output);
+        r.profile = Some(crate::profile::Profile::UltraLow);
+        r.min_af = 0.0025;
+        r.min_af_indel = 0.005;
+        let text = render(&r, &Style::plain());
+        for expected in [
+            "Profile ultra-low",
+            "7 otherwise passing alleles below the SNV 0.25%, indel 0.5% allele-fraction floor (LOW_AF)",
+            "need confirming",
+            "every variant caller",
+            "4 significant calls lie below 1% allele fraction (4.0 per 10 kb)",
+            "none tracked the true floor",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
+        let mut within = report(&s, &output);
+        within.profile = Some(crate::profile::Profile::WithinHost);
+        within.min_af = 0.01;
+        within.min_af_indel = 0.01;
+        let text = render(&within, &Style::plain());
+        assert!(text.contains("Profile within-host"), "{text}");
+        assert!(!text.contains("need confirming"), "{text}");
+        assert!(!text.contains("lie below 1%"), "{text}");
     }
 
     #[test]
