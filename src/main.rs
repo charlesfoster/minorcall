@@ -3,6 +3,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use minorcall::alignment_prep::{annotate_bam, AlignmentPrepConfig};
 use minorcall::artifact::StrandTest;
 use minorcall::calibration::{calibrate_bam, CalibrationConfig};
+use minorcall::noise_floor;
+use minorcall::profile::{self, Profile};
 use minorcall::report::{self, Report, Style};
 use minorcall::{
     call_to_vcf_with_progress, AlignmentMode, CallerConfig, LongIndelPolicy, OutputFormat,
@@ -40,6 +42,28 @@ enum LongIndelArg {
     Label,
     /// As label, but the statistical filters alone decide PASS.
     Pass,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ProfileArg {
+    /// Variants of 5% or more: consensus-level changes and transmission.
+    Surveillance,
+    /// Within-host minor variants of 1% or more.
+    WithinHost,
+    /// Down to 0.25% (indels 0.5%). Single-sample calls here include
+    /// recurrent site-specific artefacts that look like real minor variants
+    /// for every caller; confirm with replicates or a negative control.
+    UltraLow,
+}
+
+impl From<ProfileArg> for Profile {
+    fn from(arg: ProfileArg) -> Self {
+        match arg {
+            ProfileArg::Surveillance => Profile::Surveillance,
+            ProfileArg::WithinHost => Profile::WithinHost,
+            ProfileArg::UltraLow => Profile::UltraLow,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -160,6 +184,23 @@ struct CallArgs {
         help_heading = "Read and call filters"
     )]
     strand_alpha: f64,
+    /// Lowest allele fraction you care about, as a fraction (0.01 = 1%).
+    /// Alleles below it are labelled LOW_AF and do not PASS; nothing else
+    /// about the call changes. Default 0 (off). Overrides --profile.
+    #[arg(long, global = true, help_heading = "Calibration goals")]
+    min_af: Option<f64>,
+    /// Allele-fraction floor for indels when it should differ from --min-af
+    /// (indel false positives rise faster than SNV ones below 0.5%).
+    #[arg(long, global = true, help_heading = "Calibration goals")]
+    min_af_indel: Option<f64>,
+    /// Documented bundle of settings for a goal. It sets the allele-fraction
+    /// floors (surveillance 5%, within-host 1%, ultra-low 0.25% SNV / 0.5%
+    /// indel) and nothing else: the statistical model is the same. Explicit
+    /// flags override it. `ultra-low` calls from one sample include recurrent
+    /// site-specific artefacts (RT-PCR, polymerase, sequencing hotspots) that
+    /// look like real variants for every caller; use replicates or a control.
+    #[arg(long, value_enum, global = true, help_heading = "Calibration goals")]
+    profile: Option<ProfileArg>,
     /// Strand filter: Fisher p-value below --strand-alpha, GATK SOR above
     /// --sor-max, or both (default). Fisher alone flags small imbalances at
     /// high depth, such as variants carried by nearly every molecule.
@@ -565,6 +606,14 @@ fn run_call(args: CallArgs) -> Result<()> {
              without it."
         );
     }
+    if let Some(value) = args.min_af {
+        profile::validate_floor("--min-af", value)?;
+    }
+    if let Some(value) = args.min_af_indel {
+        profile::validate_floor("--min-af-indel", value)?;
+    }
+    let chosen_profile: Option<Profile> = args.profile.map(Into::into);
+    let floors = profile::resolve_floors(chosen_profile, args.min_af, args.min_af_indel);
     let reference = args
         .reference
         .ok_or_else(|| anyhow::anyhow!("--reference is required"))?;
@@ -626,6 +675,9 @@ fn run_call(args: CallArgs) -> Result<()> {
             && !args.disable_context_model,
         emit_filtered: args.no_default_filter,
         output_format,
+        min_af: floors.snv,
+        min_af_indel: floors.indel,
+        profile: chosen_profile.map(Profile::name),
         artifact: minorcall::artifact::ArtifactConfig {
             strand_test: match args.strand_test {
                 StrandTestArg::Fisher => StrandTest::Fisher,
@@ -752,6 +804,8 @@ fn run_call(args: CallArgs) -> Result<()> {
                 "auto_indelqual": cfg.auto_indelqual,
                 "auto_alnqual": cfg.auto_alnqual,
                 "emit_filtered": cfg.emit_filtered,
+                "min_af": cfg.min_af, "min_af_indel": cfg.min_af_indel,
+                "profile": cfg.profile,
                 "alignment_mode": match cfg.alignment_mode {
                     AlignmentMode::HtslibBaq => "htslib_extended_BAQ",
                     AlignmentMode::LofreqLb => "lofreq_lb"
@@ -763,6 +817,8 @@ fn run_call(args: CallArgs) -> Result<()> {
                 "artifact_evidence": artifact_settings(&cfg.artifact),
             },
             "summary": summary,
+            "significant_calls_by_af": noise_floor::audit_json(
+                &summary.af_bands, summary.callable_reference_bases, cfg.min_af, cfg.min_af_indel),
         });
         serde_json::to_writer_pretty(File::create(path)?, &audit)?;
     }
@@ -777,6 +833,9 @@ fn run_call(args: CallArgs) -> Result<()> {
                     max_indel_len: cfg.max_indel_len,
                     max_aligned_event: cfg.max_aligned_event,
                     long_indels: cfg.long_indels,
+                    profile: chosen_profile,
+                    min_af: cfg.min_af,
+                    min_af_indel: cfg.min_af_indel,
                     output: (!stdout_output).then_some(output.as_path()),
                     audit: audit_path.as_deref(),
                     elapsed: started.elapsed(),
