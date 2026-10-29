@@ -181,6 +181,31 @@ pub fn fisher_two_sided(ref_fw: usize, ref_rv: usize, alt_fw: usize, alt_rv: usi
     sum.min(1.0)
 }
 
+/// One-sided Fisher exact test: the probability, with all margins fixed, of
+/// at least `a` in the first cell of the 2x2 table `[[a, b], [c, d]]`.
+pub fn fisher_upper(a: usize, b: usize, c: usize, d: usize) -> f64 {
+    let n = a + b + c + d;
+    let row = a + b;
+    let col = a + c;
+    if n == 0 {
+        return 1.0;
+    }
+    let mut lf = vec![0.0; n + 1];
+    for i in 2..=n {
+        lf[i] = lf[i - 1] + (i as f64).ln();
+    }
+    let choose = |x: usize, y: usize| -> f64 { lf[x] - lf[y] - lf[x - y] };
+    let max_x = row.min(col);
+    let min_x = a.max((row + col).saturating_sub(n));
+    let terms: Vec<f64> = (min_x..=max_x)
+        .map(|x| choose(row, x) + choose(n - row, col - x) - choose(n, col))
+        .collect();
+    let m = terms.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    (m + terms.iter().map(|t| (t - m).exp()).sum::<f64>().ln())
+        .exp()
+        .min(1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

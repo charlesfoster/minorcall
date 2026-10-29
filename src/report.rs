@@ -406,6 +406,22 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             ));
         }
     }
+    if report.call_indels && s.linkage_rescued_indels > 0 {
+        notices.push((
+            format!(
+                "{} {} passed through linkage to nearby variants",
+                style.info(),
+                plural(s.linkage_rescued_indels, "indel", "indels")
+            ),
+            vec![
+                format!(
+                    "Their reads carry a nearby variant far more often than reads without the indel ({} tested); see LINK in INFO.",
+                    s.linkage_tested_indels
+                ),
+                "Use --disable-linkage-rescue to turn this off.".to_owned(),
+            ],
+        ));
+    }
     if report.call_indels && s.incomplete_indel_alleles > 0 {
         notices.push((
             format!(

@@ -383,6 +383,9 @@ struct CallArgs {
         help_heading = "Advanced"
     )]
     disable_context_model: bool,
+    /// Do not rescue error-test failures of indels that travel with nearby confident SNVs.
+    #[arg(long, global = true, help_heading = "Advanced")]
+    disable_linkage_rescue: bool,
     /// Require BI/BD tags and skip automatic calibration when they are absent.
     #[arg(long, global = true, help_heading = "Alignment and indels")]
     require_indelqual: bool,
@@ -679,6 +682,7 @@ fn run_call(args: CallArgs) -> Result<()> {
             && !matches!(args.snv_model, SnvModelArg::Nominal),
         context_model: matches!(args.snv_model, SnvModelArg::Context)
             && !args.disable_context_model,
+        linkage_rescue: !args.disable_linkage_rescue,
         emit_filtered: args.no_default_filter,
         output_format,
         min_af: floors.snv,
@@ -808,6 +812,7 @@ fn run_call(args: CallArgs) -> Result<()> {
                     LongIndelPolicy::Pass => "pass",
                 },
                 "auto_indelqual": cfg.auto_indelqual,
+                "linkage_rescue": cfg.linkage_rescue,
                 "recalibrate_indelqual": cfg.recalibrate_indelqual,
                 "auto_alnqual": cfg.auto_alnqual,
                 "emit_filtered": cfg.emit_filtered,
