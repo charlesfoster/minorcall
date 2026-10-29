@@ -9,15 +9,15 @@ same endpoint as a raw LoFreq call.
 
 ## Inputs and preparation
 
-- Input BAM: `$BAM`; SHA-256 `efa700e0cb51ccc5ba402178918851c6672ec663d8ecb8a4fc69146ad482293a`.
-- Mapping reference: `$REF`; SHA-256 `4a81c8deb76b8a8201f58185c7c17db724427443f6025d136210e99116eba81c`. Its contig is `NC_045512.2`, length 29,903.
+- Input BAM (`$BAM`; the supplied sample's aligned BAM, not distributed with this repository); SHA-256 `efa700e0cb51ccc5ba402178918851c6672ec663d8ecb8a4fc69146ad482293a`.
+- Mapping reference (`$REF`; the `NC_045512` FASTA recorded in the VarTracker manifest); SHA-256 `4a81c8deb76b8a8201f58185c7c17db724427443f6025d136210e99116eba81c`. Its contig is `NC_045512.2`, length 29,903.
 - BAM: coordinate sorted and indexed; 745,183 alignment records, of which 743,160 are mapped. BI/BD existed on 744,659 records, but no `ai`, `ad`, or `lb` tags existed. The input has 17,218 CIGAR-indel records.
 - Tools: LoFreq 2.1.5 (2024-12-10 build, commit unknown), samtools/bcftools 1.23.1, minorcall `0.2.0-dev.1` development tree. No primer/target BED was applied because a primer scheme was not available in this sample directory.
 
 LoFreq `alnqual` added `lb` to 744,659 records, `ai` to 2,775 records, and
 `ad` to 14,276 records. The same prepared, indexed BAM was then passed to both
-callers. These are the commands, with `REF` and `BAM` set to the exact paths
-above:
+callers. These are the commands, with `REF` and `BAM` set to the files
+described above and `WORK` to a scratch directory:
 
 ```sh
 lofreq alnqual -b "$BAM" "$REF" > $WORK/minorcall-real-prepared.bam

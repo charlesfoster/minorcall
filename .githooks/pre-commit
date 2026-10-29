@@ -1,0 +1,22 @@
+#!/bin/sh
+# Refuse commits that add local paths or raw data. Enable once per clone:
+#   git config core.hooksPath .githooks
+# Bypass deliberately with: git commit --no-verify
+bad_files='\.(bam|bai|cram|crai|sam|bcf|vcf|vcf\.gz|fastq|fq|fastq\.gz|fq\.gz|fa|fasta|fai|pkl)$'
+bad_text='/Users/[A-Za-z0-9_.-]+|/home/[A-Za-z0-9_.-]+|/private/(tmp|var)|/var/folders/|/Volumes/|[A-Za-z]:\\Users\\|\.cache/uv'
+
+fail=0
+data=$(git diff --cached --name-only --diff-filter=AM | grep -E "$bad_files" | grep -v '^tests/data/')
+if [ -n "$data" ]; then
+  echo "pre-commit: data files staged (keep data out of the repo, add to .gitignore):" >&2
+  echo "$data" | sed 's/^/  /' >&2
+  fail=1
+fi
+hits=$(git diff --cached -U0 --diff-filter=AM --no-color -- . ':(exclude).githooks' \
+  | grep -E '^(\+\+\+ |\+)' | grep -E "$bad_text")
+if [ -n "$hits" ]; then
+  echo "pre-commit: local paths in added lines (use \$BAM, \$REF, \$WORK or relative paths):" >&2
+  echo "$hits" | cut -c1-160 | sed 's/^/  /' >&2
+  fail=1
+fi
+exit $fail
