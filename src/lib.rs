@@ -216,6 +216,13 @@ const MAX_ABSTAINED_EVENTS: usize = 10_000;
 const MIN_ABSTAINED_MOLECULES: u64 = 2;
 /// Aligned bases required on each side of a CIGAR-only long event.
 const LONG_EVENT_MIN_FLANK: usize = 20;
+/// Alleles at or above this fraction are tested without the site-to-site
+/// widening of the indel error tail. The widening protects the low-frequency
+/// range, where hotspot errors look like variants; at 10% or more a real
+/// indel in a long homopolymer otherwise needs about 17 times the class's mean
+/// error rate to pass, which cost a third of the true indels at 10% or more in
+/// the HCMV strain mixtures (docs/dev_validation.md).
+const INDEL_WIDENING_MAX_AF: f64 = 0.10;
 
 /// An indel that appeared in several molecules whose evidence could not be
 /// scored, so it was neither called nor refuted.
@@ -2554,6 +2561,11 @@ fn process_indel_site(
         let phi = calibration::context_bin(chunk.seq, 0, pos as usize)
             .map_or(0.0, |bin| dispersion.phi(insertion, bin));
         let judge = |depth: usize, count: usize, probs: &[f64]| {
+            let phi = if count as f64 >= INDEL_WIDENING_MAX_AF * depth as f64 {
+                0.0
+            } else {
+                phi
+            };
             let (p, method, ln_p) = candidate_test(probs, count);
             // Site-to-site variation of the error rate widens the tail, and
             // the reported score with it.
