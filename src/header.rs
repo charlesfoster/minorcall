@@ -205,6 +205,9 @@ pub(crate) fn write_header(
     writeln!(out, "##minorcall_min_alt_count={}", cfg.min_alt_count)?;
     // Always recorded, including 0 (no floor), so a reader of the VCF can tell.
     writeln!(out, "##minorcall_min_af={}", cfg.min_af)?;
+    if let Some(t) = cfg.genotype_min_af {
+        writeln!(out, "##minorcall_genotype_min_af={t}")?;
+    }
     if cfg.call_indels && (cfg.min_af > 0.0 || cfg.min_af_indel > 0.0) {
         writeln!(out, "##minorcall_min_af_indel={}", cfg.min_af_indel)?;
     }
@@ -230,6 +233,12 @@ pub(crate) fn write_header(
     }
     write_fields(out, "INFO", INFOS.iter().chain(artifact::INFO_HEADER))?;
     write_fields(out, "FORMAT", FORMATS.iter())?;
+    if cfg.genotype_min_af.is_some() {
+        writeln!(
+            out,
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Haploid genotype for bcftools consensus: 1 if the alternate fraction is at least --genotype-min-af, else 0. Not a genotype call of an individual\">"
+        )?;
+    }
     for (id, description) in FILTERS {
         writeln!(out, "##FILTER=<ID={id},Description=\"{description}\">")?;
     }

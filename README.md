@@ -29,6 +29,7 @@ The BAM needs a `.bai` or `.csi` index and a `SO:coordinate` header; contig name
 | Read and call filters | `--min-mapq` 20, `--min-baseq` 10, `--min-depth` 10, `--min-alt-count` 2, `--alpha` 0.05 (family-wise), `--include-duplicates` |
 | Calling goals | `--min-af`, `--min-af-indel`, `--profile surveillance\|within-host\|ultra-low` |
 | Indels | on by default; `--no-indels` for substitutions only, `--max-indel-len` 50, `--keep-indelqual` (advanced: keeps supplied BI/BD instead of recalibrating, and warns) |
+| Genotype (advanced) | `--genotype-min-af F`: also write a haploid `GT` (1 where the alternate fraction is at least F, else 0), for `bcftools consensus`. Not what minorcall is designed to report; it warns |
 | Performance and output | `-t/--threads` 1 (output order is deterministic), `--no-default-filter` (also write filtered candidates), `-q/--quiet`, `--no-color` |
 
 Short indels are called by default, because a substitutions-only default would silently miss events such as the spike furin-site deletion in cell-culture passages. They are the less validated half of the tool and the main source of low-fraction noise: one-base insertions and deletions beside homopolymer runs (polymerase or reverse-transcriptase slippage) recur at the same sites at 1 to 3% in amplicon and RT-PCR data. Indel records carry `HRUN`/`HRUNB`, the report counts the PASS indels that look like slippage, and you can drop them with `bcftools view -e 'INFO/HRUN>=3 && INFO/AF<0.03'`, or skip indels with `--no-indels`.
@@ -75,7 +76,7 @@ minorcall replicates rep1.vcf rep2.vcf -o concordant.vcf
 minorcall haplotype --reference ref.fa --bam sample.bam --vcf calls.vcf -o haplotypes.tsv
 ```
 
-`annotate` adds amino-acid consequences (`INFO/MCSQ`) from a GFF3 with CDS features, handling both strands, spliced and frameshifted genes (such as SARS-CoV-2 ORF1ab) and mature-peptide names; entries that differ only in the protein (ORF1a and ORF1ab) are merged. By default each allele is annotated alone against the reference, unlike `bcftools csq`, which merges records it takes to be on one haplotype. `--bam` adds the residues molecules actually show at each codon, and `--haplotypes` (with `--haplotype-effects`) applies the alleles of each `minorcall haplotype` result together.
+`annotate` adds amino-acid consequences (`INFO/MCSQ`) from a GFF3 with CDS features, handling both strands, spliced and frameshifted genes (such as SARS-CoV-2 ORF1ab) and mature-peptide names; entries that differ only in the protein (ORF1a and ORF1ab) are merged. By default each allele is annotated alone against the reference, unlike `bcftools csq`, which merges records it takes to be on one haplotype. `--bam` adds the residues molecules actually show at each codon, and `--haplotypes` (with `--haplotype-effects`) applies the alleles of each `minorcall haplotype` result together. `--phase` does the haplotyping itself, with `haplotype`'s defaults, so one command is enough; keep using `haplotype` to change its settings or to keep the table.
 
 ```sh
 minorcall annotate calls.vcf --reference ref.fa --gff genes.gff3 -o annotated.vcf
@@ -91,6 +92,18 @@ The SNV test is the same construction and matched LoFreq 2.1.5 on synthetic fixt
 - Output follows VCFv4.5: `QUAL=.`, explicit PASS/filter names, one record per ALT, no `FILTER=.`.
 
 LoFreq is the mature, widely used caller; minorcall is newer and its indel calling in particular has been validated only on the datasets in the validation notes.
+
+## A consensus sequence
+
+minorcall reports allele fractions in a mixed population and writes no genotype by default. For a consensus, `--genotype-min-af 0.5` adds a haploid `GT` (1 where the alternate fraction is at least 0.5, else 0), and `bcftools consensus` uses it only when told which sample and haplotype to read:
+
+```sh
+minorcall call -r ref.fa -b sorted.bam -o calls.vcf.gz --genotype-min-af 0.5
+bcftools index calls.vcf.gz
+bcftools consensus -f ref.fa -s SAMPLE -H 1 calls.vcf.gz > consensus.fa
+```
+
+Without `-s` and `-H 1`, `bcftools consensus` applies records whatever their `GT`. This is a convenience, not a genotype call: it is useful for building a consensus but is not what minorcall was designed for, and a 0 or 1 hides the fraction. Use only the PASS records (the default output).
 
 ## Verify and convert
 

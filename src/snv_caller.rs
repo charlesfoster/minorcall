@@ -6,7 +6,7 @@ use crate::error_model::{ErrorModel, SiteContext};
 use crate::read_identity::{molecule_key, read_key, KeyMap, SiteMolecules};
 use crate::reference::{base_index, is_acgt};
 use crate::site_test::{
-    artifact_info, candidate_test, filter_fields, lperr_from_ln, statistical_filters,
+    self, artifact_info, candidate_test, filter_fields, lperr_from_ln, statistical_filters,
     tally_artifact_filters,
 };
 use crate::stats::{self, phred_error};
@@ -469,11 +469,12 @@ impl SnvCaller {
         if !(cfg.emit_filtered || filter == "PASS") {
             return None;
         }
+        let (keys, lead) = site_test::format_keys(site_test::genotype(cfg, count, depth));
         Some((
             pos + 1,
             (ref_base as char).to_string(),
             (alt as char).to_string(),
-            format!("{id}\t{}\t.\t{}\t{}\t.\t{filter}\t{info}\tDP:AD:OD:AF\t{depth}:{ref_count},{count}:{other_depth}:{allele_fraction}",
+            format!("{id}\t{}\t.\t{}\t{}\t.\t{filter}\t{info}\t{keys}\t{lead}{depth}:{ref_count},{count}:{other_depth}:{allele_fraction}",
                 pos + 1, ref_base as char, alt as char),
         ))
     }

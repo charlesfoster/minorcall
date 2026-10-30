@@ -135,6 +135,11 @@ struct AnnotateArgs {
     haplotypes: Option<PathBuf>,
     #[arg(long)]
     haplotype_effects: Option<PathBuf>,
+    /// Run the haplotyping here instead of reading a table (needs --bam and --haplotype-effects):
+    /// the same as `minorcall haplotype` with its defaults followed by --haplotypes. Use the
+    /// separate command to change its settings or to keep the haplotype table.
+    #[arg(long, requires_all = ["bam", "haplotype_effects"], conflicts_with = "haplotypes")]
+    phase: bool,
     #[arg(long, default_value_t = 20)]
     min_mapq: u8,
     #[arg(long, default_value_t = 20)]
@@ -290,6 +295,11 @@ struct CallArgs {
     /// Worker threads (output order is deterministic).
     #[arg(short, long, default_value_t = 1, help_heading = "Performance and output")]
     threads: usize,
+    /// Also write a haploid GT: 1 where the alternate fraction is at least F (0.5 for a majority
+    /// consensus), else 0. For `bcftools consensus`; not what minorcall is designed to report,
+    /// which is allele fractions in a mixed population.
+    #[arg(long, value_name = "F", help_heading = "Genotype (advanced)")]
+    genotype_min_af: Option<f64>,
     /// Write filtered candidates as well as PASS records.
     #[arg(long, help_heading = "Performance and output")]
     no_default_filter: bool,
@@ -408,6 +418,7 @@ fn run_annotate(args: AnnotateArgs) -> Result<()> {
         codon_table: args.codon_table,
         haplotypes: args.haplotypes,
         haplotype_effects: args.haplotype_effects,
+        phase: args.phase,
         cluster_window: args.cluster_window,
         cluster_min: args.cluster_min,
     };
@@ -554,6 +565,19 @@ fn run_call(args: CallArgs) -> Result<()> {
              calls than recalibration; check the indel PASS count with and without it."
         );
     }
+    if let Some(value) = args.genotype_min_af {
+        if !(value > 0.0 && value <= 1.0) {
+            bail!("--genotype-min-af must be in (0, 1]");
+        }
+        if !args.quiet {
+            eprintln!(
+                "warning: --genotype-min-af writes a haploid GT (1 where the alternate fraction is at least {value}, else 0). \
+                 It is useful for building a consensus with bcftools consensus, but it is not what minorcall was designed \
+                 for: it reports allele fractions in a mixed population, and a 0/1 genotype hides that. Use only the PASS \
+                 records (the default output) and do not read GT as a call of what is real."
+            );
+        }
+    }
     if let Some(value) = args.min_af {
         profile::validate_floor("--min-af", value)?;
     }
@@ -617,6 +641,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         output_format,
         min_af: floors.snv,
         min_af_indel: floors.indel,
+        genotype_min_af: args.genotype_min_af,
         profile: chosen_profile.map(Profile::name),
         artifact: minorcall::artifact::ArtifactConfig {
             strand_test: match args.strand_test {
@@ -730,6 +755,7 @@ fn run_call(args: CallArgs) -> Result<()> {
                 "recalibrate_indelqual": cfg.recalibrate_indelqual,
                 "emit_filtered": cfg.emit_filtered,
                 "min_af": cfg.min_af, "min_af_indel": cfg.min_af_indel,
+                "genotype_min_af": cfg.genotype_min_af,
                 "profile": cfg.profile,
                 "exclude_duplicates": cfg.exclude_duplicates,
                 "bonferroni_tests": summary.callable_reference_bases * 3,

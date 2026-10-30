@@ -2,7 +2,7 @@
 
 use crate::chunk::ChunkContext;
 use crate::linkage::{linkage_eligible, linkage_evidence};
-use crate::site_test::{filter_fields, tally_artifact_filters};
+use crate::site_test::{self, filter_fields, tally_artifact_filters};
 use crate::snv_caller::RecordLine;
 use crate::summary::CallSummary;
 use anyhow::Result;
@@ -18,6 +18,8 @@ pub(crate) struct IndelCandidate {
     pub(crate) kind: &'static str,
     /// Homopolymer run after the anchor: its base and length.
     pub(crate) hrun: (u8, usize),
+    /// Haploid genotype, only when `--genotype-min-af` was given.
+    pub(crate) genotype: Option<&'static str>,
     pub(crate) depth: usize,
     pub(crate) ref_depth: usize,
     pub(crate) count: usize,
@@ -82,8 +84,9 @@ impl IndelCandidate {
             Some(link) => format!("{info};LINK={link}"),
             None => info,
         };
+        let (keys, lead) = site_test::format_keys(self.genotype);
         let line = format!(
-            "{id}\t{}\t.\t{}\t{}\t.\t{filter}\t{info}\tDP:AD:OD:AF\t{}:{},{}:{}:{af}",
+            "{id}\t{}\t.\t{}\t{}\t.\t{filter}\t{info}\t{keys}\t{lead}{}:{},{}:{}:{af}",
             self.pos,
             self.reference,
             self.alternate,

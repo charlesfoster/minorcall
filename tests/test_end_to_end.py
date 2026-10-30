@@ -87,6 +87,18 @@ class EndToEnd(unittest.TestCase):
                 output = self.call(directory, output=f"calls.{suffix}")
                 self.assertEqual(expected, subprocess.check_output(["bcftools", "view", "-H", str(output)]))
 
+    def test_genotype_is_opt_in_and_follows_the_allele_fraction(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            make(directory, alt_reads=20, second_alt_reads=12, alt_one_strand=True, include_edges=False)
+            self.assertNotIn("\tGT:", self.call(directory, "--no-default-filter").read_text())
+            vcf = self.call(directory, "--no-default-filter", "--genotype-min-af", "0.08")
+            self.assertEqual(validate(vcf, directory / "ref.fa"), 2)
+            self.assertIn("##FORMAT=<ID=GT,", vcf.read_text())
+            for row in records(vcf):
+                genotype, *_, fraction = row[9].split(":")
+                self.assertEqual(genotype == "1", float(fraction) >= 0.08)
+
     def test_multiallelic_and_default_strand_filter(self):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)

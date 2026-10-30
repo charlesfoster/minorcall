@@ -26,6 +26,21 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 
+/// The settings of `minorcall haplotype`, also used by `annotate --phase`.
+impl Default for HaplotypeConfig {
+    fn default() -> Self {
+        Self {
+            min_mapq: 20,
+            min_baseq: 20,
+            exclude_duplicates: true,
+            max_span: 500,
+            min_molecules: 10,
+            min_haplotype_molecules: 5,
+            min_haplotype_fraction: 0.01,
+        }
+    }
+}
+
 pub struct HaplotypeConfig {
     pub min_mapq: u8,
     pub min_baseq: u8,

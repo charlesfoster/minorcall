@@ -132,6 +132,11 @@ def validate(path, reference):
             other_depth = int(info["OD"][0])
             if sum(ad) + other_depth != depth or depth <= 0 or other_depth < 0:
                 raise ValueError("AD and OD do not sum to DP")
+            if fmt == "GT:DP:AD:OD:AF":      # --genotype-min-af adds a haploid GT in front
+                genotype, sample = sample.split(":", 1)
+                fmt = "DP:AD:OD:AF"
+                if genotype not in ("0", "1"):
+                    raise ValueError("GT must be 0 or 1")
             if fmt != "DP:AD:OD:AF" or sample != f"{depth}:{','.join(info['AD'])}:{other_depth}:{','.join(info['AF'])}":
                 raise ValueError("sample FORMAT conflicts with INFO")
             union = set()

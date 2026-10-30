@@ -6,7 +6,7 @@ use crate::config::LongIndelPolicy;
 use crate::indel_candidate::IndelCandidate;
 use crate::read_identity::{molecule_key, KeyMap};
 use crate::reference::is_acgt;
-use crate::site_test::{artifact_info, candidate_test, lperr_from_ln, statistical_filters};
+use crate::site_test::{self, artifact_info, candidate_test, lperr_from_ln, statistical_filters};
 use crate::summary::{AbstainedIndelEvent, CallSummary, MAX_ABSTAINED_EVENTS};
 use crate::unscored::{Reason, Shown, Unscored};
 use crate::{artifact, calibration, error_model, indel, stats};
@@ -631,6 +631,7 @@ fn build_candidate(
         raw_pos: pos + 1,
         kind: if insertion { "INS" } else { "DEL" },
         hrun: homopolymer_run(chunk.seq, output_pos0 as usize + 1),
+        genotype: site_test::genotype(cfg, count, depth),
         depth,
         ref_depth,
         count,

@@ -108,6 +108,9 @@ pub struct CallerConfig {
     /// `LOW_AF`. 0 disables the floor.
     pub min_af: f64,
     pub min_af_indel: f64,
+    /// When set, each record also carries a haploid `GT`: 1 if the alternate fraction reaches this,
+    /// else 0. For `bcftools consensus`; not what the caller is designed to report.
+    pub genotype_min_af: Option<f64>,
     /// Name of the `--profile` that supplied the floors, for the header and audit.
     pub profile: Option<&'static str>,
     /// Strand test settings.
@@ -139,6 +142,7 @@ impl Default for CallerConfig {
             linkage_rescue: true,
             min_af: 0.0,
             min_af_indel: 0.0,
+            genotype_min_af: None,
             profile: None,
             artifact: artifact::ArtifactConfig::default(),
         }

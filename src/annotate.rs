@@ -633,6 +633,8 @@ pub struct AnnotateOptions {
     /// `minorcall haplotype` output, and where to write the combined effect of each haplotype.
     pub haplotypes: Option<std::path::PathBuf>,
     pub haplotype_effects: Option<std::path::PathBuf>,
+    /// Run the haplotyping here (with `minorcall haplotype`'s defaults) instead of reading a table.
+    pub phase: bool,
     /// Other PASS alleles within this many bases are counted in INFO/MCDENS.
     pub cluster_window: i64,
     /// Set INFO/MCCLUSTER when at least this many are found (0 = never).
@@ -991,7 +993,23 @@ pub fn annotate(
     } else if opts.codon_table.is_some() {
         bail!("--codon-table needs --bam");
     }
-    if let Some(path) = &opts.haplotypes {
+    if opts.phase {
+        let (Some(bam_path), Some(out_path)) = (&opts.bam, &opts.haplotype_effects) else {
+            bail!("--phase needs --bam and --haplotype-effects");
+        };
+        if opts.haplotypes.is_some() {
+            bail!("--phase and --haplotypes are alternatives: one computes the haplotypes, the other reads them");
+        }
+        let (table, _file) = crate::vcf_io::TemporaryVcf::create()?;
+        let phasing = crate::haplotype::HaplotypeConfig {
+            min_mapq: opts.min_mapq,
+            min_baseq: opts.min_baseq,
+            exclude_duplicates: opts.exclude_duplicates,
+            ..Default::default()
+        };
+        crate::haplotype::run(reference_path, bam_path, vcf, &table.0, &phasing)?;
+        write_haplotype_effects(&table.0, out_path, &transcripts, &mut summary)?;
+    } else if let Some(path) = &opts.haplotypes {
         let Some(out_path) = &opts.haplotype_effects else {
             bail!("--haplotypes needs --haplotype-effects (where to write the combined effects)");
         };

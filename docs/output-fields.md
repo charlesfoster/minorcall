@@ -76,6 +76,8 @@ Every field `minorcall` writes, with its meaning. The INFO, FORMAT and FILTER ta
 
 ### FORMAT (one sample column)
 
+With `--genotype-min-af F` a `GT` field leads the column: `1` where the alternate fraction is at least `F`, otherwise `0`, haploid. It is declared in the header only then, together with `##minorcall_genotype_min_af`. It exists for `bcftools consensus -s <sample> -H 1`; it is not a genotype call of an individual, and the program warns when it is requested.
+
 | ID | Number | Type | Meaning |
 |---|---|---|---|
 | `DP` | 1 | Integer | Usable molecule depth |

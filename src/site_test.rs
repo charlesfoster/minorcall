@@ -4,6 +4,20 @@ use crate::config::CallerConfig;
 use crate::stats;
 use crate::summary::CallSummary;
 
+/// The haploid genotype to write for an allele, if genotypes were asked for.
+pub(crate) fn genotype(cfg: &CallerConfig, count: usize, depth: usize) -> Option<&'static str> {
+    let min_af = cfg.genotype_min_af?;
+    Some(if count as f64 / depth as f64 >= min_af { "1" } else { "0" })
+}
+
+/// FORMAT keys and the leading sample text for a record: a haploid `GT` comes first when present.
+pub(crate) fn format_keys(genotype: Option<&'static str>) -> (&'static str, String) {
+    match genotype {
+        Some(g) => ("GT:DP:AD:OD:AF", format!("{g}:")),
+        None => ("DP:AD:OD:AF", String::new()),
+    }
+}
+
 /// The floored tail, its method, and the natural log of the unfloored tail
 /// (the Chernoff bound's log for `CHERNOFF_UPPER`).
 pub(crate) fn candidate_test(probs: &[f64], count: usize) -> (f64, &'static str, f64) {
