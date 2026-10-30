@@ -8,6 +8,17 @@ use std::path::Path;
 
 pub(crate) type Reference = HashMap<String, Vec<u8>>;
 
+/// The error for a BAM contig the reference does not have, naming some that it does.
+pub(crate) fn missing_contig(id: &str, reference: &Reference) -> anyhow::Error {
+    let mut known: Vec<&str> = reference.keys().map(String::as_str).collect();
+    known.sort_unstable();
+    known.truncate(5);
+    anyhow::anyhow!(
+        "BAM contig {id} is not in the reference FASTA (which has {}); was the BAM aligned to a different reference?",
+        known.join(", ")
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct Intervals(HashMap<String, Vec<(u64, u64)>>);
 impl Intervals {

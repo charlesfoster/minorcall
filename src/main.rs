@@ -66,7 +66,7 @@ enum OutputFormatArg {
 #[derive(Parser)]
 #[command(
     name = "minorcall",
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("MINORCALL_BUILD"), ")"),
     about = "Quality-aware low-frequency variant calling from indexed BAMs"
 )]
 struct Cli {
@@ -107,7 +107,7 @@ enum Command {
 
 #[derive(Args)]
 struct AnnotateArgs {
-    /// VCF or VCF.GZ to annotate (BCF: convert with `bcftools view` first).
+    /// VCF, VCF.GZ or BCF to annotate.
     vcf: PathBuf,
     #[arg(short, long, required = true)]
     reference: PathBuf,
@@ -611,6 +611,7 @@ fn run_call(args: CallArgs) -> Result<()> {
                 OutputFormat::Vcf
             }
         });
+    minorcall::preflight::check_call_inputs(&reference, &bam, &output, output_format)?;
     let cfg = CallerConfig {
         min_mapq: args.min_mapq,
         min_baseq: args.min_baseq,
@@ -732,6 +733,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         let audit = serde_json::json!({
             "tool": "minorcall",
             "version": env!("CARGO_PKG_VERSION"),
+            "build": env!("MINORCALL_BUILD"),
             "reference": reference,
             "bam": bam,
             "output": output,

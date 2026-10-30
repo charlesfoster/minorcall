@@ -182,7 +182,12 @@ pub(crate) fn write_header(
     cfg: &CallerConfig,
 ) -> Result<()> {
     writeln!(out, "##fileformat=VCFv4.5")?;
-    writeln!(out, "##source=minorcall-{}", env!("CARGO_PKG_VERSION"))?;
+    writeln!(
+        out,
+        "##source=minorcall-{}+{}",
+        env!("CARGO_PKG_VERSION"),
+        env!("MINORCALL_BUILD")
+    )?;
     writeln!(out, "##minorcall_bonferroni_tests={ntests}")?;
     writeln!(
         out,

@@ -897,7 +897,7 @@ pub fn calibrate_bam_with(
     let (ins, del, excluded_high_alt_loci, excluded_depth_loci, training_loci, groups) =
         estimate(reference, bam_path, &targets, config, io.threads)?;
     if training_loci == 0 {
-        bail!("no usable reference observations for indel calibration");
+        bail!("no usable reads were found to calibrate indel qualities from: the BAM may be empty, all reads may fail the mapping or base-quality filters, or the contigs may not match; use --no-indels to skip indels");
     }
     let dispersion = config
         .context

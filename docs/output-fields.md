@@ -103,7 +103,7 @@ With `--genotype-min-af F` a `GT` field leads the column: `1` where the alternat
 
 ### Header settings
 
-Lines of the form `##minorcall_<name>=<value>` record the settings the file was made with: `alpha` (family-wise significance of the error test), `bonferroni_tests` and `indel_bonferroni_tests` (the number of tests the correction used), `min_mapq`, `min_baseq`, `min_depth`, `min_alt_count`, `min_af` (always present; 0 means no floor) and `min_af_indel` and `profile` (only when set), `strand_alpha`, `strand_test` and `sor_max` (the strand rule), `max_indel_len`, `indel_quality` (how indel qualities were obtained), `filter_policy` (`pass_only`, or `all_candidates` with `--no-default-filter`) and `overlap_policy` (how overlapping mates are counted). `replicates` compares these between its inputs.
+`##source=minorcall-<version>+<commit>` names the build (`-dirty` when it was built from uncommitted changes), and the audit JSON carries the same string as `build`; `minorcall --version` prints it too. Lines of the form `##minorcall_<name>=<value>` record the settings the file was made with: `alpha` (family-wise significance of the error test), `bonferroni_tests` and `indel_bonferroni_tests` (the number of tests the correction used), `min_mapq`, `min_baseq`, `min_depth`, `min_alt_count`, `min_af` (always present; 0 means no floor) and `min_af_indel` and `profile` (only when set), `strand_alpha`, `strand_test` and `sor_max` (the strand rule), `max_indel_len`, `indel_quality` (how indel qualities were obtained), `filter_policy` (`pass_only`, or `all_candidates` with `--no-default-filter`) and `overlap_policy` (how overlapping mates are counted). `replicates` compares these between its inputs.
 
 ### Reading the fields
 

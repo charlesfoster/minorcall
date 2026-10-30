@@ -76,7 +76,7 @@ minorcall replicates rep1.vcf rep2.vcf -o concordant.vcf
 minorcall haplotype --reference ref.fa --bam sample.bam --vcf calls.vcf -o haplotypes.tsv
 ```
 
-`annotate` adds amino-acid consequences (`INFO/MCSQ`) from a GFF3 with CDS features, handling both strands, spliced and frameshifted genes (such as SARS-CoV-2 ORF1ab) and mature-peptide names; entries that differ only in the protein (ORF1a and ORF1ab) are merged. By default each allele is annotated alone against the reference, unlike `bcftools csq`, which merges records it takes to be on one haplotype. `--bam` adds the residues molecules actually show at each codon, and `--haplotypes` (with `--haplotype-effects`) applies the alleles of each `minorcall haplotype` result together. `--phase` does the haplotyping itself, with `haplotype`'s defaults, so one command is enough; keep using `haplotype` to change its settings or to keep the table.
+`annotate` (VCF, VCF.GZ or BCF in; VCF, VCF.GZ or BCF out) adds amino-acid consequences (`INFO/MCSQ`) from a GFF3 with CDS features, handling both strands, spliced and frameshifted genes (such as SARS-CoV-2 ORF1ab) and mature-peptide names; entries that differ only in the protein (ORF1a and ORF1ab) are merged. By default each allele is annotated alone against the reference, unlike `bcftools csq`, which merges records it takes to be on one haplotype. `--bam` adds the residues molecules actually show at each codon, and `--haplotypes` (with `--haplotype-effects`) applies the alleles of each `minorcall haplotype` result together. `--phase` does the haplotyping itself, with `haplotype`'s defaults, so one command is enough; keep using `haplotype` to change its settings or to keep the table.
 
 ```sh
 minorcall annotate calls.vcf --reference ref.fa --gff genes.gff3 -o annotated.vcf
@@ -106,6 +106,8 @@ bcftools consensus -f ref.fa -s SAMPLE -H 1 calls.vcf.gz > consensus.fa
 Without `-s` and `-H 1`, `bcftools consensus` applies records whatever their `GT`. This is a convenience, not a genotype call: it is useful for building a consensus but is not what minorcall was designed for, and a 0 or 1 hides the fraction. Use only the PASS records (the default output).
 
 ## Verify and convert
+
+`minorcall --version` prints the version and the git commit it was built from; the same string is in the VCF `##source` line and the audit, so a result can be traced to its build. Bad inputs (a missing file or index, a BAM aligned to a different reference, an output name that disagrees with the format) are reported before any work starts.
 
 ```sh
 cargo test --offline

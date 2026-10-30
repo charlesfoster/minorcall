@@ -105,7 +105,7 @@ impl<'a> Annotator<'a> {
         for tid in 0..header.target_count() {
             let id = std::str::from_utf8(header.tid2name(tid))?;
             let Some(seq) = reference.get(id) else {
-                bail!("BAM contig {id} absent from FASTA");
+                return Err(crate::reference::missing_contig(id, reference));
             };
             if header.target_len(tid) != Some(seq.len() as u64) {
                 bail!("BAM and FASTA lengths differ for {id}");

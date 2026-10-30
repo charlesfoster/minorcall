@@ -960,10 +960,7 @@ pub fn annotate(
         bail!("no CDS features on a contig of the reference were found in {}", gff.display());
     }
     summary.transcripts = transcripts.len();
-    let mut lines: Vec<String> = Vec::new();
-    for line in vcf_io::open_text(vcf)?.lines() {
-        lines.push(line?);
-    }
+    let lines: Vec<String> = vcf_io::text_lines(vcf)?;
     // Pass one over the PASS alleles: which codons they change (to flag codons hit more than
     // once), the residue each substitution predicts, and the positions for the density count.
     let mut codon_hits: HashMap<(usize, usize), Vec<String>> = HashMap::new();

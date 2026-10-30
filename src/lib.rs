@@ -26,6 +26,7 @@ mod indel_caller;
 mod indel_candidate;
 mod linkage;
 pub mod noise_floor;
+pub mod preflight;
 mod prepare;
 pub mod profile;
 mod read_identity;
@@ -140,7 +141,7 @@ fn checked_bam_header(bam: &bam::IndexedReader, reference: &Reference) -> Result
     for tid in 0..header.target_count() {
         let id = std::str::from_utf8(header.tid2name(tid)).context("non-UTF8 BAM contig name")?;
         let Some(seq) = reference.get(id) else {
-            bail!("BAM contig {id} absent from FASTA");
+            return Err(reference::missing_contig(id, reference));
         };
         if header.target_len(tid) != Some(seq.len() as u64) {
             bail!("BAM and FASTA lengths differ for {id}");

@@ -110,14 +110,31 @@ pub(crate) fn convert_vcf_to_bcf(plain: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Opens a plain or BGZF/gzip-compressed text VCF for line reading.
-pub(crate) fn open_text(path: &Path) -> Result<Box<dyn BufRead>> {
-    if path.extension().is_some_and(|e| e == "bcf") {
-        bail!("annotate reads text VCF (optionally gzipped); convert BCF with `bcftools view`");
-    }
-    let reader = rust_htslib::bgzf::Reader::from_path(path)
+/// The lines of a plain or BGZF/gzip-compressed text VCF, or of a BCF written out as text by
+/// htslib (numbers then follow htslib's formatting, which is exact for what a BCF stores).
+pub(crate) fn text_lines(path: &Path) -> Result<Vec<String>> {
+    let is_bcf = path.extension().is_some_and(|e| e == "bcf");
+    let converted = if is_bcf { Some(bcf_as_vcf(path)?) } else { None };
+    let source = converted.as_ref().map_or(path, |(temp, _)| temp.0.as_path());
+    let reader = rust_htslib::bgzf::Reader::from_path(source)
+        .with_context(|| format!("opening {}", source.display()))?;
+    BufReader::new(reader).lines().map(|l| l.map_err(Into::into)).collect()
+}
+
+/// Writes a BCF to a temporary plain VCF.
+fn bcf_as_vcf(path: &Path) -> Result<(TemporaryVcf, File)> {
+    let (temp, file) = TemporaryVcf::create()?;
+    let mut reader = bcf::Reader::from_path(path)
         .with_context(|| format!("opening {}", path.display()))?;
-    Ok(Box::new(BufReader::new(reader)))
+    let header = bcf::Header::from_template(reader.header());
+    {
+        let mut writer = bcf::Writer::from_path(&temp.0, &header, true, bcf::Format::Vcf)
+            .context("writing the BCF as text")?;
+        for record in reader.records() {
+            writer.write(&record.context("reading the BCF")?)?;
+        }
+    }
+    Ok((temp, file))
 }
 
 /// Opens a VCF or BCF for record reading.
