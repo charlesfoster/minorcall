@@ -847,6 +847,33 @@ fn write_haplotype_effects(
     Ok(())
 }
 
+/// Entries for one allele that differ only in the protein (ORF1a and ORF1ab share their first
+/// 4,400 residues, so every change there would otherwise appear twice) become one entry that
+/// names the proteins joined by `/`.
+fn collapse_entries(entries: Vec<String>) -> Vec<String> {
+    let mut merged: Vec<(Vec<String>, Vec<String>)> = Vec::new(); // (columns without the protein, proteins)
+    for entry in entries {
+        let columns: Vec<&str> = entry.split('|').collect();
+        let protein = columns[3].to_owned();
+        let rest: Vec<String> = columns.iter().enumerate().filter(|(i, _)| *i != 3).map(|(_, c)| (*c).to_owned()).collect();
+        match merged.iter_mut().find(|(r, _)| *r == rest) {
+            Some((_, proteins)) => {
+                if !proteins.contains(&protein) {
+                    proteins.push(protein);
+                }
+            }
+            None => merged.push((rest, vec![protein])),
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(mut rest, proteins)| {
+            rest.insert(3, proteins.join("/"));
+            rest.join("|")
+        })
+        .collect()
+}
+
 pub fn annotate(
     vcf: &Path,
     reference_path: &Path,
@@ -936,6 +963,8 @@ pub fn annotate(
             writeln!(table, "gene\tprotein\tstrand\taa_position\tref_codon\tref_residue\tobserved_codon\tobserved_residue\tmolecules\tinformative_molecules\tfraction\tpass_alleles_in_codon")?;
             let mut keys: Vec<_> = observed.keys().copied().collect();
             keys.sort_unstable();
+            // Transcripts that share a residue and its observations (ORF1a/ORF1ab) give one row.
+            let mut rows: Vec<(String, Vec<String>, String)> = Vec::new(); // (gene+position+codon key, proteins, row text)
             for key in keys {
                 let (t, obs) = (&transcripts[key.0], &observed[&key]);
                 let c0 = t.phase + 3 * key.1;
@@ -949,13 +978,27 @@ pub fn annotate(
                         continue;
                     }
                     let residue = translate(codon.as_bytes(), 0)[0] as char;
-                    writeln!(
-                        table,
-                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}",
-                        t.gene, t.protein, t.strand as char, key.1 + 1, ref_codon, ref_residue, codon, residue, n,
-                        obs.informative, *n as f64 / obs.informative as f64, alleles.join("&")
-                    )?;
+                    let sig = format!("{}|{}|{}|{}", t.gene, t.strand as char, key.1 + 1, codon);
+                    let text = format!(
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}",
+                        ref_codon, ref_residue, codon, residue, n, obs.informative,
+                        *n as f64 / obs.informative as f64, alleles.join("&")
+                    );
+                    match rows.iter_mut().find(|(s, _, x)| *s == sig && *x == text) {
+                        Some((_, proteins, _)) => {
+                            if !proteins.contains(&t.protein) {
+                                proteins.push(t.protein.clone());
+                            }
+                        }
+                        None => rows.push((sig, vec![t.protein.clone()], text)),
+                    }
                 }
+            }
+            for (sig, proteins, text) in rows {
+                let mut parts = sig.split('|');
+                let (gene, strand, position) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                // columns: gene protein strand aa_position, then ref_codon ref_residue observed_codon ... alleles
+                writeln!(table, "{gene}\t{}\t{strand}\t{position}\t{text}", proteins.join("/"))?;
             }
             table.flush()?;
         }
@@ -1036,7 +1079,6 @@ pub fn annotate(
                     }
                     _ => (".".to_owned(), ".".to_owned()),
                 };
-                *summary.by_consequence.entry(e.consequence.to_owned()).or_default() += 1;
                 entries.push(format!(
                     "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
                     ai + 1,
@@ -1060,6 +1102,12 @@ pub fn annotate(
                 if coding {
                     summary.skipped_alleles += 1;
                 }
+            }
+        }
+        let entries = collapse_entries(entries);
+        for e in &entries {
+            if let Some(consequence) = e.split('|').nth(1) {
+                *summary.by_consequence.entry(consequence.to_owned()).or_default() += 1;
             }
         }
         if !entries.is_empty() {

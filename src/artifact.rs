@@ -248,8 +248,6 @@ fn position_p(alt: &[&ReadEvidence], pool: &[&ReadEvidence], rng: &mut Rng) -> (
     (mean, pool_mean, (1 + hits) as f64 / (DRAWS + 1) as f64)
 }
 
-/// Compare the alternate fraction between amplicons that each have enough
-/// molecules that only they can explain.
 /// Assess one alternate allele against the other molecules at its site.
 pub fn assess(
     contig: &str,

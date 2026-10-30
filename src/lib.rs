@@ -810,6 +810,10 @@ fn write_header(
         ("RAWPOS", "1", "Integer", "One-based pileup anchor before indel left normalization"),
         ("LINK", "1", "String", "Linkage rescue: nearby SNV position, indel reads with its alternate allele / indel reads, other reads with it / other reads, corrected p"),
         ("VARIANT_TYPE", "1", "String", "Indel type INS or DEL"),
+        ("HRUN", "1", "Integer", "Indels: length of the reference homopolymer run that starts at the first base after the VCF anchor, to filter slippage-prone events (for example INFO/HRUN>=4)"),
+        ("HRUNB", "1", "String", "Indels: the base of that run; an insertion or deletion made of this base extends or shortens the run"),
+        ("SD", "1", "Integer", "SNVs: molecules with a deletion spanning this base. They have no base here, so they are not in DP/AD/AF; present only when there are some"),
+        ("AFALL", "A", "Float", "SNVs: alternate molecules over DP plus SD, the fraction of all molecules over the site; present only when SD is"),
         (
             "UNSCORED",
             "A",
@@ -1508,6 +1512,10 @@ fn process_chunk(
     let mut out = Vec::new();
     let mut records: Vec<(u64, String, String, String)> = Vec::new();
     let mut indel_candidates = Vec::new();
+    // Molecules that delete the current base: they have no base to count, but they
+    // are part of the population the alternate fraction should be read against.
+    let mut spanning_del: Vec<u128> = Vec::new();
+    let mut del_scratch: Vec<u8> = Vec::new();
     for pileup in pileups {
         let pileup = pileup.with_context(|| format!("reading pileup for {id}"))?;
         let pos = pileup.pos() as u64;
@@ -1549,8 +1557,22 @@ fn process_chunk(
         }
         summary.visited_sites += 1;
         sites.begin();
+        spanning_del.clear();
         for aln in pileup.alignments() {
             let Some(qpos) = aln.qpos() else {
+                if aln.is_del() {
+                    let rec = aln.record();
+                    if !(rec.is_unmapped()
+                        || rec.is_secondary()
+                        || rec.is_supplementary()
+                        || rec.is_quality_check_failed()
+                        || (cfg.exclude_duplicates && rec.is_duplicate())
+                        || rec.mapq() == 255
+                        || rec.mapq() < cfg.min_mapq)
+                    {
+                        spanning_del.push(molecule_key(&mut del_scratch, &rec));
+                    }
+                }
                 continue;
             };
             let rec = aln.record();
@@ -1717,8 +1739,14 @@ fn process_chunk(
             };
             let other_depth = depth - ref_count - count;
             let allele_fraction = format!("{:.8}", count as f64 / depth as f64);
+            let spanning = distinct_count(&mut spanning_del);
+            let span_info = if spanning > 0 {
+                format!(";SD={spanning};AFALL={:.8}", count as f64 / (depth + spanning) as f64)
+            } else {
+                String::new()
+            };
             let info = format!(
-                    "DP={depth};AD={},{};OD={other_depth};AF={allele_fraction};PERR={:.8e};PCORR={:.8e};LPERR={lperr:.4};PMETHOD={method};SBP={:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};{artifact_info};AS_FILTER={}",
+                    "DP={depth};AD={},{};OD={other_depth};AF={allele_fraction};PERR={:.8e};PCORR={:.8e};LPERR={lperr:.4};PMETHOD={method};SBP={:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};{artifact_info}{span_info};AS_FILTER={}",
                     ref_count, count, p, corrected, strand_p,
                     sum_bq / count as f64, sum_mq / count as f64,
                     sum_aq / count as f64,
@@ -2239,12 +2267,34 @@ fn event_flanks(record: &Record, anchor: u64) -> Option<(usize, usize)> {
     None
 }
 
+/// Base and length of the homopolymer run in `seq` that starts at `start`.
+fn homopolymer_run(seq: &[u8], start: usize) -> (u8, usize) {
+    let Some(&first) = seq.get(start) else {
+        return (b'N', 0);
+    };
+    let base = first.to_ascii_uppercase();
+    let len = seq[start..]
+        .iter()
+        .take_while(|b| b.to_ascii_uppercase() == base)
+        .count();
+    (base, len)
+}
+
+/// Number of distinct values; sorts and removes duplicates in place.
+fn distinct_count(keys: &mut Vec<u128>) -> usize {
+    keys.sort_unstable();
+    keys.dedup();
+    keys.len()
+}
+
 struct IndelCandidate {
     pos: u64,
     reference: String,
     alternate: String,
     raw_pos: u64,
     kind: &'static str,
+    /// Homopolymer run after the anchor: its base and length.
+    hrun: (u8, usize),
     depth: usize,
     ref_depth: usize,
     count: usize,
@@ -2281,11 +2331,11 @@ impl IndelCandidate {
             .mean_alignment_q
             .map_or_else(|| ".".to_owned(), |q| format!("{q:.2}"));
         let info = format!(
-            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};LPERR={:.4};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};MIQ={:.2};MIAQ={};RAWPOS={};VARIANT_TYPE={};UNSCORED={};{};AS_FILTER={}",
+            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};LPERR={:.4};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};MIQ={:.2};MIAQ={};RAWPOS={};VARIANT_TYPE={};HRUN={};HRUNB={};UNSCORED={};{};AS_FILTER={}",
             self.depth, self.ref_depth, self.count, self.other_depth,
             self.p, self.corrected, self.lperr, self.method, self.strand_p,
             self.forward, self.reverse, self.mean_mapping_q,
-            self.mean_indel_q, miaq, self.raw_pos, self.kind, self.unscored,
+            self.mean_indel_q, miaq, self.raw_pos, self.kind, self.hrun.1, self.hrun.0 as char, self.unscored,
             self.artifact_info,
             if filter == "PASS" { "PASS".to_owned() } else { filter.replace(';', "&") }
         );
@@ -2760,6 +2810,7 @@ fn process_indel_site(
             alternate,
             raw_pos: pos + 1,
             kind: if insertion { "INS" } else { "DEL" },
+            hrun: homopolymer_run(chunk.seq, output_pos0 as usize + 1),
             depth,
             ref_depth,
             count,
