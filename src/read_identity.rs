@@ -91,6 +91,11 @@ pub(crate) fn read_key(scratch: &mut Vec<u8>, record: &Record) -> u128 {
 
 /// Identity of the sequenced molecule a record belongs to: its name, read
 /// group, and, for unpaired reads, its start. Mates of one pair share it.
+/// Identity of a molecule by read name alone: the two mates of a pair share it.
+pub(crate) fn name_key(name: &[u8]) -> u128 {
+    murmur3_x64_128(name)
+}
+
 pub(crate) fn molecule_key(scratch: &mut Vec<u8>, record: &Record) -> u128 {
     scratch.clear();
     let name = record.qname();

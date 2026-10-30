@@ -281,6 +281,158 @@ fn read_states(
     }
 }
 
+/// Reads a cached stretch aims to hold, which bounds the memory it uses.
+const CACHE_READS: usize = 100_000;
+/// Length of the probe that estimates how many reads start per base.
+const PROBE_BP: i64 = 300;
+/// A stretch stops growing at this many reads (about 25 MB), whatever the probe suggested: coverage
+/// is uneven, so the density at its start says little about the rest.
+const HARD_CAP_READS: usize = 400_000;
+
+/// The window of alleles that start at `i`: the index of its last allele and the reference interval
+/// `[lo, hi)` whose reads bear on it.
+fn window_bounds(sites: &[Site], i: usize, max_span: i64) -> (usize, i64, i64) {
+    let mut j = i;
+    while j + 1 < sites.len()
+        && sites[j + 1].contig == sites[i].contig
+        && sites[j + 1].pos0 - sites[i].pos0 <= max_span
+    {
+        j += 1;
+    }
+    let lo = sites[i].pos0.max(0);
+    let hi = sites[i..=j]
+        .iter()
+        .map(|s| s.pos0 + s.reference.len() as i64 + 1)
+        .max()
+        .unwrap_or(lo + 1);
+    (j, lo, hi)
+}
+
+/// A read's state at the alleles near it, worked out once.
+struct CachedRead {
+    start: i32,
+    end: i32,
+    /// The read name, hashed: reads of one molecule share it.
+    key: u128,
+    /// Index of the first allele described, and where its states sit in the cache's arena.
+    first: u32,
+    offset: u32,
+    len: u16,
+}
+
+/// The usable reads of one stretch of a contig with their state at every allele they can bear on,
+/// so that the overlapping windows of neighbouring alleles share one pass over the BAM.
+struct ReadCache {
+    contig: String,
+    /// Starts `[from, to)` whose windows this cache can answer.
+    to: usize,
+    /// Sorted by start.
+    reads: Vec<CachedRead>,
+    /// The states of all reads, back to back.
+    arena: Vec<u8>,
+    max_len: i32,
+}
+
+impl ReadCache {
+    fn build(
+        bam: &mut bam::IndexedReader,
+        tid: u32,
+        reference: &HashMap<String, Vec<u8>>,
+        sites: &[Site],
+        from: usize,
+        cfg: &HaplotypeConfig,
+        max_ref: i64,
+    ) -> Result<Self> {
+        let contig = sites[from].contig.clone();
+        let seq: Vec<u8> = reference[&contig].to_ascii_uppercase();
+        // As wide as keeps about CACHE_READS reads in memory, but wide enough that few windows
+        // start near the end of a stretch (at least twice the window).
+        let probe_hi = sites[from].pos0.max(0) + PROBE_BP;
+        bam.fetch((tid, sites[from].pos0.max(0), probe_hi))?;
+        let density = bam.records().filter_map(Result::ok).count() as f64 / PROBE_BP as f64;
+        let span = if density > 0.0 {
+            ((CACHE_READS as f64 / density) as i64).clamp((2 * cfg.max_span).max(1_000), 5_000)
+        } else {
+            5_000
+        };
+        let mut to = from;
+        while to < sites.len() && sites[to].contig == contig && sites[to].pos0 - sites[from].pos0 <= span {
+            to += 1;
+        }
+        // The last allele a window starting before `to` can reach.
+        let reach = sites[to - 1].pos0 + cfg.max_span;
+        let mut last = to - 1;
+        while last + 1 < sites.len() && sites[last + 1].contig == contig && sites[last + 1].pos0 <= reach {
+            last += 1;
+        }
+        // A read bears on alleles from this far left of its start (a window reaches back to its first
+        // allele, and an indel can be written left of the read) up to just past its end.
+        let margin = cfg.max_span + max_ref + 1;
+        let (lo, hi) = (sites[from].pos0.max(0), sites[last].pos0 + max_ref + 2);
+        bam.fetch((tid, lo, hi))?;
+        let scope = &sites[from..=last];
+        // The first window is complete once reads are in up to its `hi`; only then may the cap cut.
+        let first_hi = window_bounds(sites, from, cfg.max_span).2;
+        let mut cut: Option<i64> = None;
+        let mut reads = Vec::new();
+        let mut arena: Vec<u8> = Vec::new();
+        let mut states: Vec<u8> = Vec::new();
+        for rec in bam.records() {
+            let rec = rec?;
+            if bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
+                continue;
+            }
+            let (start, end) = (rec.pos(), rec.cigar().end_pos());
+            if reads.len() >= HARD_CAP_READS && start >= first_hi {
+                cut = Some(start);
+                break;
+            }
+            let first = scope.partition_point(|s| s.pos0 < start - margin);
+            let stop = scope.partition_point(|s| s.pos0 <= end + 2);
+            if first >= stop {
+                continue;
+            }
+            states.clear();
+            states.resize(stop - first, NA);
+            read_states(&rec, &scope[first..stop], &seq, cfg, &mut states);
+            if states.iter().all(|&s| s == NA) {
+                continue;
+            }
+            reads.push(CachedRead {
+                start: start as i32,
+                end: end as i32,
+                key: crate::read_identity::name_key(rec.qname()),
+                first: (from + first) as u32,
+                offset: arena.len() as u32,
+                len: states.len() as u16,
+            });
+            arena.extend_from_slice(&states);
+        }
+        // After a cut, only windows whose reads all start before the cut are complete.
+        if let Some(position) = cut {
+            let mut complete = from + 1;
+            while complete < to && window_bounds(sites, complete, cfg.max_span).2 <= position {
+                complete += 1;
+            }
+            to = complete;
+        }
+        reads.sort_by_key(|r| r.start);
+        let max_len = reads.iter().map(|r| r.end - r.start).max().unwrap_or(0);
+        Ok(Self { contig, to, reads, arena, max_len })
+    }
+
+    /// Reads overlapping the half-open reference interval `[lo, hi)`.
+    fn overlapping(&self, lo: i64, hi: i64) -> impl Iterator<Item = &CachedRead> {
+        let begin = self.reads.partition_point(|r| i64::from(r.start) <= lo - i64::from(self.max_len));
+        let stop = self.reads.partition_point(|r| i64::from(r.start) < hi);
+        self.reads[begin..stop].iter().filter(move |r| i64::from(r.end) > lo)
+    }
+
+    fn states(&self, read: &CachedRead) -> &[u8] {
+        &self.arena[read.offset as usize..read.offset as usize + usize::from(read.len)]
+    }
+}
+
 pub fn run(
     reference_path: &Path,
     bam_path: &Path,
@@ -306,37 +458,35 @@ pub fn run(
     // ends no later than that is contained in it and adds nothing.
     let mut covered_to = 0usize;
     let mut linked = vec![false; sites.len()];
+    let max_ref = sites.iter().map(|s| s.reference.len() as i64).max().unwrap_or(1);
+    let mut cache: Option<ReadCache> = None;
     let mut i = 0usize;
     while i < sites.len() {
         let contig = sites[i].contig.clone();
-        let Some(tid) = header.tid(contig.as_bytes()) else {
-            bail!("VCF contig {contig} is absent from the BAM");
-        };
-        let seq: Vec<u8> = reference[&contig].to_ascii_uppercase();
-        let mut j = i;
-        while j + 1 < sites.len()
-            && sites[j + 1].contig == contig
-            && sites[j + 1].pos0 - sites[i].pos0 <= cfg.max_span
-        {
-            j += 1;
+        if cache.as_ref().is_none_or(|c| i >= c.to || c.contig != contig) {
+            let Some(tid) = header.tid(contig.as_bytes()) else {
+                bail!("VCF contig {contig} is absent from the BAM");
+            };
+            cache = Some(ReadCache::build(&mut bam, tid, &reference, &sites, i, cfg, max_ref)?);
         }
+        let cache_ref = cache.as_ref().expect("cache built above");
+        let (j, lo, hi) = window_bounds(&sites, i, cfg.max_span);
         let window = &sites[i..=j];
-        let lo = window[0].pos0.max(0);
-        let hi = window.iter().map(|s| s.pos0 + s.reference.len() as i64 + 1).max().unwrap_or(lo + 1);
-        bam.fetch((tid, lo, hi))?;
-        let mut molecules: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        let mut molecules: HashMap<u128, Vec<u8>> = HashMap::new();
         let mut states = vec![NA; window.len()];
-        for rec in bam.records() {
-            let rec = rec?;
-            if bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
-                continue;
+        for read in cache_ref.overlapping(lo, hi) {
+            states.fill(NA);
+            let (first, read_states) = (read.first as usize, cache_ref.states(read));
+            let (from_site, to_site) = (first.max(i), (first + read_states.len()).min(j + 1));
+            if from_site < to_site {
+                states[from_site - i..to_site - i]
+                    .copy_from_slice(&read_states[from_site - first..to_site - first]);
             }
-            read_states(&rec, window, &seq, cfg, &mut states);
             if states.iter().all(|&s| s == NA) {
                 continue;
             }
             let entry = molecules
-                .entry(rec.qname().to_vec())
+                .entry(read.key)
                 .or_insert_with(|| vec![NA; window.len()]);
             for (slot, &s) in entry.iter_mut().zip(&states) {
                 *slot = match (*slot, s) {

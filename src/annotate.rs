@@ -655,37 +655,36 @@ fn genome_pos(t: &Transcript, idx: usize) -> Option<i64> {
     None
 }
 
-/// Base the read aligns at a reference position, if its quality is high enough.
-fn base_at(rec: &bam::Record, pos0: i64, min_baseq: u8) -> Option<u8> {
-    use rust_htslib::bam::record::Cigar;
+/// The bases a read aligns at three reference positions, each if its quality is high enough: one
+/// pass over the CIGAR, with no allocation, because this runs for every read at every codon.
+fn bases_at(rec: &bam::Record, positions: &[i64; 3], min_baseq: u8) -> [Option<u8>; 3] {
+    let mut found = [None; 3];
+    let (seq, qual) = (rec.seq(), rec.qual());
     let (mut r, mut q) = (rec.pos(), 0usize);
-    for op in rec.cigar().iter() {
-        match *op {
-            Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
-                let n = i64::from(n);
-                if r <= pos0 && pos0 < r + n {
-                    let qi = q + (pos0 - r) as usize;
-                    let qual = rec.qual();
-                    if qi < qual.len() && qual[qi] >= min_baseq {
-                        return Some(rec.seq().as_bytes()[qi].to_ascii_uppercase());
+    for &op in rec.raw_cigar() {
+        let n = i64::from(op >> 4);
+        match op & 0xf {
+            // M, =, X
+            0 | 7 | 8 => {
+                for (slot, &p) in found.iter_mut().zip(positions) {
+                    if r <= p && p < r + n {
+                        let qi = q + (p - r) as usize;
+                        if qi < qual.len() && qi < seq.len() && qual[qi] >= min_baseq {
+                            *slot = Some(seq[qi].to_ascii_uppercase());
+                        }
                     }
-                    return None;
                 }
                 r += n;
                 q += n as usize;
             }
-            Cigar::Ins(n) | Cigar::SoftClip(n) => q += n as usize,
-            Cigar::Del(n) | Cigar::RefSkip(n) => {
-                let n = i64::from(n);
-                if r <= pos0 && pos0 < r + n {
-                    return None;
-                }
-                r += n;
-            }
-            Cigar::HardClip(_) | Cigar::Pad(_) => {}
+            // I, S
+            1 | 4 => q += n as usize,
+            // D, N
+            2 | 3 => r += n,
+            _ => {} // H, P
         }
     }
-    None
+    found
 }
 
 /// A residue counts as a joint effect only if enough molecules show it: a few molecules with a
@@ -699,57 +698,142 @@ struct CodonObs {
     residues: BTreeMap<u8, usize>,
 }
 
-/// The codon each molecule shows at one codon of a transcript. A read pair is one
-/// molecule; mates that disagree on a base, deletions inside the codon and low-quality
-/// bases make the molecule uninformative for it.
-fn observe_codon(
-    bam: &mut bam::IndexedReader,
+/// End of the alignment on the reference (exclusive), without building the CIGAR.
+fn reference_end(rec: &bam::Record) -> i64 {
+    rec.pos()
+        + rec
+            .raw_cigar()
+            .iter()
+            .filter(|op| matches!(*op & 0xf, 0 | 2 | 3 | 7 | 8))
+            .map(|op| i64::from(op >> 4))
+            .sum::<i64>()
+}
+
+/// Widest stretch of reference one fetch serves. A fetch near a position still scans the reads
+/// of its whole index bin, so codons are answered in sorted stretches, not one fetch each.
+const OBSERVE_SPAN: i64 = 1_500;
+
+/// Three reference positions that make up a codon, and where they lie.
+struct Spot {
     tid: u32,
-    t: &Transcript,
-    codon: usize,
+    positions: [i64; 3],
+    lo: i64,
+    hi: i64,
+}
+
+/// The codon each molecule shows at each codon in `keys` (transcript, codon). A read pair is one
+/// molecule; mates that disagree on a base, deletions inside the codon and low-quality bases make
+/// the molecule uninformative for it. Codons that fall on the same three positions (ORF1a and
+/// ORF1ab) are counted once.
+fn observe_codons(
+    bam: &mut bam::IndexedReader,
+    transcripts: &[Transcript],
+    keys: &[(usize, usize)],
     opts: &AnnotateOptions,
-) -> Result<Option<CodonObs>> {
-    let c0 = t.phase + 3 * codon;
-    if c0 + 3 > t.cds.len() {
-        return Ok(None);
-    }
-    let Some(positions) = (0..3).map(|k| genome_pos(t, c0 + k)).collect::<Option<Vec<i64>>>() else {
-        return Ok(None);
-    };
-    let (lo, hi) = (*positions.iter().min().unwrap(), *positions.iter().max().unwrap() + 1);
-    bam.fetch((tid, lo, hi))?;
-    let mut molecules: HashMap<Vec<u8>, [u8; 3]> = HashMap::new();
-    for rec in bam.records() {
-        let rec = rec?;
-        if bam_io::is_unusable(&rec, opts.min_mapq, opts.exclude_duplicates) {
+) -> Result<HashMap<(usize, usize), CodonObs>> {
+    let header = bam.header().clone();
+    let mut spots: Vec<Spot> = Vec::new();
+    let mut spot_of: HashMap<(u32, [i64; 3]), usize> = HashMap::new();
+    let mut key_spot: Vec<((usize, usize), usize)> = Vec::new();
+    for &(ti, codon) in keys {
+        let t = &transcripts[ti];
+        let Some(tid) = header.tid(t.contig.as_bytes()) else { continue };
+        let c0 = t.phase + 3 * codon;
+        if c0 + 3 > t.cds.len() {
             continue;
         }
-        let entry = molecules.entry(rec.qname().to_vec()).or_insert([0; 3]);
-        for (k, &p) in positions.iter().enumerate() {
-            if let Some(b) = base_at(&rec, p, opts.min_baseq) {
-                entry[k] = match entry[k] {
-                    0 => b,
-                    x if x == b => x,
-                    _ => b'!', // mates disagree
-                };
+        let Some(p) = (0..3).map(|k| genome_pos(t, c0 + k)).collect::<Option<Vec<i64>>>() else {
+            continue;
+        };
+        let positions = [p[0], p[1], p[2]];
+        let index = *spot_of.entry((tid, positions)).or_insert_with(|| {
+            spots.push(Spot {
+                tid,
+                positions,
+                lo: *positions.iter().min().unwrap(),
+                hi: *positions.iter().max().unwrap() + 1,
+            });
+            spots.len() - 1
+        });
+        key_spot.push(((ti, codon), index));
+    }
+    let mut order: Vec<usize> = (0..spots.len()).collect();
+    order.sort_by_key(|&i| (spots[i].tid, spots[i].lo, spots[i].positions));
+    // Forward-strand base triples shown by molecules, with how many show each.
+    let mut counts: Vec<BTreeMap<[u8; 3], usize>> = vec![BTreeMap::new(); spots.len()];
+    let mut start = 0;
+    while start < order.len() {
+        let first = &spots[order[start]];
+        let (tid, lo) = (first.tid, first.lo);
+        let mut stop = start + 1;
+        let mut hi = first.hi;
+        while stop < order.len()
+            && spots[order[stop]].tid == tid
+            && spots[order[stop]].hi - lo <= OBSERVE_SPAN
+        {
+            hi = hi.max(spots[order[stop]].hi);
+            stop += 1;
+        }
+        let chunk = &order[start..stop];
+        let widest = chunk.iter().map(|&i| spots[i].hi - spots[i].lo).max().unwrap_or(3);
+        let mut molecules: Vec<HashMap<u128, [u8; 3]>> = vec![HashMap::new(); chunk.len()];
+        bam.fetch((tid, lo, hi))?;
+        for rec in bam.records() {
+            let rec = rec?;
+            if bam_io::is_unusable(&rec, opts.min_mapq, opts.exclude_duplicates) {
+                continue;
+            }
+            let (from, to) = (rec.pos(), reference_end(&rec));
+            let begin = chunk.partition_point(|&i| spots[i].lo + widest <= from);
+            let end = chunk.partition_point(|&i| spots[i].lo < to);
+            let mut name = None;
+            for (offset, &i) in chunk[begin..end.max(begin)].iter().enumerate() {
+                let spot = &spots[i];
+                if spot.hi <= from {
+                    continue;
+                }
+                let bases = bases_at(&rec, &spot.positions, opts.min_baseq);
+                if bases.iter().all(Option::is_none) {
+                    continue;
+                }
+                let key = *name.get_or_insert_with(|| crate::read_identity::name_key(rec.qname()));
+                let entry = molecules[begin + offset].entry(key).or_insert([0; 3]);
+                for (slot, base) in entry.iter_mut().zip(bases) {
+                    if let Some(b) = base {
+                        *slot = match *slot {
+                            0 => b,
+                            x if x == b => x,
+                            _ => b'!', // mates disagree
+                        };
+                    }
+                }
             }
         }
-    }
-    let mut obs = CodonObs { informative: 0, codons: BTreeMap::new(), residues: BTreeMap::new() };
-    for bases in molecules.values() {
-        if bases.iter().any(|&b| !matches!(b, b'A' | b'C' | b'G' | b'T')) {
-            continue;
+        for (k, &i) in chunk.iter().enumerate() {
+            for bases in molecules[k].values() {
+                if bases.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+                    *counts[i].entry(*bases).or_default() += 1;
+                }
+            }
         }
-        let coding: Vec<u8> = bases
-            .iter()
-            .map(|&b| if t.strand == b'-' { complement(b) } else { b })
-            .collect();
-        let residue = translate(&coding, 0)[0];
-        obs.informative += 1;
-        *obs.codons.entry(String::from_utf8_lossy(&coding).into_owned()).or_default() += 1;
-        *obs.residues.entry(residue).or_default() += 1;
+        start = stop;
     }
-    Ok(Some(obs))
+    let mut observed = HashMap::new();
+    for ((ti, codon), index) in key_spot {
+        let t = &transcripts[ti];
+        let mut obs = CodonObs { informative: 0, codons: BTreeMap::new(), residues: BTreeMap::new() };
+        for (bases, &n) in &counts[index] {
+            let coding: Vec<u8> = bases
+                .iter()
+                .map(|&b| if t.strand == b'-' { complement(b) } else { b })
+                .collect();
+            obs.informative += n;
+            *obs.codons.entry(String::from_utf8_lossy(&coding).into_owned()).or_default() += n;
+            *obs.residues.entry(translate(&coding, 0)[0]).or_default() += n;
+        }
+        observed.insert((ti, codon), obs);
+    }
+    Ok(observed)
 }
 
 fn parse_site(s: &str) -> Option<Allele> {
@@ -924,14 +1008,8 @@ pub fn annotate(
     if let Some(bam_path) = &opts.bam {
         let mut bam = bam::IndexedReader::from_path(bam_path)
             .with_context(|| format!("opening {}", bam_path.display()))?;
-        let header = bam.header().clone();
-        for &(ti, codon) in substitution_codons.keys() {
-            let t = &transcripts[ti];
-            let Some(tid) = header.tid(t.contig.as_bytes()) else { continue };
-            if let Some(obs) = observe_codon(&mut bam, tid, t, codon, opts)? {
-                observed.insert((ti, codon), obs);
-            }
-        }
+        let keys: Vec<(usize, usize)> = substitution_codons.keys().copied().collect();
+        observed = observe_codons(&mut bam, &transcripts, &keys, opts)?;
         summary.codons_observed = observed.len() as u64;
         for (key, obs) in &observed {
             let ref_residue = transcripts[key.0].protein_seq.get(key.1).copied().unwrap_or(b'X');
