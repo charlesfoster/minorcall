@@ -36,10 +36,11 @@ class EndToEnd(unittest.TestCase):
         subprocess.run(["cargo", "build", "--quiet"], cwd=ROOT, check=True)
         cls.binary = ROOT / "target/debug/minorcall"
 
-    def call(self, directory, *extra, output="calls.vcf"):
+    def call(self, directory, *extra, output="calls.vcf", indels=False):
         vcf = directory / output
         command = [str(self.binary), "call", "-r", str(directory / "ref.fa"),
-                   "-b", str(directory / "reads.bam"), "-o", str(vcf), "--quiet", *extra]
+                   "-b", str(directory / "reads.bam"), "-o", str(vcf), "--quiet",
+                   *([] if indels else ["--no-indels"]), *extra]
         proc = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return vcf
@@ -101,9 +102,9 @@ class EndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)
             make_indels(directory)
-            args = ["--call-indels", "--min-alt-count", "3", "--chunk-size", "37"]
-            single = self.call(directory, "--threads", "1", *args, output="single.vcf")
-            parallel = self.call(directory, "--threads", "4", *args, output="parallel.vcf")
+            args = ["--min-alt-count", "3", "--chunk-size", "37"]
+            single = self.call(directory, "--threads", "1", *args, output="single.vcf", indels=True)
+            parallel = self.call(directory, "--threads", "4", *args, output="parallel.vcf", indels=True)
             self.assertEqual(single.read_text(), parallel.read_text())
             self.assertEqual(summary(single, ['output_']), summary(parallel, ['output_']))
 
@@ -125,7 +126,7 @@ class EndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)
             fasta, _, reference = make_indels(directory)
-            vcf = self.call(directory, "--call-indels", "--min-alt-count", "3", "--no-default-filter")
+            vcf = self.call(directory, "--min-alt-count", "3", "--no-default-filter", indels=True)
             rows = records(vcf)
             self.assertEqual(validate(vcf, fasta), len(rows))
             raw = vcf.read_text()

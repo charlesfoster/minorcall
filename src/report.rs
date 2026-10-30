@@ -676,6 +676,20 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             ),
         );
     }
+    if report.call_indels && s.slippage_like_indels > 0 {
+        notices.push((
+            format!(
+                "{} {} of {} PASS indels look like polymerase slippage",
+                style.info(),
+                thousands(s.slippage_like_indels),
+                thousands(s.indel_pass_alleles)
+            ),
+            vec![
+                "One-base indels of the base of a homopolymer run of 3 or more, below 3% allele fraction; they recur at the same sites and are common in RT-PCR and amplicon data.".to_owned(),
+                "Filter them with INFO/HRUN, for example: bcftools view -e 'INFO/HRUN>=3 && INFO/AF<0.03'. Indels are less validated than SNVs; --no-indels skips them.".to_owned(),
+            ],
+        ));
+    }
     if let Some(sens) = &s.sensitivity {
         let pct = |x: f64| {
             if x < 0.01 {
@@ -943,7 +957,7 @@ mod tests {
         assert!(!text.contains("skipped"), "{text}");
         assert!(text.contains("35,092 candidate records"), "{text}");
 
-        // Without --call-indels there is no indel row, notice, or prepare line.
+        // With --no-indels there is no indel row, notice, or prepare line.
         let mut without = with_indels;
         without.auto_alignment_preparation = None;
         let mut r = report(&without, &output);

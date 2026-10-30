@@ -46,6 +46,8 @@ pub struct CallSummary {
     pub discordant_overlaps: u64,
     pub indel_candidate_alleles: u64,
     pub indel_pass_alleles: u64,
+    /// PASS one-base indels of a homopolymer base in a run of 3 or more, below 3% (see `looks_like_slippage`).
+    pub slippage_like_indels: u64,
     pub indel_usable_observations: u64,
     pub indel_event_quality_observations: u64,
     pub missing_indel_qualities: u64,
@@ -103,6 +105,7 @@ impl CallSummary {
         self.discordant_overlaps += other.discordant_overlaps;
         self.indel_candidate_alleles += other.indel_candidate_alleles;
         self.indel_pass_alleles += other.indel_pass_alleles;
+        self.slippage_like_indels += other.slippage_like_indels;
         self.indel_usable_observations += other.indel_usable_observations;
         self.indel_event_quality_observations += other.indel_event_quality_observations;
         self.missing_indel_qualities += other.missing_indel_qualities;

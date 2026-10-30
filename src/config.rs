@@ -81,7 +81,7 @@ pub struct CallerConfig {
     pub threads: usize,
     /// Maximum number of reference positions assigned to one worker task.
     pub chunk_size: usize,
-    /// Enables indel evidence and calls only when BI/BD tags are usable.
+    /// Call short indels as well as substitutions (BI/BD and ai/ad qualities are prepared as needed).
     pub call_indels: bool,
     /// Largest called insertion or deletion; longer events are counted and skipped.
     pub max_indel_len: usize,
@@ -127,7 +127,7 @@ impl Default for CallerConfig {
             exclude_duplicates: true,
             threads: 1,
             chunk_size: 2_000,
-            call_indels: false,
+            call_indels: true,
             max_indel_len: 50,
             max_indel_shift: 1_000,
             max_aligned_event: alignment_quality::DEFAULT_MAX_EVENT,

@@ -63,7 +63,7 @@ Every field `minorcall` writes, with its meaning. The INFO, FORMAT and FILTER ta
 |---|---|---|---|
 | `VARIANT_TYPE` | 1 | String | Indel type INS or DEL |
 | `RAWPOS` | 1 | Integer | One-based pileup anchor before indel left normalization |
-| `HRUN` | 1 | Integer | Indels: length of the reference homopolymer run that starts at the first base after the VCF anchor, to filter slippage-prone events (for example INFO/HRUN>=4) |
+| `HRUN` | 1 | Integer | Indels: length of the reference homopolymer run that starts at the first base after the VCF anchor, to filter slippage-prone events (for example INFO/HRUN>=3) |
 | `HRUNB` | 1 | String | Indels: the base of that run; an insertion or deletion made of this base extends or shortens the run |
 | `UNSCORED` | A | Integer | Indel molecules excluded from DP/AD for missing or discordant evidence that could support or contradict this allele |
 | `LINK` | 1 | String | Linkage rescue: nearby SNV position, indel reads with its alternate allele / indel reads, other reads with it / other reads, corrected p |
@@ -109,7 +109,7 @@ Lines of the form `##minorcall_<name>=<value>` record the settings the file was 
 - The error test models **sequencing** error only. Amplification and reverse-transcription errors are not in it, which is why calls at 0.5 to 3% can PASS on amplicon data and still be noise (see the validation notes).
 - `SOR` is a strand effect size that does not grow with depth; `SBP` is a p-value that does. The `STRAND_BIAS` filter needs both to be extreme.
 - `NFRAG` and `FRAGP`: few distinct fragments with a small `FRAGP` look like duplicates carrying an error. In amplicon libraries many true molecules share coordinates, so low values are normal there. `ENDD` well below `ENDB` with a small `ENDP` means the alternate base sits near read ends. Both p-values come from 2,000 fixed-seed random draws, so they cannot fall below 0.0005 and do not depend on thread count.
-- `HRUN` and `HRUNB` mark indels beside a homopolymer run, where polymerase slippage is common: for example `bcftools view -e 'INFO/HRUN>=4 && INFO/AF<0.03'`.
+- `HRUN` and `HRUNB` mark indels beside a homopolymer run, where polymerase slippage is common (the report counts PASS indels that are one-base events of the run's own base, in a run of 3 or more, below 3%, in `summary.slippage_like_indels`): for example `bcftools view -e 'INFO/HRUN>=3 && INFO/AF<0.03'`.
 - `LINK` marks an indel below 10% that failed only the error test (or `INDEL_QUALITY_INCOMPLETE`) and was rescued because its reads also carry a nearby variant of similar fraction.
 
 ## `minorcall annotate`

@@ -316,7 +316,7 @@ fn check_indel_evidence(cfg: &CallerConfig, summary: &CallSummary) -> Result<()>
         && summary.indel_usable_observations == 0
         && summary.missing_indel_qualities > 0
     {
-        bail!("no usable BI/BD indel qualities found; run indel calibration or omit --call-indels");
+        bail!("no usable BI/BD indel qualities found; run indel calibration or use --no-indels");
     }
     if cfg.call_indels
         && summary.indel_event_quality_observations == 0

@@ -274,9 +274,10 @@ struct CallArgs {
     /// variants for every caller; use replicates or a control.
     #[arg(long, value_enum, help_heading = "Calling goals")]
     profile: Option<ProfileArg>,
-    /// Call short indels; missing BI/BD and ai/ad qualities are prepared internally.
+    /// Call substitutions only. By default short indels are called too; their BI/BD and
+    /// ai/ad qualities are prepared internally.
     #[arg(long, help_heading = "Indels")]
-    call_indels: bool,
+    no_indels: bool,
     /// Longest indel called.
     #[arg(long, default_value_t = 50, help_heading = "Indels")]
     max_indel_len: usize,
@@ -597,7 +598,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         exclude_duplicates: !args.include_duplicates,
         threads: args.threads,
         chunk_size: args.chunk_size,
-        call_indels: args.call_indels,
+        call_indels: !args.no_indels,
         max_indel_len: args.max_indel_len,
         max_indel_shift: args.max_indel_shift,
         max_aligned_event: args.max_aligned_event.unwrap_or_else(|| {

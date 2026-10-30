@@ -92,7 +92,7 @@ const INFOS: &[(&str, &str, &str, &str)] = &[
     ("RAWPOS", "1", "Integer", "One-based pileup anchor before indel left normalization"),
     ("LINK", "1", "String", "Linkage rescue: nearby SNV position, indel reads with its alternate allele / indel reads, other reads with it / other reads, corrected p"),
     ("VARIANT_TYPE", "1", "String", "Indel type INS or DEL"),
-    ("HRUN", "1", "Integer", "Indels: length of the reference homopolymer run that starts at the first base after the VCF anchor, to filter slippage-prone events (for example INFO/HRUN>=4)"),
+    ("HRUN", "1", "Integer", "Indels: length of the reference homopolymer run that starts at the first base after the VCF anchor, to filter slippage-prone events (for example INFO/HRUN>=3)"),
     ("HRUNB", "1", "String", "Indels: the base of that run; an insertion or deletion made of this base extends or shortens the run"),
     ("SD", "1", "Integer", "SNVs: molecules with a deletion spanning this base. They have no base here, so they are not in DP/AD/AF; present only when there are some"),
     ("AFALL", "A", "Float", "SNVs: alternate molecules over DP plus SD, the fraction of all molecules over the site; present only when SD is"),

@@ -7,7 +7,7 @@
 ```sh
 cargo build --release          # needs a Rust toolchain and a C compiler (htslib is built from source)
 ./target/release/minorcall call --reference ref.fa --bam sorted.bam \
-  --output calls.vcf.gz --sample SAMPLE --call-indels --threads 4
+  --output calls.vcf.gz --sample SAMPLE --threads 4
 ```
 
 More forms:
@@ -28,8 +28,10 @@ The BAM needs a `.bai` or `.csi` index and a `SO:coordinate` header; contig name
 | Targeting | `--targets` (BED of regions to call), `--primers` (BED of primer positions to mask); both zero-based half-open, and primers are masked, not inferred |
 | Read and call filters | `--min-mapq` 20, `--min-baseq` 10, `--min-depth` 10, `--min-alt-count` 2, `--alpha` 0.05 (family-wise), `--include-duplicates` |
 | Calling goals | `--min-af`, `--min-af-indel`, `--profile surveillance\|within-host\|ultra-low` |
-| Indels | `--call-indels`, `--max-indel-len` 50, `--keep-indelqual` (advanced: keeps supplied BI/BD instead of recalibrating, and warns) |
+| Indels | on by default; `--no-indels` for substitutions only, `--max-indel-len` 50, `--keep-indelqual` (advanced: keeps supplied BI/BD instead of recalibrating, and warns) |
 | Performance and output | `-t/--threads` 1 (output order is deterministic), `--no-default-filter` (also write filtered candidates), `-q/--quiet`, `--no-color` |
+
+Short indels are called by default, because a substitutions-only default would silently miss events such as the spike furin-site deletion in cell-culture passages. They are the less validated half of the tool and the main source of low-fraction noise: one-base insertions and deletions beside homopolymer runs (polymerase or reverse-transcriptase slippage) recur at the same sites at 1 to 3% in amplicon and RT-PCR data. Indel records carry `HRUN`/`HRUNB`, the report counts the PASS indels that look like slippage, and you can drop them with `bcftools view -e 'INFO/HRUN>=3 && INFO/AF<0.03'`, or skip indels with `--no-indels`.
 
 Indel qualities (BI/BD and `ai`/`ad`) and SNV base-alignment qualities are computed internally. Chunking, pileup depth limits and the other tuning values are fixed internals. The explicit preparation commands `calibrate-indels` and `alnqual` write tagged BAMs but are not needed for normal use.
 
@@ -37,7 +39,7 @@ Indel qualities (BI/BD and `ai`/`ad`) and SNV base-alignment qualities are compu
 
 One biallelic record per observed ALT, so a strong allele can PASS beside a noise allele at the same position. FORMAT is `DP:AD:OD:AF`; there is no genotype or phase set, and `QUAL` is `.` because a sequencing-error p-value is not the probability that the call is wrong. Default output holds PASS records only. Indels are left-normalised and padded; `RAWPOS` keeps the original anchor.
 
-- **Every field is described in [docs/output-fields.md](docs/output-fields.md)**, including the `MCSQ` columns and the haplotype tables. **Key INFO fields.** `DP`, `AD`, `OD`, `AF` (ALT / usable molecules); `PERR`, `PCORR` (error-test tail, floored at 1e-30, and its Bonferroni-corrected value); `LPERR` (unfloored `-log10` tail, for ranking); `PMETHOD`; `SBP`, `SAF`, `SAR`, `SOR` (strand); `MBQ`, `MMQ`, `MAQ`, `MIQ`, `MIAQ` (mean qualities); `NFRAG`, `FRAGP`, `ENDD`, `ENDB`, `ENDP` (fragment and read-end evidence, descriptive only); for indels `UNSCORED`, `LINK`, and `HRUN`/`HRUNB` (length and base of the reference homopolymer run after the anchor, so slippage-prone events can be filtered, for example `INFO/HRUN>=4`); for SNVs inside a deletion `SD` (molecules that delete the base, which are not in `DP`) and `AFALL` (alternate over `DP+SD`, the fraction of all molecules); `AS_FILTER` repeats the allele's decision.
+- **Every field is described in [docs/output-fields.md](docs/output-fields.md)**, including the `MCSQ` columns and the haplotype tables. **Key INFO fields.** `DP`, `AD`, `OD`, `AF` (ALT / usable molecules); `PERR`, `PCORR` (error-test tail, floored at 1e-30, and its Bonferroni-corrected value); `LPERR` (unfloored `-log10` tail, for ranking); `PMETHOD`; `SBP`, `SAF`, `SAR`, `SOR` (strand); `MBQ`, `MMQ`, `MAQ`, `MIQ`, `MIAQ` (mean qualities); `NFRAG`, `FRAGP`, `ENDD`, `ENDB`, `ENDP` (fragment and read-end evidence, descriptive only); for indels `UNSCORED`, `LINK`, and `HRUN`/`HRUNB` (length and base of the reference homopolymer run after the anchor, so slippage-prone events can be filtered, for example `INFO/HRUN>=3`); for SNVs inside a deletion `SD` (molecules that delete the base, which are not in `DP`) and `AFALL` (alternate over `DP+SD`, the fraction of all molecules); `AS_FILTER` repeats the allele's decision.
 - **FILTERs.** `LOW_DEPTH`, `LOW_ALT`, `LOW_AF`, `ERROR_TEST`, `STRAND_BIAS`, `STAT_UNRESOLVED` (the conservative bound cannot decide), and for indels `INDEL_QUALITY_INCOMPLETE`, `NO_ALIGNMENT_QUALITY`, `ALIGNMENT_AMBIGUITY`.
 - **Audit JSON.** Settings, test counts, candidate and PASS counts, excluded observations, the fitted error models, and `significant_calls_by_af`.
 

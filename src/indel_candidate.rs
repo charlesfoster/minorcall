@@ -42,7 +42,27 @@ pub(crate) struct IndelCandidate {
     pub(crate) link: Option<String>,
 }
 
+/// Allele fraction below which a one-base indel in a homopolymer run is reported as slippage-like.
+pub(crate) const SLIPPAGE_MAX_AF: f64 = 0.03;
+/// Shortest homopolymer run beside which a one-base indel is reported as slippage-like.
+pub(crate) const SLIPPAGE_MIN_RUN: usize = 3;
+
 impl IndelCandidate {
+    /// A one-base insertion or deletion of the base of the homopolymer run it sits against, in a run
+    /// of at least [`SLIPPAGE_MIN_RUN`] bases at a low allele fraction: the usual signature of
+    /// polymerase or reverse-transcriptase slippage, which is common and reproduces at a site.
+    pub(crate) fn looks_like_slippage(&self) -> bool {
+        let (reference, alternate) = (self.reference.as_bytes(), self.alternate.as_bytes());
+        let event_base = match (reference.len(), alternate.len()) {
+            (1, 2) => alternate[1],
+            (2, 1) => reference[1],
+            _ => return false,
+        };
+        event_base.to_ascii_uppercase() == self.hrun.0
+            && self.hrun.1 >= SLIPPAGE_MIN_RUN
+            && (self.count as f64 / self.depth as f64) < SLIPPAGE_MAX_AF
+    }
+
     pub(crate) fn render(&self, id: &str) -> RecordLine {
         let (filter, as_filter) = filter_fields(&self.filters);
         let af = format!("{:.8}", self.count as f64 / self.depth as f64);
@@ -162,6 +182,9 @@ pub(crate) fn finish_indels(
         }
         if candidate.filters.is_empty() {
             summary.indel_pass_alleles += 1;
+            if candidate.looks_like_slippage() {
+                summary.slippage_like_indels += 1;
+            }
         }
         if cfg.emit_filtered || candidate.filters.is_empty() {
             records.push(candidate.render(chunk.id));
