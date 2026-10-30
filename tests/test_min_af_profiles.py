@@ -61,7 +61,8 @@ class MinAfAndProfiles(unittest.TestCase):
         base, vcf = self.call("base")
         self.assertEqual(records(vcf), {"T": "PASS", "A": "PASS"})
         header = vcf.read_text()
-        self.assertNotIn("minorcall_min_af", header)
+        self.assertIn("##minorcall_min_af=0\n", header)
+        self.assertNotIn("minorcall_min_af_indel", header)
         self.assertNotIn("minorcall_profile", header)
         self.assertIn("##FILTER=<ID=LOW_AF,", header)
         for notice in ("floor", "Profile", "need confirming"):

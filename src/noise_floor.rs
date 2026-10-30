@@ -83,6 +83,11 @@ impl AfBands {
         self.removed_by_floor_indel += other.removed_by_floor_indel;
     }
 
+    /// SNVs and indels in all bands that passed every other filter.
+    pub fn total(&self) -> u64 {
+        self.snv.iter().sum::<u64>() + self.indel.iter().sum::<u64>()
+    }
+
     /// SNVs and indels below 1% allele fraction that passed every other filter.
     pub fn below_one_percent(&self) -> u64 {
         self.snv[..BELOW_ONE_PERCENT].iter().sum::<u64>()

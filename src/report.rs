@@ -665,19 +665,35 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
         s.callable_reference_bases,
         report.min_af.min(report.min_af_indel),
     ) {
+        // Placed first: this is the caveat that matters most for reading the table above.
         let n = s.af_bands.below_one_percent();
-        notices.push((
-            format!(
-                "{} {} significant calls lie below 1% allele fraction ({:.1} per 10 kb)",
-                style.warn(),
-                thousands(n),
-                crate::noise_floor::per_10kb(n, s.callable_reference_bases)
+        let total = s.af_bands.total();
+        let floor = report.min_af.min(report.min_af_indel);
+        let state = if floor > 0.0 {
+            format!("the allele-fraction floor is only {}%", floor * 100.0)
+        } else {
+            "no allele-fraction floor is set".to_owned()
+        };
+        notices.insert(
+            0,
+            (
+                format!(
+                    "{} {} of {} significant calls lie below 1% allele fraction ({:.1} per 10 kb); {state}",
+                    style.warn(),
+                    thousands(n),
+                    thousands(total),
+                    crate::noise_floor::per_10kb(n, s.callable_reference_bases)
+                ),
+                vec![
+                    format!(
+                        "A 1% floor (--min-af 0.01, or --profile within-host) would leave {} of them.",
+                        thousands(total - n)
+                    ),
+                    "Calls this rare are mostly amplification, polymerase and sequencing errors; a single sample cannot separate them from real minor variants, for any caller.".to_owned(),
+                    "Confirm with technical replicates (minorcall replicates) or a negative control; no noise-floor estimate is given because none tracked the true floor in testing.".to_owned(),
+                ],
             ),
-            vec![
-                "One sample cannot tell recurrent site-specific artefacts (RT-PCR, polymerase, sequencing) from real minor variants here, for any caller.".to_owned(),
-                "No noise-floor estimate is given: none tracked the true floor in testing. Use replicates or a negative control; --min-af applies a floor.".to_owned(),
-            ],
-        ));
+        );
     }
     for (headline, detail) in &notices {
         out.push_str(&format!("  {headline}\n"));

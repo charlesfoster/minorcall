@@ -1,0 +1,438 @@
+//! Read-backed local haplotypes for the PASS alleles of a `minorcall call` VCF.
+//!
+//! Sequencing molecules (a read pair is one molecule) that cover several called
+//! alleles show which of them travel together. Alleles are joined into a block
+//! while at least `min_molecules` molecules are informative at every allele of
+//! the block, so each haplotype frequency is a plain count over molecules that
+//! saw the whole block (a block is kept unless an earlier one already contains it,
+//! so neighbouring blocks overlap); there is no mixture model and nothing is inferred for
+//! molecules that did not span it. Blocks are limited by what a fragment can
+//! span (`max_span`), and alleles with no partner are reported as unlinked.
+//! Overlapping blocks are not merged: phase beyond what one molecule spans was not observed.
+//!
+//! Limits: a haplotype that is rarer than the error rate of the alleles it
+//! combines cannot be told from an error, hence the default thresholds on
+//! molecules and fraction; a pattern below them is pooled into `other`.
+//! Alleles that share a position (multiallelic sites, overlapping events) are
+//! skipped rather than modelled.
+
+use anyhow::{bail, Context, Result};
+use rust_htslib::bam::record::Cigar;
+use rust_htslib::{bam, bam::Read, bcf, bcf::Read as BcfRead};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
+
+pub struct HaplotypeConfig {
+    pub min_mapq: u8,
+    pub min_baseq: u8,
+    pub exclude_duplicates: bool,
+    /// Widest stretch of reference (bp) a block may cover.
+    pub max_span: i64,
+    /// Molecules that must be informative at every allele of a block.
+    pub min_molecules: usize,
+    /// A haplotype is reported if at least this many molecules show it...
+    pub min_haplotype_molecules: usize,
+    /// ...and they are at least this fraction of the informative molecules.
+    pub min_haplotype_fraction: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Snv,
+    Ins,
+    Del,
+}
+
+#[derive(Clone, Debug)]
+struct Site {
+    contig: String,
+    /// VCF position, zero-based (the anchor base for indels).
+    pos0: i64,
+    reference: Vec<u8>,
+    alt: Vec<u8>,
+    kind: Kind,
+    /// Indels: left-aligned (position, bases) of the event on the reference.
+    event: (i64, Vec<u8>),
+}
+
+#[derive(Debug, Default)]
+pub struct HaplotypeSummary {
+    pub sites: usize,
+    pub unsupported: usize,
+    pub multiallelic: usize,
+    pub blocks: usize,
+    pub linked_sites: usize,
+    pub unlinked_sites: usize,
+    pub haplotype_rows: usize,
+    pub widest_block: i64,
+}
+
+/// Shift an indel event as far left as the reference allows (both insertions and
+/// deletions rotate the event bases), so equivalent placements compare equal.
+fn normalize_event(reference: &[u8], mut p: i64, mut bases: Vec<u8>) -> (i64, Vec<u8>) {
+    while p > 0 && !bases.is_empty() && reference[(p - 1) as usize] == *bases.last().unwrap() {
+        let last = bases.pop().unwrap();
+        bases.insert(0, last);
+        p -= 1;
+    }
+    (p, bases)
+}
+
+fn span(s: &Site) -> (i64, i64) {
+    match s.kind {
+        Kind::Snv => (s.pos0, s.pos0),
+        Kind::Del => (s.event.0, s.event.0 + s.event.1.len() as i64 - 1),
+        Kind::Ins => (s.event.0, s.event.0 - 1),
+    }
+}
+
+fn conflicts(a: &Site, b: &Site) -> bool {
+    if a.kind == Kind::Ins && b.kind == Kind::Ins {
+        return a.event.0 == b.event.0;
+    }
+    let ((a0, a1), (b0, b1)) = (span(a), span(b));
+    if a.kind == Kind::Ins || b.kind == Kind::Ins {
+        let (ins, other) = if a.kind == Kind::Ins { (a, b) } else { (b, a) };
+        return other.kind == Kind::Del && ins.event.0 > span(other).0 && ins.event.0 <= span(other).1;
+    }
+    a0 <= b1 && b0 <= a1
+}
+
+fn load_sites(
+    vcf: &Path,
+    reference: &HashMap<String, Vec<u8>>,
+    summary: &mut HaplotypeSummary,
+) -> Result<Vec<Site>> {
+    let mut reader = bcf::Reader::from_path(vcf)
+        .with_context(|| format!("opening {}", vcf.display()))?;
+    let mut sites = Vec::new();
+    let mut record = reader.empty_record();
+    while let Some(result) = reader.read(&mut record) {
+        result?;
+        if record.filters().any(|id| record.header().id_to_name(id) != b"PASS") {
+            continue;
+        }
+        let Some(rid) = record.rid() else { continue };
+        let contig = String::from_utf8_lossy(record.header().rid2name(rid)?).into_owned();
+        let Some(seq) = reference.get(&contig) else {
+            bail!("VCF contig {contig} is absent from the reference FASTA");
+        };
+        let alleles = record.alleles();
+        let reference_allele: Vec<u8> = alleles[0].to_ascii_uppercase();
+        let pos0 = record.pos();
+        for alt in alleles.iter().skip(1) {
+            let alt = alt.to_ascii_uppercase();
+            summary.sites += 1;
+            let in_range = (pos0 as usize + reference_allele.len()) <= seq.len()
+                && seq[pos0 as usize..pos0 as usize + reference_allele.len()]
+                    .eq_ignore_ascii_case(&reference_allele);
+            let (kind, event) = if !in_range {
+                (None, (0, Vec::new()))
+            } else if reference_allele.len() == 1 && alt.len() == 1 {
+                (Some(Kind::Snv), (0, Vec::new()))
+            } else if reference_allele.len() == 1 && alt.len() > 1 && alt[0] == reference_allele[0] {
+                (Some(Kind::Ins), normalize_event(seq, pos0 + 1, alt[1..].to_vec()))
+            } else if alt.len() == 1 && reference_allele.len() > 1 && alt[0] == reference_allele[0] {
+                (Some(Kind::Del), normalize_event(seq, pos0 + 1, reference_allele[1..].to_vec()))
+            } else {
+                (None, (0, Vec::new()))
+            };
+            let Some(kind) = kind else {
+                summary.unsupported += 1;
+                continue;
+            };
+            sites.push(Site {
+                contig: contig.clone(),
+                pos0,
+                reference: reference_allele.clone(),
+                alt,
+                kind,
+                event,
+            });
+        }
+    }
+    sites.sort_by(|a, b| (&a.contig, a.pos0, &a.alt).cmp(&(&b.contig, b.pos0, &b.alt)));
+    // Drop every allele that shares its position with another.
+    let mut drop = vec![false; sites.len()];
+    for i in 0..sites.len() {
+        for j in (i + 1)..sites.len() {
+            if sites[j].contig != sites[i].contig || sites[j].pos0 > sites[i].pos0 + 1 + sites[i].reference.len() as i64 + 1 {
+                break;
+            }
+            if conflicts(&sites[i], &sites[j]) {
+                drop[i] = true;
+                drop[j] = true;
+            }
+        }
+    }
+    summary.multiallelic = drop.iter().filter(|&&d| d).count();
+    let kept: Vec<Site> = sites
+        .into_iter()
+        .zip(drop)
+        .filter_map(|(s, d)| (!d).then_some(s))
+        .collect();
+    Ok(kept)
+}
+
+const NA: u8 = 0;
+const REF: u8 = 1;
+const ALT: u8 = 2;
+const CONFLICT: u8 = 3;
+
+/// State of one read at each site it reaches: REF, ALT, or NA when it does not
+/// show the allele or its reference unambiguously.
+fn read_states(
+    rec: &bam::Record,
+    sites: &[Site],
+    reference: &[u8],
+    cfg: &HaplotypeConfig,
+    out: &mut [u8],
+) {
+    let seq = rec.seq();
+    let qual = rec.qual();
+    let mut segments: Vec<(i64, i64, usize)> = Vec::new(); // ref start, ref end, query start
+    let mut inserts: Vec<(i64, Vec<u8>)> = Vec::new();
+    let mut del_events: Vec<(i64, Vec<u8>)> = Vec::new();
+    let (mut r, mut q) = (rec.pos(), 0usize);
+    for op in rec.cigar().iter() {
+        match *op {
+            Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
+                segments.push((r, r + i64::from(n), q));
+                r += i64::from(n);
+                q += n as usize;
+            }
+            Cigar::Ins(n) => {
+                let bases: Vec<u8> = (q..q + n as usize)
+                    .map(|i| seq.as_bytes().get(i).copied().unwrap_or(b'N'))
+                    .map(|b| b.to_ascii_uppercase())
+                    .collect();
+                inserts.push(normalize_event(reference, r, bases));
+                q += n as usize;
+            }
+            Cigar::Del(n) => {
+                let end = ((r + i64::from(n)) as usize).min(reference.len());
+                let bases = reference[(r as usize).min(end)..end].to_ascii_uppercase();
+                del_events.push(normalize_event(reference, r, bases));
+                r += i64::from(n);
+            }
+            Cigar::RefSkip(n) => r += i64::from(n),
+            Cigar::SoftClip(n) => q += n as usize,
+            Cigar::HardClip(_) | Cigar::Pad(_) => {}
+        }
+    }
+    let covers = |a: i64, b: i64| segments.iter().any(|&(s, e, _)| s <= a && b < e);
+    for (slot, site) in out.iter_mut().zip(sites) {
+        *slot = match site.kind {
+            Kind::Snv => segments
+                .iter()
+                .find(|&&(s, e, _)| s <= site.pos0 && site.pos0 < e)
+                .and_then(|&(s, _, qs)| {
+                    let qi = qs + (site.pos0 - s) as usize;
+                    (qi < qual.len() && qual[qi] >= cfg.min_baseq)
+                        .then(|| seq.as_bytes()[qi].to_ascii_uppercase())
+                })
+                .map_or(NA, |b| {
+                    if b == site.reference[0] {
+                        REF
+                    } else if b == site.alt[0] {
+                        ALT
+                    } else {
+                        NA
+                    }
+                }),
+            Kind::Ins => {
+                if inserts.iter().any(|e| *e == site.event) {
+                    ALT
+                } else if covers(site.pos0, site.pos0 + 1) {
+                    REF
+                } else {
+                    NA
+                }
+            }
+            Kind::Del => {
+                if del_events.iter().any(|e| *e == site.event) {
+                    ALT
+                } else if covers(site.pos0, site.pos0 + site.event.1.len() as i64) {
+                    REF
+                } else {
+                    NA
+                }
+            }
+        };
+    }
+}
+
+fn wilson(k: usize, n: usize) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 1.0);
+    }
+    let z = 1.96f64;
+    let (k, n) = (k as f64, n as f64);
+    let p = k / n;
+    let denom = 1.0 + z * z / n;
+    let centre = (p + z * z / (2.0 * n)) / denom;
+    let half = z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt() / denom;
+    ((centre - half).max(0.0), (centre + half).min(1.0))
+}
+
+pub fn run(
+    reference_path: &Path,
+    bam_path: &Path,
+    vcf_path: &Path,
+    output: &Path,
+    cfg: &HaplotypeConfig,
+) -> Result<HaplotypeSummary> {
+    let (_, reference) = crate::read_fasta(reference_path)?;
+    let mut summary = HaplotypeSummary::default();
+    let sites = load_sites(vcf_path, &reference, &mut summary)?;
+    let mut bam = bam::IndexedReader::from_path(bam_path)
+        .with_context(|| format!("opening {}", bam_path.display()))?;
+    let header = bam.header().clone();
+    let mut out = std::io::BufWriter::new(
+        std::fs::File::create(output).with_context(|| format!("creating {}", output.display()))?,
+    );
+    writeln!(
+        out,
+        "block\tcontig\tfirst_pos\tlast_pos\tn_sites\tsites\thaplotype\tpattern\tmolecules\tinformative_molecules\tfrequency\tci_low\tci_high"
+    )?;
+    let mut block_id = 0usize;
+    // Index one past the last allele of the latest block, per contig run: a block that
+    // ends no later than that is contained in it and adds nothing.
+    let mut covered_to = 0usize;
+    let mut linked = vec![false; sites.len()];
+    let mut i = 0usize;
+    while i < sites.len() {
+        let contig = sites[i].contig.clone();
+        let Some(tid) = header.tid(contig.as_bytes()) else {
+            bail!("VCF contig {contig} is absent from the BAM");
+        };
+        let seq: Vec<u8> = reference[&contig].to_ascii_uppercase();
+        let mut j = i;
+        while j + 1 < sites.len()
+            && sites[j + 1].contig == contig
+            && sites[j + 1].pos0 - sites[i].pos0 <= cfg.max_span
+        {
+            j += 1;
+        }
+        let window = &sites[i..=j];
+        let lo = window[0].pos0.max(0);
+        let hi = window.iter().map(|s| s.pos0 + s.reference.len() as i64 + 1).max().unwrap_or(lo + 1);
+        bam.fetch((tid, lo, hi))?;
+        let mut molecules: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        let mut states = vec![NA; window.len()];
+        for rec in bam.records() {
+            let rec = rec?;
+            if rec.is_unmapped()
+                || rec.is_secondary()
+                || rec.is_supplementary()
+                || rec.is_quality_check_failed()
+                || (cfg.exclude_duplicates && rec.is_duplicate())
+                || rec.mapq() == 255
+                || rec.mapq() < cfg.min_mapq
+            {
+                continue;
+            }
+            read_states(&rec, window, &seq, cfg, &mut states);
+            if states.iter().all(|&s| s == NA) {
+                continue;
+            }
+            let entry = molecules
+                .entry(rec.qname().to_vec())
+                .or_insert_with(|| vec![NA; window.len()]);
+            for (slot, &s) in entry.iter_mut().zip(&states) {
+                *slot = match (*slot, s) {
+                    (x, NA) => x,
+                    (NA, y) => y,
+                    (x, y) if x == y => x,
+                    _ => CONFLICT,
+                };
+            }
+        }
+        // Longest run of sites that at least min_molecules molecules all inform.
+        let informative = |m: &Vec<u8>, upto: usize| m[..=upto].iter().all(|&s| s == REF || s == ALT);
+        let mut k = 0usize;
+        for upto in 1..window.len() {
+            if molecules.values().filter(|m| informative(m, upto)).count() >= cfg.min_molecules {
+                k = upto;
+            } else {
+                break;
+            }
+        }
+        if k == 0 || i + k < covered_to {
+            i += 1;
+            continue;
+        }
+        covered_to = i + k + 1;
+        for flag in &mut linked[i..=i + k] {
+            *flag = true;
+        }
+        block_id += 1;
+        summary.blocks += 1;
+        let block = &window[..=k];
+        summary.widest_block = summary.widest_block.max(block[k].pos0 - block[0].pos0 + 1);
+        let mut patterns: HashMap<Vec<u8>, usize> = HashMap::new();
+        for m in molecules.values().filter(|m| informative(m, k)) {
+            *patterns.entry(m[..=k].to_vec()).or_insert(0) += 1;
+        }
+        let total: usize = patterns.values().sum();
+        let mut rows: Vec<(Vec<u8>, usize)> = patterns.into_iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let label = block
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}:{}>{}",
+                    s.pos0 + 1,
+                    String::from_utf8_lossy(&s.reference),
+                    String::from_utf8_lossy(&s.alt)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let (mut other, mut shown) = (0usize, 0usize);
+        for (pattern, count) in &rows {
+            if *count < cfg.min_haplotype_molecules
+                || (*count as f64) < cfg.min_haplotype_fraction * total as f64
+            {
+                other += count;
+                continue;
+            }
+            shown += 1;
+            let text: String = pattern.iter().map(|&s| if s == ALT { '1' } else { '0' }).collect();
+            let (lo_ci, hi_ci) = wilson(*count, total);
+            writeln!(
+                out,
+                "{block_id}\t{contig}\t{}\t{}\t{}\t{label}\tH{shown}\t{text}\t{count}\t{total}\t{:.6}\t{lo_ci:.6}\t{hi_ci:.6}",
+                block[0].pos0 + 1,
+                block[k].pos0 + 1,
+                k + 1,
+                *count as f64 / total as f64
+            )?;
+            summary.haplotype_rows += 1;
+        }
+        if other > 0 {
+            let (lo_ci, hi_ci) = wilson(other, total);
+            writeln!(
+                out,
+                "{block_id}\t{contig}\t{}\t{}\t{}\t{label}\tother\t.\t{other}\t{total}\t{:.6}\t{lo_ci:.6}\t{hi_ci:.6}",
+                block[0].pos0 + 1,
+                block[k].pos0 + 1,
+                k + 1,
+                other as f64 / total as f64
+            )?;
+        }
+        i += 1;
+    }
+    summary.linked_sites = linked.iter().filter(|&&l| l).count();
+    summary.unlinked_sites = sites.len() - summary.linked_sites;
+    out.flush()?;
+    Ok(summary)
+}
+
+pub fn render_summary(s: &HaplotypeSummary) -> String {
+    format!(
+        "  Alleles read: {} ({} unsupported types, {} skipped because they share a position)\n  Blocks: {} (overlapping) covering {} alleles (widest {} bp); {} alleles had no partner\n  Haplotypes reported: {}\n  i Local blocks only: phase between blocks was not observed. Haplotypes rarer than the error rate of\n    the alleles they combine cannot be told from errors; patterns below the thresholds are pooled as 'other'.\n",
+        s.sites, s.unsupported, s.multiallelic, s.blocks, s.linked_sites, s.widest_block, s.unlinked_sites, s.haplotype_rows
+    )
+}

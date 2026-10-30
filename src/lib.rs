@@ -11,17 +11,21 @@
 //! See README for methods, validation, and remaining limits.
 
 pub mod alignment_prep;
+pub mod annotate;
 pub mod alignment_quality;
 pub mod artifact;
 pub mod bam_io;
 pub mod calibration;
 mod error_model;
 pub mod indel;
+pub mod haplotype;
 pub mod noise_floor;
+pub mod replicates;
 pub mod profile;
 mod read_identity;
 pub mod report;
 mod snv_model;
+pub(crate) mod vcf_io;
 pub mod stats;
 
 pub use error_model::{ContextSummary, FactorSummary};
@@ -43,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-type Reference = HashMap<String, Vec<u8>>;
+pub(crate) type Reference = HashMap<String, Vec<u8>>;
 
 /// Where the base-alignment uncertainty term comes from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -651,7 +655,7 @@ impl Intervals {
     }
 }
 
-fn read_fasta(path: &Path) -> Result<(Vec<String>, Reference)> {
+pub(crate) fn read_fasta(path: &Path) -> Result<(Vec<String>, Reference)> {
     let f = File::open(path).with_context(|| format!("opening FASTA {}", path.display()))?;
     let mut order = Vec::new();
     let mut sequences: HashMap<String, Vec<u8>> = HashMap::new();
@@ -768,11 +772,10 @@ fn write_header(
     writeln!(out, "##minorcall_min_baseq={}", cfg.min_baseq)?;
     writeln!(out, "##minorcall_min_depth={}", cfg.min_depth)?;
     writeln!(out, "##minorcall_min_alt_count={}", cfg.min_alt_count)?;
-    if cfg.min_af > 0.0 || cfg.min_af_indel > 0.0 {
-        writeln!(out, "##minorcall_min_af={}", cfg.min_af)?;
-        if cfg.call_indels {
-            writeln!(out, "##minorcall_min_af_indel={}", cfg.min_af_indel)?;
-        }
+    // Always recorded, including 0 (no floor), so a reader of the VCF can tell.
+    writeln!(out, "##minorcall_min_af={}", cfg.min_af)?;
+    if cfg.call_indels && (cfg.min_af > 0.0 || cfg.min_af_indel > 0.0) {
+        writeln!(out, "##minorcall_min_af_indel={}", cfg.min_af_indel)?;
     }
     if let Some(profile) = cfg.profile {
         writeln!(out, "##minorcall_profile={profile}")?;
@@ -980,7 +983,7 @@ fn write_header(
     Ok(())
 }
 
-struct TemporaryVcf(PathBuf);
+pub(crate) struct TemporaryVcf(pub(crate) PathBuf);
 
 struct TemporaryWorkspace(PathBuf);
 
@@ -1079,7 +1082,7 @@ fn missing_indel_tags(
 }
 
 impl TemporaryVcf {
-    fn create() -> Result<(Self, File)> {
+    pub(crate) fn create() -> Result<(Self, File)> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("system clock before UNIX epoch")?
@@ -1105,7 +1108,7 @@ impl Drop for TemporaryVcf {
     }
 }
 
-fn convert_vcf_to_bcf(plain: &Path, output: &Path) -> Result<()> {
+pub(crate) fn convert_vcf_to_bcf(plain: &Path, output: &Path) -> Result<()> {
     let mut reader = bcf::Reader::from_path(plain).context("reading temporary VCF")?;
     let header = bcf::Header::from_template(reader.header());
     let mut writer = if output == Path::new("-") {
@@ -1845,7 +1848,7 @@ fn process_chunk(
                 filters.join(";")
             };
             let other_depth = depth - ref_count - count;
-            let allele_fraction = format!("{:.8e}", count as f64 / depth as f64);
+            let allele_fraction = format!("{:.8}", count as f64 / depth as f64);
             let info = format!(
                     "DP={depth};AD={},{};OD={other_depth};AF={allele_fraction};PERR={:.8e};PCORR={:.8e};LPERR={lperr:.4};PMETHOD={method};SBP={:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};{artifact_info};AS_FILTER={}",
                     ref_count, count, p, corrected, strand_p,
@@ -2408,7 +2411,7 @@ impl IndelCandidate {
         } else {
             self.filters.join(";")
         };
-        let af = format!("{:.8e}", self.count as f64 / self.depth as f64);
+        let af = format!("{:.8}", self.count as f64 / self.depth as f64);
         let miaq = self
             .mean_alignment_q
             .map_or_else(|| ".".to_owned(), |q| format!("{q:.2}"));

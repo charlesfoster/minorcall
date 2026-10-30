@@ -109,6 +109,134 @@ enum Command {
     CalibrateIndels(CalibrateArgs),
     /// Add native lb and ai/ad alignment qualities to a BAM.
     Alnqual(AlnqualArgs),
+    /// Keep alleles that PASS in several technical replicates of one sample.
+    ///
+    /// For technical replicates only (the same sample prepared or sequenced more than once).
+    /// Biological replicates differ in their real variants, so requiring concordance would
+    /// delete true differences.
+    Replicates(ReplicatesArgs),
+    /// Local haplotypes from the PASS alleles of a VCF and the reads that span them.
+    ///
+    /// Joins alleles into blocks while enough molecules cover all of them and counts the
+    /// haplotypes those molecules show. Blocks are not joined to each other.
+    Haplotype(HaplotypeArgs),
+    /// Add amino-acid consequences (INFO/MCSQ) from a GFF3 annotation.
+    ///
+    /// By default each allele is annotated alone against the reference (unlike `bcftools csq`,
+    /// which merges records it takes to be on one haplotype). Where several PASS alleles change
+    /// the same residue the entry names the partners. The joint effect comes from the reads:
+    /// `--bam` adds the residues molecules actually show at each codon, and `--haplotypes`
+    /// applies the alleles of each `minorcall haplotype` result together.
+    Annotate(AnnotateArgs),
+}
+
+#[derive(Args)]
+struct AnnotateArgs {
+    /// VCF or VCF.GZ to annotate (BCF: convert with `bcftools view` first).
+    vcf: PathBuf,
+    #[arg(long, required = true)]
+    reference: PathBuf,
+    /// GFF3 with CDS features (NCBI or Ensembl style). Mature-peptide features name nsp-level changes.
+    #[arg(long, required = true)]
+    gff: PathBuf,
+    /// Output VCF/VCF.GZ/BCF (by extension); '-' writes VCF to standard output.
+    #[arg(short, long, default_value = "-")]
+    output: PathBuf,
+    /// Also write a gene/mRNA/CDS GFF3 that `bcftools csq` accepts, for an independent check.
+    #[arg(long)]
+    write_csq_gff: Option<PathBuf>,
+    /// BAM the VCF was called from. Adds, for each substitution, the residues the molecules
+    /// actually show at its codon (columns obs_n and obs_residues), which gives the joint effect
+    /// of alleles carried together.
+    #[arg(long)]
+    bam: Option<PathBuf>,
+    /// With --bam: table of every observed codon and residue at the codons PASS substitutions touch.
+    #[arg(long)]
+    codon_table: Option<PathBuf>,
+    /// `minorcall haplotype` output: write the combined protein effect of each haplotype to
+    /// --haplotype-effects, next to what its alleles do alone (compensating frameshifts and
+    /// alleles in one codon show up here).
+    #[arg(long)]
+    haplotypes: Option<PathBuf>,
+    #[arg(long)]
+    haplotype_effects: Option<PathBuf>,
+    #[arg(long, default_value_t = 20)]
+    min_mapq: u8,
+    #[arg(long, default_value_t = 20)]
+    min_baseq: u8,
+    /// Include reads marked as duplicates when counting codons.
+    #[arg(long)]
+    include_duplicates: bool,
+    /// INFO/MCDENS counts the other PASS alleles within this many bases.
+    #[arg(long, default_value_t = 50)]
+    cluster_window: i64,
+    /// Also set INFO/MCCLUSTER when at least this many are found. Off by default: density did not
+    /// separate real variants from errors on the data tested, so no threshold is recommended.
+    #[arg(long, default_value_t = 0)]
+    cluster_min: usize,
+    /// Suppress the terminal summary.
+    #[arg(short, long)]
+    quiet: bool,
+}
+
+#[derive(Args)]
+struct HaplotypeArgs {
+    #[arg(long, required = true)]
+    reference: PathBuf,
+    /// Coordinate-sorted, indexed BAM the VCF was called from.
+    #[arg(long, required = true)]
+    bam: PathBuf,
+    /// VCF, VCF.GZ or BCF from `minorcall call`; PASS alleles are used.
+    #[arg(long, required = true)]
+    vcf: PathBuf,
+    /// Output table (TSV), one row per haplotype.
+    #[arg(short, long, required = true)]
+    output: PathBuf,
+    #[arg(long, default_value_t = 20)]
+    min_mapq: u8,
+    #[arg(long, default_value_t = 20)]
+    min_baseq: u8,
+    /// Include reads marked as duplicates.
+    #[arg(long)]
+    include_duplicates: bool,
+    /// Widest stretch of reference (bp) one block may cover; at most what a fragment spans.
+    #[arg(long, default_value_t = 500)]
+    max_span: i64,
+    /// Molecules that must be informative at every allele of a block.
+    #[arg(long, default_value_t = 10)]
+    min_molecules: usize,
+    /// Molecules a haplotype needs to be reported on its own.
+    #[arg(long, default_value_t = 5)]
+    min_haplotype_molecules: usize,
+    /// Fraction of informative molecules a haplotype needs to be reported on its own.
+    #[arg(long, default_value_t = 0.01)]
+    min_haplotype_fraction: f64,
+    /// Suppress the terminal summary.
+    #[arg(short, long)]
+    quiet: bool,
+}
+
+#[derive(Args)]
+struct ReplicatesArgs {
+    /// Two or more VCF, VCF.GZ or BCF files from `minorcall call`, one per replicate.
+    /// Use `--no-default-filter` when calling to keep filtered candidates in the evidence.
+    #[arg(required = true, num_args = 2..)]
+    inputs: Vec<PathBuf>,
+    /// Output VCF/VCF.GZ/BCF (by extension); '-' writes VCF to standard output.
+    #[arg(short, long, default_value = "-")]
+    output: PathBuf,
+    /// Replicates in which an allele must PASS. Default: all of them.
+    #[arg(long)]
+    min_replicates: Option<usize>,
+    /// Replicate names for the sample columns, comma separated, in input order.
+    #[arg(long, value_delimiter = ',')]
+    names: Vec<String>,
+    /// Also write alleles that PASS in too few replicates, filtered REPLICATE_SUPPORT.
+    #[arg(long)]
+    no_default_filter: bool,
+    /// Suppress the terminal summary.
+    #[arg(short, long)]
+    quiet: bool,
 }
 
 #[derive(Args)]
@@ -481,7 +609,64 @@ fn main() -> Result<()> {
         Command::CalibrateIndels(args) => run_calibration(args),
         Command::Alnqual(args) => run_alnqual(args),
         Command::Call(args) => run_call(*args),
+        Command::Replicates(args) => run_replicates(args),
+        Command::Haplotype(args) => run_haplotype(args),
+        Command::Annotate(args) => run_annotate(args),
     }
+}
+
+fn run_annotate(args: AnnotateArgs) -> Result<()> {
+    if let Some(path) = &args.write_csq_gff {
+        minorcall::annotate::write_csq_gff(&args.reference, &args.gff, path)?;
+    }
+    let opts = minorcall::annotate::AnnotateOptions {
+        bam: args.bam,
+        min_mapq: args.min_mapq,
+        min_baseq: args.min_baseq,
+        exclude_duplicates: !args.include_duplicates,
+        codon_table: args.codon_table,
+        haplotypes: args.haplotypes,
+        haplotype_effects: args.haplotype_effects,
+        cluster_window: args.cluster_window,
+        cluster_min: args.cluster_min,
+    };
+    let summary =
+        minorcall::annotate::annotate(&args.vcf, &args.reference, &args.gff, &args.output, &opts)?;
+    if !args.quiet {
+        eprint!("{}", minorcall::annotate::render_summary(&summary));
+    }
+    Ok(())
+}
+
+fn run_haplotype(args: HaplotypeArgs) -> Result<()> {
+    let cfg = minorcall::haplotype::HaplotypeConfig {
+        min_mapq: args.min_mapq,
+        min_baseq: args.min_baseq,
+        exclude_duplicates: !args.include_duplicates,
+        max_span: args.max_span,
+        min_molecules: args.min_molecules,
+        min_haplotype_molecules: args.min_haplotype_molecules,
+        min_haplotype_fraction: args.min_haplotype_fraction,
+    };
+    let summary =
+        minorcall::haplotype::run(&args.reference, &args.bam, &args.vcf, &args.output, &cfg)?;
+    if !args.quiet {
+        eprint!("{}", minorcall::haplotype::render_summary(&summary));
+    }
+    Ok(())
+}
+
+fn run_replicates(args: ReplicatesArgs) -> Result<()> {
+    let cfg = minorcall::replicates::ReplicateConfig {
+        min_replicates: args.min_replicates,
+        names: args.names,
+        emit_unsupported: args.no_default_filter,
+    };
+    let summary = minorcall::replicates::combine(&args.inputs, &args.output, &cfg)?;
+    if !args.quiet {
+        eprint!("{}", minorcall::replicates::render_summary(&summary));
+    }
+    Ok(())
 }
 
 fn normalize_legacy_args<I>(args: I) -> Vec<std::ffi::OsString>
@@ -491,7 +676,7 @@ where
     let mut args: Vec<_> = args.into_iter().collect();
     if args.len() > 1 {
         let first = args[1].to_string_lossy();
-        let is_command = matches!(first.as_ref(), "call" | "calibrate-indels" | "alnqual");
+        let is_command = matches!(first.as_ref(), "call" | "calibrate-indels" | "alnqual" | "replicates" | "haplotype" | "annotate");
         let is_global_help = matches!(first.as_ref(), "--help" | "-h" | "--version" | "-V");
         if !is_command && !is_global_help {
             args.insert(1, "call".into());
