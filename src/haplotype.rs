@@ -16,9 +16,12 @@
 //! Alleles that share a position (multiallelic sites, overlapping events) are
 //! skipped rather than modelled.
 
+use crate::bam_io;
+use crate::stats;
+use crate::vcf_io;
 use anyhow::{bail, Context, Result};
 use rust_htslib::bam::record::Cigar;
-use rust_htslib::{bam, bam::Read, bcf, bcf::Read as BcfRead};
+use rust_htslib::{bam, bam::Read, bcf::Read as BcfRead};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -104,8 +107,7 @@ fn load_sites(
     reference: &HashMap<String, Vec<u8>>,
     summary: &mut HaplotypeSummary,
 ) -> Result<Vec<Site>> {
-    let mut reader = bcf::Reader::from_path(vcf)
-        .with_context(|| format!("opening {}", vcf.display()))?;
+    let mut reader = vcf_io::open_reader(vcf)?;
     let mut sites = Vec::new();
     let mut record = reader.empty_record();
     while let Some(result) = reader.read(&mut record) {
@@ -113,8 +115,9 @@ fn load_sites(
         if record.filters().any(|id| record.header().id_to_name(id) != b"PASS") {
             continue;
         }
-        let Some(rid) = record.rid() else { continue };
-        let contig = String::from_utf8_lossy(record.header().rid2name(rid)?).into_owned();
+        let Some(contig) = vcf_io::contig_of(&record)? else {
+            continue;
+        };
         let Some(seq) = reference.get(&contig) else {
             bail!("VCF contig {contig} is absent from the reference FASTA");
         };
@@ -242,7 +245,7 @@ fn read_states(
                     }
                 }),
             Kind::Ins => {
-                if inserts.iter().any(|e| *e == site.event) {
+                if inserts.contains(&site.event) {
                     ALT
                 } else if covers(site.pos0, site.pos0 + 1) {
                     REF
@@ -251,7 +254,7 @@ fn read_states(
                 }
             }
             Kind::Del => {
-                if del_events.iter().any(|e| *e == site.event) {
+                if del_events.contains(&site.event) {
                     ALT
                 } else if covers(site.pos0, site.pos0 + site.event.1.len() as i64) {
                     REF
@@ -263,19 +266,6 @@ fn read_states(
     }
 }
 
-fn wilson(k: usize, n: usize) -> (f64, f64) {
-    if n == 0 {
-        return (0.0, 1.0);
-    }
-    let z = 1.96f64;
-    let (k, n) = (k as f64, n as f64);
-    let p = k / n;
-    let denom = 1.0 + z * z / n;
-    let centre = (p + z * z / (2.0 * n)) / denom;
-    let half = z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt() / denom;
-    ((centre - half).max(0.0), (centre + half).min(1.0))
-}
-
 pub fn run(
     reference_path: &Path,
     bam_path: &Path,
@@ -283,7 +273,7 @@ pub fn run(
     output: &Path,
     cfg: &HaplotypeConfig,
 ) -> Result<HaplotypeSummary> {
-    let (_, reference) = crate::read_fasta(reference_path)?;
+    let (_, reference) = crate::reference::read_fasta(reference_path)?;
     let mut summary = HaplotypeSummary::default();
     let sites = load_sites(vcf_path, &reference, &mut summary)?;
     let mut bam = bam::IndexedReader::from_path(bam_path)
@@ -323,14 +313,7 @@ pub fn run(
         let mut states = vec![NA; window.len()];
         for rec in bam.records() {
             let rec = rec?;
-            if rec.is_unmapped()
-                || rec.is_secondary()
-                || rec.is_supplementary()
-                || rec.is_quality_check_failed()
-                || (cfg.exclude_duplicates && rec.is_duplicate())
-                || rec.mapq() == 255
-                || rec.mapq() < cfg.min_mapq
-            {
+            if bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
                 continue;
             }
             read_states(&rec, window, &seq, cfg, &mut states);
@@ -400,7 +383,7 @@ pub fn run(
             }
             shown += 1;
             let text: String = pattern.iter().map(|&s| if s == ALT { '1' } else { '0' }).collect();
-            let (lo_ci, hi_ci) = wilson(*count, total);
+            let (lo_ci, hi_ci) = stats::wilson(*count, total);
             writeln!(
                 out,
                 "{block_id}\t{contig}\t{}\t{}\t{}\t{label}\tH{shown}\t{text}\t{count}\t{total}\t{:.6}\t{lo_ci:.6}\t{hi_ci:.6}",
@@ -412,7 +395,7 @@ pub fn run(
             summary.haplotype_rows += 1;
         }
         if other > 0 {
-            let (lo_ci, hi_ci) = wilson(other, total);
+            let (lo_ci, hi_ci) = stats::wilson(other, total);
             writeln!(
                 out,
                 "{block_id}\t{contig}\t{}\t{}\t{}\t{label}\tother\t.\t{other}\t{total}\t{:.6}\t{lo_ci:.6}\t{hi_ci:.6}",

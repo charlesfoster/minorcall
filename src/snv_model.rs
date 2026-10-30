@@ -11,7 +11,7 @@
 //! Residual true variants below the exclusion threshold only inflate the
 //! estimated rates, which errs towards fewer calls.
 
-use super::phred_error;
+use crate::stats::phred_error;
 use serde::Serialize;
 
 /// Quality values above this share the last row.
@@ -26,15 +26,6 @@ pub(crate) const VARIANT_SITE_COUNT: usize = 3;
 pub(crate) const VARIANT_SITE_FRACTION: f64 = 0.02;
 /// Quality rows with this many observations are listed in the audit.
 const REPORT_MIN_OBSERVATIONS: u64 = 10_000;
-
-pub(crate) fn base_index(base: u8) -> usize {
-    match base {
-        b'A' => 0,
-        b'C' => 1,
-        b'G' => 2,
-        _ => 3,
-    }
-}
 
 #[derive(Clone)]
 pub(crate) struct Counts {

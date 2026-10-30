@@ -6,7 +6,7 @@
 //! of them.
 //!
 //! What this removes and what it does not, as measured on CleanPlex amplicon
-//! mixtures (docs/dev_validation.md): sporadic amplification errors, which differ
+//! mixtures (docs/validation.md): sporadic amplification errors, which differ
 //! between replicates, go from roughly 700 per run to about 25. Systematic
 //! errors (stutter at long homopolymers, primer-site artefacts) reproduce in every
 //! replicate and are not removed. Allele-fraction agreement between replicates is
@@ -19,13 +19,13 @@
 //! This command is for technical replicates only.
 
 use anyhow::{bail, Context, Result};
-use rust_htslib::bcf::{self, header::HeaderRecord, Read};
+use rust_htslib::bcf::{header::HeaderRecord, Read};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::stats::fisher_two_sided;
-use crate::vcf_io::VcfSink;
+use crate::vcf_io::{self, VcfSink};
 
 /// Header settings that must agree for the replicates to be comparable.
 /// Test counts and the filter policy legitimately differ between samples.
@@ -97,8 +97,7 @@ fn file_stem(path: &Path) -> String {
 }
 
 fn read_file(path: &Path, name: String) -> Result<RepFile> {
-    let mut reader = bcf::Reader::from_path(path)
-        .with_context(|| format!("opening {}", path.display()))?;
+    let mut reader = vcf_io::open_reader(path)?;
     let mut settings = BTreeMap::new();
     let mut contigs = Vec::new();
     for record in reader.header().header_records() {
@@ -128,8 +127,9 @@ fn read_file(path: &Path, name: String) -> Result<RepFile> {
     let mut record = reader.empty_record();
     while let Some(result) = reader.read(&mut record) {
         result.with_context(|| format!("reading {}", path.display()))?;
-        let Some(rid) = record.rid() else { continue };
-        let contig = String::from_utf8_lossy(record.header().rid2name(rid)?).into_owned();
+        let Some(contig) = vcf_io::contig_of(&record)? else {
+            continue;
+        };
         let pos = record.pos();
         let all: Vec<String> = record
             .alleles()

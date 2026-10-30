@@ -306,8 +306,6 @@ struct CallArgs {
     strand_test: StrandTestArg,
     #[arg(long, default_value_t = 3.0, hide = true)]
     sor_max: f64,
-    #[arg(long, default_value_t = 1_000_000, hide = true)]
-    max_depth: usize,
     #[arg(long, default_value_t = 2_000, hide = true)]
     chunk_size: usize,
     #[arg(long, default_value_t = 1_000, hide = true)]
@@ -595,7 +593,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         min_alt_count: args.min_alt_count,
         alpha: args.alpha,
         strand_alpha: args.strand_alpha,
-        max_depth: args.max_depth,
+        max_depth: CallerConfig::default().max_depth,
         exclude_duplicates: !args.include_duplicates,
         threads: args.threads,
         chunk_size: args.chunk_size,

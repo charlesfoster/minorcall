@@ -7,7 +7,7 @@
 //! a fixed-seed Monte Carlo so output does not depend on thread count. Filters
 //! built on the last two (independent support, read position) and on per-amplicon
 //! balance were removed: on amplicon mixtures they removed true variants or
-//! almost no errors (docs/dev_validation.md).
+//! almost no errors (docs/validation.md).
 
 use anyhow::{bail, Result};
 use rust_htslib::bam::record::Record;

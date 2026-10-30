@@ -20,11 +20,15 @@
 //! are cross-fitted the same way). Sites that look like variants are excluded
 //! from fitting exactly as for the calibrated model.
 
-use super::snv_model::{
+use crate::bam_io;
+use crate::chunk::Chunk;
+use crate::config::CallerConfig;
+use crate::reference::{base_index, is_acgt, Intervals};
+use crate::snv_caller::Observation;
+use crate::snv_model::{
     estimate, Counts, SnvCalibrationSummary, SnvErrorModel, MAX_Q, MIN_SITE_DEPTH,
     VARIANT_SITE_COUNT, VARIANT_SITE_FRACTION,
 };
-use super::{is_acgt, CallerConfig, Chunk, Intervals, Observation};
 use anyhow::{Context, Result};
 use rust_htslib::{bam, bam::Read};
 use serde::Serialize;
@@ -76,15 +80,6 @@ fn quality_bin(q: u8) -> usize {
         37..=38 => 6,
         39..=40 => 7,
         _ => 8,
-    }
-}
-
-fn base_index(b: u8) -> usize {
-    match b {
-        b'A' => 0,
-        b'C' => 1,
-        b'G' => 2,
-        _ => 3,
     }
 }
 
@@ -219,14 +214,7 @@ fn scan_chunk(
         for aln in pileup.alignments() {
             let Some(qpos) = aln.qpos() else { continue };
             let rec = aln.record();
-            if rec.is_unmapped()
-                || rec.is_secondary()
-                || rec.is_supplementary()
-                || rec.is_quality_check_failed()
-                || (cfg.exclude_duplicates && rec.is_duplicate())
-                || rec.mapq() == 255
-                || rec.mapq() < cfg.min_mapq
-            {
+            if bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
                 continue;
             }
             let seq = rec.seq();

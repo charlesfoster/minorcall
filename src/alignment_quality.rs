@@ -22,7 +22,7 @@ const INITIAL_BAND: usize = 7;
 pub const LOFREQ_MAX_EVENT: usize = 16;
 /// Default longest event scored. On simulated reads the quality of true gaps up
 /// to 50 bp matches that of 8-16 bp gaps and mis-placed gaps score Q0
-/// (docs/dev_validation.md), so the default covers everything callable.
+/// (docs/validation.md), so the default covers everything callable.
 pub const DEFAULT_MAX_EVENT: usize = 50;
 const MAX_PHRED: u8 = 93;
 
@@ -421,7 +421,7 @@ pub fn longest_event(record: &Record) -> usize {
         .unwrap_or(0)
 }
 
-fn tag_valid(record: &Record, tag: &[u8]) -> bool {
+pub(crate) fn tag_valid(record: &Record, tag: &[u8]) -> bool {
     matches!(record.aux(tag), Ok(Aux::String(s))
         if s.len() == record.seq_len() && s.as_bytes().iter().all(|b| (33..=126).contains(b)))
 }
@@ -712,7 +712,6 @@ pub fn annotate_record(
 mod tests {
     use super::*;
     use rust_htslib::bam::record::CigarString;
-    use rust_htslib::bam::{self, Read};
 
     fn read(cigar: Vec<Cigar>, sequence: &[u8], reverse: bool) -> Record {
         let mut r = Record::new();

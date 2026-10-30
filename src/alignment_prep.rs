@@ -2,9 +2,9 @@
 
 use crate::alignment_quality;
 use crate::bam_io::{self, BamIo};
-use crate::{read_fasta, Reference};
+use crate::reference::{read_fasta, Reference};
 use anyhow::{bail, Context, Result};
-use rust_htslib::bam::record::{Aux, Record};
+use rust_htslib::bam::record::Record;
 use rust_htslib::{bam, bam::Read};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -48,11 +48,6 @@ pub struct AlignmentPrepSummary {
     pub temporary_output_removed: bool,
 }
 
-fn valid_tag(r: &Record, tag: &[u8]) -> bool {
-    matches!(r.aux(tag), Ok(Aux::String(s)) if s.len() == r.seq_len()
-        && s.as_bytes().iter().all(|b| (33..=126).contains(b)))
-}
-
 /// Whether a record needs native alignment-quality generation for requested
 /// tags. Events longer than `max_event` are not scored, so they never count as
 /// missing.
@@ -60,15 +55,12 @@ pub fn missing_tags(r: &Record, include_lb: bool, max_event: usize) -> bool {
     if r.is_unmapped() || r.seq_len() == 0 {
         return false;
     }
-    (include_lb && !valid_tag(r, b"lb")) || alignment_quality::has_missing_event_tags(r, max_event)
+    (include_lb && !alignment_quality::tag_valid(r, b"lb"))
+        || alignment_quality::has_missing_event_tags(r, max_event)
 }
 
-/// Scan an input BAM for requested missing tags without changing it.
-pub fn bam_has_missing_tags(bam_path: &Path, include_lb: bool, max_event: usize) -> Result<bool> {
-    bam_has_missing_tags_with(bam_path, include_lb, max_event, &BamIo::default())
-}
-
-/// [`bam_has_missing_tags`] decompressing on `io.threads` threads.
+/// Scan an input BAM for requested missing tags without changing it, decompressing
+/// on `io.threads` threads.
 pub fn bam_has_missing_tags_with(
     bam_path: &Path,
     include_lb: bool,
@@ -137,9 +129,9 @@ impl<'a> Annotator<'a> {
         let summary = &mut self.summary;
         let config = &self.config;
         let before = [
-            valid_tag(record, b"lb"),
-            valid_tag(record, b"ai"),
-            valid_tag(record, b"ad"),
+            alignment_quality::tag_valid(record, b"lb"),
+            alignment_quality::tag_valid(record, b"ai"),
+            alignment_quality::tag_valid(record, b"ad"),
         ];
         if !record.is_unmapped() && record.tid() >= 0 {
             let id = &self.names[record.tid() as usize];
@@ -157,9 +149,9 @@ impl<'a> Annotator<'a> {
                 u64::from(outcome.skipped_unresolved_alignment);
         }
         let after = [
-            valid_tag(record, b"lb"),
-            valid_tag(record, b"ai"),
-            valid_tag(record, b"ad"),
+            alignment_quality::tag_valid(record, b"lb"),
+            alignment_quality::tag_valid(record, b"ai"),
+            alignment_quality::tag_valid(record, b"ad"),
         ];
         summary.lb_added += u64::from(after[0] && (!before[0] || config.redo));
         summary.ai_added += u64::from(after[1] && (!before[1] || config.redo));

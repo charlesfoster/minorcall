@@ -1,5 +1,12 @@
 //! Exact Poisson-binomial tails and strand contingency tests.
 
+/// Error probability of a Phred quality, from a table so the pileup loops do not
+/// call `powf` per base.
+pub(crate) fn phred_error(q: u8) -> f64 {
+    static TABLE: std::sync::OnceLock<[f64; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|q| 10f64.powf(-(q as f64) / 10.0)))[q as usize]
+}
+
 /// `P(X >= k)` for independent Bernoulli errors with heterogeneous probabilities.
 /// State `k` absorbs all larger counts, avoiding subtraction from one for tiny tails.
 pub fn poisson_binomial_tail(probabilities: &[f64], k: usize) -> f64 {
@@ -204,6 +211,20 @@ pub fn fisher_upper(a: usize, b: usize, c: usize, d: usize) -> f64 {
     (m + terms.iter().map(|t| (t - m).exp()).sum::<f64>().ln())
         .exp()
         .min(1.0)
+}
+
+/// Wilson 95% score interval for `k` successes in `n` trials.
+pub(crate) fn wilson(k: usize, n: usize) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 1.0);
+    }
+    let z = 1.96f64;
+    let (k, n) = (k as f64, n as f64);
+    let p = k / n;
+    let denom = 1.0 + z * z / n;
+    let centre = (p + z * z / (2.0 * n)) / denom;
+    let half = z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt() / denom;
+    ((centre - half).max(0.0), (centre + half).min(1.0))
 }
 
 #[cfg(test)]

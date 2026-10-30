@@ -18,6 +18,8 @@
 //! transcript). `write_csq_gff` writes a gene/mRNA/CDS GFF that `bcftools csq`
 //! accepts, as an independent check.
 
+use crate::bam_io;
+use crate::vcf_io;
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
@@ -637,15 +639,6 @@ pub struct AnnotateOptions {
     pub cluster_min: usize,
 }
 
-fn open_text(path: &Path) -> Result<Box<dyn BufRead>> {
-    if path.extension().is_some_and(|e| e == "bcf") {
-        bail!("annotate reads text VCF (optionally gzipped); convert BCF with `bcftools view`");
-    }
-    let reader = rust_htslib::bgzf::Reader::from_path(path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    Ok(Box::new(BufReader::new(reader)))
-}
-
 /// Genomic position of coding-sequence index `idx`.
 fn genome_pos(t: &Transcript, idx: usize) -> Option<i64> {
     let mut offset = 0usize;
@@ -726,14 +719,7 @@ fn observe_codon(
     let mut molecules: HashMap<Vec<u8>, [u8; 3]> = HashMap::new();
     for rec in bam.records() {
         let rec = rec?;
-        if rec.is_unmapped()
-            || rec.is_secondary()
-            || rec.is_supplementary()
-            || rec.is_quality_check_failed()
-            || (opts.exclude_duplicates && rec.is_duplicate())
-            || rec.mapq() == 255
-            || rec.mapq() < opts.min_mapq
-        {
+        if bam_io::is_unusable(&rec, opts.min_mapq, opts.exclude_duplicates) {
             continue;
         }
         let entry = molecules.entry(rec.qname().to_vec()).or_insert([0; 3]);
@@ -881,7 +867,7 @@ pub fn annotate(
     output: &Path,
     opts: &AnnotateOptions,
 ) -> Result<AnnotateSummary> {
-    let (_, reference) = crate::read_fasta(reference_path)?;
+    let (_, reference) = crate::reference::read_fasta(reference_path)?;
     let mut summary = AnnotateSummary::default();
     let transcripts = load_transcripts(gff, &reference, &mut summary.warnings)?;
     if transcripts.is_empty() {
@@ -889,7 +875,7 @@ pub fn annotate(
     }
     summary.transcripts = transcripts.len();
     let mut lines: Vec<String> = Vec::new();
-    for line in open_text(vcf)?.lines() {
+    for line in vcf_io::open_text(vcf)?.lines() {
         lines.push(line?);
     }
     // Pass one over the PASS alleles: which codons they change (to flag codons hit more than
@@ -1097,7 +1083,7 @@ pub fn annotate(
             }
             if !any && transcripts.iter().any(|t| t.contig == f[0]) {
                 let coding = transcripts.iter().any(|t| {
-                    t.contig == f[0] && t.segments.iter().any(|&(s, e)| s <= pos - 1 && pos - 1 < e)
+                    t.contig == f[0] && t.segments.iter().any(|&(s, e)| s < pos && pos <= e)
                 });
                 if coding {
                     summary.skipped_alleles += 1;
@@ -1124,7 +1110,7 @@ pub fn annotate(
 
 /// Write a gene / mRNA / CDS GFF3 that `bcftools csq` accepts, from the same CDS the annotator uses.
 pub fn write_csq_gff(reference_path: &Path, gff: &Path, output: &Path) -> Result<usize> {
-    let (_, reference) = crate::read_fasta(reference_path)?;
+    let (_, reference) = crate::reference::read_fasta(reference_path)?;
     let mut warnings = Vec::new();
     let transcripts = load_transcripts(gff, &reference, &mut warnings)?;
     let mut out = std::io::BufWriter::new(

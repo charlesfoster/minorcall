@@ -1,6 +1,8 @@
 //! Conservative short-indel primitives. Evidence comes from the pileup
 //! anchor and LoFreq BI/BD plus ai/ad indel/alignment quality tags.
 
+use crate::reference::is_acgt;
+use crate::stats::phred_error;
 use rust_htslib::bam::record::{Aux, Record};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Ord, PartialOrd)]
@@ -41,18 +43,12 @@ pub struct VcfAlleles {
     pub alternate: Vec<u8>,
 }
 
-fn phred_error(q: u8) -> f64 {
-    10f64.powf(-(q as f64) / 10.0)
-}
 fn mapping_error(q: u8) -> f64 {
     if q == 0 {
         0.5
     } else {
         phred_error(q)
     }
-}
-fn acgt(b: &u8) -> bool {
-    matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T')
 }
 
 /// Read one phred+33 value from per-anchor tags at `qpos`. Missing or malformed
@@ -103,7 +99,7 @@ pub fn event_at(
         let n = indel as usize;
         let sequence = r.seq().as_bytes();
         let seq = sequence.get(qpos.checked_add(1)?..qpos.checked_add(1)?.checked_add(n)?)?;
-        if seq.is_empty() || !seq.iter().all(acgt) || start > reference.len() {
+        if seq.is_empty() || !seq.iter().all(|&b| is_acgt(b)) || start > reference.len() {
             return None;
         }
         Some(Event {
@@ -115,7 +111,7 @@ pub fn event_at(
         let n = indel.unsigned_abs() as usize;
         let end = start.checked_add(n)?;
         let deleted = reference.get(start..end)?;
-        if deleted.is_empty() || !deleted.iter().all(acgt) {
+        if deleted.is_empty() || !deleted.iter().all(|&b| is_acgt(b)) {
             return None;
         }
         Some(Event {

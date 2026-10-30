@@ -9,6 +9,7 @@
 
 use crate::alignment_prep::{self, Annotator};
 use crate::bam_io::{self, BamIo};
+use crate::reference::is_acgt;
 use anyhow::{anyhow, bail, Context, Result};
 use rust_htslib::bam::pileup::Indel;
 use rust_htslib::bam::record::{Aux, Cigar, Record};
@@ -180,10 +181,6 @@ fn validate_config(c: &CalibrationConfig) -> Result<()> {
     Ok(())
 }
 
-fn acgt(b: u8) -> bool {
-    matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T')
-}
-
 /// Index of the base after `anchor` (the first base a deletion there removes).
 fn context_base(reference: &[u8], offset: usize, anchor: usize) -> Option<usize> {
     let i = anchor.checked_add(1)?.checked_sub(offset)?;
@@ -208,7 +205,7 @@ pub(crate) fn context_bin(reference: &[u8], offset: usize, anchor: usize) -> Opt
         .checked_sub(offset)
         .and_then(|i| reference.get(i))
         .copied();
-    if !left.is_some_and(acgt) || !right.is_some_and(acgt) {
+    if !left.is_some_and(is_acgt) || !right.is_some_and(is_acgt) {
         return None;
     }
     let run = |base: u8, mut p: isize, direction: isize| {
@@ -248,13 +245,7 @@ fn fetched_tile(
 }
 
 fn record_eligible(r: &Record, config: &CalibrationConfig) -> bool {
-    !r.is_unmapped()
-        && !r.is_secondary()
-        && !r.is_supplementary()
-        && !r.is_duplicate()
-        && !r.is_quality_check_failed()
-        && r.mapq() >= config.min_mapq
-        && r.mapq() != 255
+    !bam_io::is_unusable(r, config.min_mapq, true)
 }
 
 fn allele_at(r: &Record, qpos: usize, indel: Indel) -> Option<Allele> {
@@ -1333,7 +1324,7 @@ mod tests {
         let two_step = dir.join("two_step.bam");
         let first = calibrate_bam(&reference, &bam_path, &calibrated, &config)?;
         let second = annotate_bam(&reference, &calibrated, &two_step, &prep)?;
-        let (_, sequences) = crate::read_fasta(&reference)?;
+        let (_, sequences) = crate::reference::read_fasta(&reference)?;
         for threads in [1, 3] {
             let fused_bam = dir.join(format!("fused{threads}.bam"));
             let header = bam::Reader::from_path(&bam_path)?.header().clone();

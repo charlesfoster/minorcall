@@ -11,7 +11,7 @@
 //! BAM names and CIGARs are not chosen to attack it, and a collision would
 //! only merge two reads' cached alignment errors or two mates' identities.
 
-use super::Observation;
+use crate::snv_caller::Observation;
 use rust_htslib::bam::record::{Aux, Record};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
