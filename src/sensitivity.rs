@@ -1,0 +1,217 @@
+//! What the depth, the sample's own error rate and the filters allow the SNV test to find.
+//!
+//! A substitution can only PASS if enough alternate molecules support it, and "enough" depends
+//! on three things: the error test (how many alternate molecules sequencing error alone could
+//! produce at this depth), `--min-alt-count`, and a `--min-af` floor. The error-test part uses
+//! the sample's mean mismatch rate from the calibration pass, split over the three possible
+//! alternate bases, as the rate of a Poisson null, and the same corrected threshold as the call
+//! (alpha over the number of SNV tests). It is an optimistic bound: it ignores the per-site
+//! variation in quality and context that the call itself uses, and it models sequencing error
+//! only, so PCR and reverse-transcription errors are not in it.
+
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Sensitivity {
+    pub median_depth: u32,
+    /// Fraction of callable bases below `--min-depth`, uncovered bases included.
+    pub below_min_depth: f64,
+    pub min_depth: usize,
+    pub min_alt_count: usize,
+    pub min_af_floor: f64,
+    /// Mean probability that a molecule shows one specific wrong base, from the calibration.
+    pub per_alt_error_rate: f64,
+    /// Alternate molecules the error test needs at the median depth, and that as a fraction.
+    pub error_test_molecules: u32,
+    pub error_test_limit: f64,
+    pub min_alt_count_limit: f64,
+    pub effective_limit: f64,
+    /// What sets the effective limit: `error test`, `--min-alt-count` or `--min-af`.
+    pub binding: &'static str,
+    /// Fraction of callable bases where a true allele at 1% (or 5%) has at least an 80% chance of
+    /// enough alternate molecules to pass the error test and the filters.
+    pub detectable_1pct: f64,
+    pub detectable_5pct: f64,
+}
+
+pub struct Inputs<'a> {
+    pub depth_counts: &'a BTreeMap<u32, u64>,
+    pub callable_bases: u64,
+    pub mismatches: u64,
+    pub observations: u64,
+    pub tests: u64,
+    pub alpha: f64,
+    pub min_depth: usize,
+    pub min_alt_count: usize,
+    pub min_af: f64,
+}
+
+/// Fewest alternate molecules whose upper-tail probability under `lambda` expected errors is
+/// below `threshold`.
+/// Chance that a variant present in fraction `p` of `n` molecules is seen on at least `k` of them.
+fn chance_of_at_least(n: u32, p: f64, k: u32) -> f64 {
+    if k == 0 {
+        return 1.0;
+    }
+    if k > n {
+        return 0.0;
+    }
+    let ln_odds = (p / (1.0 - p)).ln();
+    let mut ln_pmf = f64::from(n) * (1.0 - p).ln();
+    let mut below = 0.0;
+    for i in 0..k {
+        below += ln_pmf.exp();
+        ln_pmf += (f64::from(n - i) / f64::from(i + 1)).ln() + ln_odds;
+    }
+    (1.0 - below).clamp(0.0, 1.0)
+}
+
+/// A true allele counts as detectable at a depth when it has at least this chance of enough molecules.
+const POWER: f64 = 0.8;
+
+pub(crate) fn molecules_needed(lambda: f64, threshold: f64) -> u32 {
+    if lambda <= 0.0 {
+        return 1;
+    }
+    let top = (lambda + 12.0 * lambda.sqrt() + 60.0).ceil() as usize;
+    let ln_lambda = lambda.ln();
+    let mut log_pmf = Vec::with_capacity(top + 1);
+    let mut current = -lambda;
+    log_pmf.push(current);
+    for i in 1..=top {
+        current += ln_lambda - (i as f64).ln();
+        log_pmf.push(current);
+    }
+    let mut tail = 0.0;
+    for i in (1..=top).rev() {
+        tail += log_pmf[i].exp();
+        if tail >= threshold {
+            return (i + 1) as u32;
+        }
+    }
+    1
+}
+
+pub fn assess(input: &Inputs<'_>) -> Option<Sensitivity> {
+    let covered: u64 = input.depth_counts.values().sum();
+    if covered == 0 || input.observations == 0 || input.tests == 0 || input.callable_bases == 0 {
+        return None;
+    }
+    let per_alt = input.mismatches as f64 / input.observations as f64 / 3.0;
+    let threshold = input.alpha / input.tests as f64;
+    // Depths are grouped into 2% bins so the tail is computed a few hundred times, not once per depth.
+    let mut by_bin: BTreeMap<i32, (f64, u64)> = BTreeMap::new();
+    for (&depth, &n) in input.depth_counts {
+        let bin = ((depth.max(1) as f64).ln() / 1.02f64.ln()).floor() as i32;
+        let entry = by_bin.entry(bin).or_insert((0.0, 0));
+        entry.0 += depth as f64 * n as f64;
+        entry.1 += n;
+    }
+    let needed_by_bin: BTreeMap<i32, u32> = by_bin
+        .iter()
+        .map(|(&bin, &(sum, n))| (bin, molecules_needed(sum / n as f64 * per_alt, threshold)))
+        .collect();
+    let needed = |depth: u32| {
+        let bin = ((depth.max(1) as f64).ln() / 1.02f64.ln()).floor() as i32;
+        needed_by_bin.get(&bin).copied().unwrap_or(1)
+    };
+    let min_alt = input.min_alt_count as u32;
+    let can_pass = |fraction: f64| -> f64 {
+        if fraction < input.min_af {
+            return 0.0;
+        }
+        let ok: u64 = input
+            .depth_counts
+            .iter()
+            .filter(|(&depth, _)| {
+                depth as usize >= input.min_depth
+                    && chance_of_at_least(depth, fraction, needed(depth).max(min_alt)) >= POWER
+            })
+            .map(|(_, &n)| n)
+            .sum();
+        (ok as f64 / input.callable_bases as f64).min(1.0)
+    };
+    let mut seen = 0u64;
+    let mut median_depth = 0u32;
+    for (&depth, &n) in input.depth_counts {
+        seen += n;
+        if seen * 2 >= covered {
+            median_depth = depth;
+            break;
+        }
+    }
+    let at_min_depth: u64 = input
+        .depth_counts
+        .iter()
+        .filter(|(&depth, _)| depth as usize >= input.min_depth)
+        .map(|(_, &n)| n)
+        .sum();
+    let k = needed(median_depth);
+    let depth = f64::from(median_depth.max(1));
+    let error_test_limit = f64::from(k) / depth;
+    let min_alt_count_limit = f64::from(min_alt) / depth;
+    let count_limit = error_test_limit.max(min_alt_count_limit);
+    let (effective_limit, binding) = if input.min_af > count_limit {
+        (input.min_af, "--min-af")
+    } else if min_alt_count_limit > error_test_limit {
+        (min_alt_count_limit, "--min-alt-count")
+    } else {
+        (error_test_limit, "error test")
+    };
+    Some(Sensitivity {
+        median_depth,
+        below_min_depth: 1.0 - (at_min_depth as f64 / input.callable_bases as f64).min(1.0),
+        min_depth: input.min_depth,
+        min_alt_count: input.min_alt_count,
+        min_af_floor: input.min_af,
+        per_alt_error_rate: per_alt,
+        error_test_molecules: k,
+        error_test_limit,
+        min_alt_count_limit,
+        effective_limit,
+        binding,
+        detectable_1pct: can_pass(0.01),
+        detectable_5pct: can_pass(0.05),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn molecules_needed_follows_depth_and_error_rate() {
+        // A sample with 0.119% mismatches, 89,709 tests and alpha 0.05 (a real 1,600x passage).
+        let per_alt = 57_545.0 / 48_246_110.0 / 3.0;
+        let threshold = 0.05 / 89_709.0;
+        assert_eq!(molecules_needed(100.0 * per_alt, threshold), 4);
+        assert_eq!(molecules_needed(1000.0 * per_alt, threshold), 7);
+        assert_eq!(molecules_needed(1622.0 * per_alt, threshold), 8);
+        assert_eq!(molecules_needed(50_000.0 * per_alt, threshold), 46);
+        assert_eq!(molecules_needed(0.0, threshold), 1);
+    }
+
+    #[test]
+    fn a_raised_alt_count_binds_at_low_depth() {
+        let counts: BTreeMap<u32, u64> = [(100, 1000)].into_iter().collect();
+        let input = Inputs {
+            depth_counts: &counts,
+            callable_bases: 1000,
+            mismatches: 1190,
+            observations: 1_000_000,
+            tests: 3000,
+            alpha: 0.05,
+            min_depth: 10,
+            min_alt_count: 10,
+            min_af: 0.0,
+        };
+        let s = assess(&input).unwrap();
+        assert_eq!(s.binding, "--min-alt-count");
+        assert!((s.effective_limit - 0.10).abs() < 1e-9);
+        assert_eq!(s.detectable_5pct, 0.0);
+        assert_eq!(s.detectable_1pct, 0.0);
+        // The expected count only just reaches the requirement here, so the chance is about one half.
+        assert!((chance_of_at_least(100, 0.10, 10) - 0.5).abs() < 0.1);
+    }
+}

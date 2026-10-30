@@ -31,6 +31,7 @@ pub mod profile;
 mod read_identity;
 mod reference;
 pub mod replicates;
+pub mod sensitivity;
 pub mod report;
 mod site_test;
 mod snv_caller;
@@ -432,5 +433,18 @@ pub fn call_to_vcf_with_progress(
         }
     }
     drop(prepared);
+    if let Some(c) = &summary.snv_calibration {
+        summary.sensitivity = sensitivity::assess(&sensitivity::Inputs {
+            depth_counts: &summary.depth_counts,
+            callable_bases: summary.callable_reference_bases,
+            mismatches: c.mismatches,
+            observations: c.observations,
+            tests: ntests,
+            alpha: cfg.alpha,
+            min_depth: cfg.min_depth,
+            min_alt_count: cfg.min_alt_count,
+            min_af: cfg.min_af,
+        });
+    }
     Ok(summary)
 }

@@ -55,6 +55,8 @@ For indels, widening by dispersion is not applied to alleles at 10% or more of t
 
 `--min-af F` (default 0, off) labels alleles with `AD/DP` below `F` as `LOW_AF`; nothing else about the call changes, and `--min-af-indel` sets a separate floor for indels. `--profile` bundles floors for a goal: `surveillance` 5%, `within-host` 1%, `ultra-low` 0.25% for SNVs and 0.5% for indels; explicit flags override a profile. The default floor is zero on purpose, so the output states only what the tests found (`##minorcall_min_af=0` records it). When many significant calls sit below 1%, the first notice of the terminal report says how many and how many a 1% floor would leave.
 
+The report also states the SNV detection limit at the median depth, from the sample's own error rate and your filters (`--min-alt-count` or `--min-af` can raise it, and the report names whichever binds), and the share of callable bases where a true 1% or 5% allele has at least an 80% chance of enough alternate molecules; it warns when depth or a filter leaves 5% alleles out of reach; it counts sequencing error only, so a call above it can still be a library error.
+
 Below about 1% the limit is the data. Recurrent site-specific errors at 0.2-0.9% (RT-PCR, polymerase, sequencing hotspots) look like real minor variants in one sample, for every caller, and the nominal family-wise error rate does not hold for amplification errors: a pure-reference CleanPlex sample gave about 700 PASS calls at default settings. A single sample can show that a call is unlikely to be a random sequencing error, but not that it is a real variant; confirm sub-1% calls with replicate libraries or a negative control.
 
 ## Downstream commands

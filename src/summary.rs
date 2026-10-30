@@ -27,6 +27,11 @@ pub struct AbstainedIndelEvent {
 pub struct CallSummary {
     pub callable_reference_bases: u64,
     pub visited_sites: u64,
+    /// Sites by usable molecule depth, for the sensitivity estimate (not written to the audit).
+    #[serde(skip)]
+    pub depth_counts: BTreeMap<u32, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<crate::sensitivity::Sensitivity>,
     pub candidate_alleles: u64,
     pub pass_alleles: u64,
     pub skipped_quality_observations: u64,
@@ -79,6 +84,9 @@ impl CallSummary {
     pub(crate) fn absorb(&mut self, other: &Self) {
         self.callable_reference_bases += other.callable_reference_bases;
         self.visited_sites += other.visited_sites;
+        for (&depth, &n) in &other.depth_counts {
+            *self.depth_counts.entry(depth).or_default() += n;
+        }
         self.linkage_tested_indels += other.linkage_tested_indels;
         self.linkage_rescued_indels += other.linkage_rescued_indels;
         self.candidate_alleles += other.candidate_alleles;

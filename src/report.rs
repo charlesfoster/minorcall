@@ -676,6 +676,65 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             ),
         );
     }
+    if let Some(sens) = &s.sensitivity {
+        let pct = |x: f64| {
+            if x < 0.01 {
+                format!("{:.2}%", x * 100.0)
+            } else {
+                format!("{:.1}%", x * 100.0)
+            }
+        };
+        let share = |x: f64| format!("{:.0}%", x * 100.0);
+        // Warn when depth or a filter, not the error test, is what stops low-fraction alleles.
+        let user_filter_binds = sens.binding == "--min-alt-count"
+            && sens.min_alt_count_limit > 1.2 * sens.error_test_limit;
+        let limiting = sens.effective_limit > 0.05 || sens.detectable_5pct < 0.8 || user_filter_binds;
+        let mut detail = vec![format!(
+            "At the median depth the error test needs {} alternate molecules ({}); --min-alt-count {} needs {}{}.",
+            sens.error_test_molecules,
+            pct(sens.error_test_limit),
+            sens.min_alt_count,
+            pct(sens.min_alt_count_limit),
+            if sens.min_af_floor > 0.0 {
+                format!("; the --min-af floor is {}", pct(sens.min_af_floor))
+            } else {
+                String::new()
+            }
+        )];
+        if user_filter_binds {
+            detail.push(format!(
+                "--min-alt-count {} raises the limit above what the error test alone would allow ({}).",
+                sens.min_alt_count,
+                pct(sens.error_test_limit)
+            ));
+        }
+        detail.push(format!(
+            "At {} of callable bases a true 1% allele has at least an 80% chance of enough alternate molecules to PASS; for a 5% allele, {}.",
+            share(sens.detectable_1pct),
+            share(sens.detectable_5pct)
+        ));
+        if sens.below_min_depth >= 0.005 {
+            detail.push(format!(
+                "{} of callable bases are below --min-depth {} (uncovered bases included) and cannot be called.",
+                share(sens.below_min_depth),
+                sens.min_depth
+            ));
+        }
+        detail.push(
+            "This counts sequencing error only; PCR and reverse-transcription errors are not in it, so a call above this limit can still be a library error."
+                .to_owned(),
+        );
+        notices.push((
+            format!(
+                "{} SNV detection limit about {} at the median depth of {}x (set by the {})",
+                if limiting { style.warn() } else { style.info() },
+                pct(sens.effective_limit),
+                thousands(u64::from(sens.median_depth)),
+                sens.binding
+            ),
+            detail,
+        ));
+    }
     for (headline, detail) in &notices {
         out.push_str(&format!("  {headline}\n"));
         for line in detail {

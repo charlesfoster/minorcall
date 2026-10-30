@@ -267,6 +267,7 @@ impl SnvCaller {
         }
         let depth = observations.len();
         summary.usable_observations += depth as u64;
+        *summary.depth_counts.entry(depth as u32).or_default() += 1;
         let site = model.site(chunk.seq, chunk.tid, pos);
         let ref_count = observations.iter().filter(|o| o.base == ref_base).count();
         let ref_fw = observations
