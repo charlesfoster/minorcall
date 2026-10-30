@@ -1,0 +1,180 @@
+# Output fields
+
+Every field `minorcall` writes, with its meaning. The INFO, FORMAT and FILTER tables below are taken from the VCF headers the tools write, so they match the code; the notes after them say how to read the fields. `minorcall call` writes the first set, `annotate` adds three INFO fields, and `replicates` writes its own.
+
+`DP`, `AD`, `OD` and `AF` count **molecules**, not reads: the two mates of a pair count once, and mates that disagree on the base are set aside. `AF` is the alternate count over the molecules that have a base at the site; for a substitution inside a deletion see `SD` and `AFALL`.
+
+## `minorcall call`
+
+### INFO
+
+**Counts and fractions**
+
+| ID | Number | Type | Meaning |
+|---|---|---|---|
+| `DP` | 1 | Integer | Usable molecule depth after overlap collapse |
+| `AD` | R | Integer | Reference then listed alternate molecule depths; excludes other alleles |
+| `OD` | 1 | Integer | Depth of other observed alleles at this site |
+| `AF` | A | Float | Alternate molecule fraction among usable molecules |
+| `SD` | 1 | Integer | SNVs: molecules with a deletion spanning this base. They have no base here, so they are not in DP/AD/AF; present only when there are some |
+| `AFALL` | A | Float | SNVs: alternate molecules over DP plus SD, the fraction of all molecules over the site; present only when SD is |
+
+**Error test**
+
+| ID | Number | Type | Meaning |
+|---|---|---|---|
+| `PERR` | A | Float | SNV allele-count or indel event-type upper-tail probability or conservative bound under the error null; conservatively floored at 1e-30 for BCF Float round trips |
+| `PCORR` | A | Float | Bonferroni-corrected PERR capped at one |
+| `LPERR` | A | Float | Unfloored -log10 of the PERR null tail for ranking, finite far below 1e-30; the log of the conservative bound for CHERNOFF_UPPER; with the context model's site-level variation it is the exact tail times the negative-binomial to Poisson tail ratio, so it can exceed -log10(PERR) where PERR is floored |
+| `PMETHOD` | A | String | EXACT Poisson-binomial tail or CHERNOFF_UPPER bound |
+
+**Strand**
+
+| ID | Number | Type | Meaning |
+|---|---|---|---|
+| `SBP` | A | Float | Two-sided Fisher strand-bias p-value against reference molecules |
+| `SAF` | A | Integer | Forward-strand alternate molecule count |
+| `SAR` | A | Integer | Reverse-strand alternate molecule count |
+| `SOR` | A | Float | GATK strand odds ratio of the alternate against the other molecules; large values mean a strong strand imbalance regardless of depth |
+
+**Mean qualities of the alternate molecules**
+
+| ID | Number | Type | Meaning |
+|---|---|---|---|
+| `MBQ` | A | Float | Mean alternate base-call Phred quality |
+| `MMQ` | A | Float | Mean alternate mapping Phred quality |
+| `MAQ` | A | Float | Mean alternate alignment-contribution Phred quality |
+| `MIQ` | A | Float | Mean alternate BI or BD indel Phred quality |
+| `MIAQ` | A | Float | Mean alternate ai or ad indel-alignment Phred quality; missing when no alternate molecule has one |
+
+**Read-level evidence (descriptive; nothing filters on these)**
+
+| ID | Number | Type | Meaning |
+|---|---|---|---|
+| `NFRAG` | A | Integer | Distinct fragment coordinates among the alternate molecules |
+| `FRAGP` | A | Float | Probability that as few distinct fragment coordinates arise when the same number of non-alternate molecules is drawn at random; small values mean duplicate-like support |
+| `ENDD` | A | Float | Mean aligned-base distance of the alternate base from the nearer alignment end, capped at 75 |
+| `ENDB` | A | Float | Mean aligned-base distance from the nearer alignment end among the non-alternate molecules, capped at 75 |
+| `ENDP` | A | Float | One-sided probability that random non-alternate molecules lie as near the alignment ends as the alternate molecules do |
+
+**Indels**
+
+| ID | Number | Type | Meaning |
+|---|---|---|---|
+| `VARIANT_TYPE` | 1 | String | Indel type INS or DEL |
+| `RAWPOS` | 1 | Integer | One-based pileup anchor before indel left normalization |
+| `HRUN` | 1 | Integer | Indels: length of the reference homopolymer run that starts at the first base after the VCF anchor, to filter slippage-prone events (for example INFO/HRUN>=4) |
+| `HRUNB` | 1 | String | Indels: the base of that run; an insertion or deletion made of this base extends or shortens the run |
+| `UNSCORED` | A | Integer | Indel molecules excluded from DP/AD for missing or discordant evidence that could support or contradict this allele |
+| `LINK` | 1 | String | Linkage rescue: nearby SNV position, indel reads with its alternate allele / indel reads, other reads with it / other reads, corrected p |
+
+**Bookkeeping**
+
+| ID | Number | Type | Meaning |
+|---|---|---|---|
+| `AS_FILTER` | A | String | Per-alternate filters joined with ampersands; PASS means all tests passed |
+
+### FORMAT (one sample column)
+
+| ID | Number | Type | Meaning |
+|---|---|---|---|
+| `DP` | 1 | Integer | Usable molecule depth |
+| `AD` | R | Integer | Reference then listed alternate molecule depths; excludes other alleles |
+| `OD` | 1 | Integer | Depth of other observed alleles at this site |
+| `AF` | A | Float | Alternate molecule fraction |
+
+### FILTER
+
+| ID | Meaning |
+|---|---|
+| `LOW_DEPTH` | Usable molecule depth is below the configured minimum |
+| `LOW_ALT` | Alternate molecule count is below the configured minimum |
+| `LOW_AF` | Alternate molecule fraction is below the configured minimum allele fraction (--min-af) |
+| `ERROR_TEST` | Bonferroni-corrected sequencing-error test exceeds alpha |
+| `STRAND_BIAS` | Strand imbalance: two-sided Fisher p-value below strand alpha and, unless the strand test is fisher, SOR above sor_max |
+| `STAT_UNRESOLVED` | Conservative statistical bound cannot decide significance |
+| `INDEL_QUALITY_INCOMPLETE` | Molecules excluded for missing indel quality or discordant mate evidence could change whether this allele passes |
+| `NO_ALIGNMENT_QUALITY` | Supported only by events beyond the ai/ad limit, scored from CIGAR, BI/BD and MAPQ without alignment quality |
+| `ALIGNMENT_AMBIGUITY` | Equivalent normalized indel appears at multiple raw alignment anchors |
+
+`PASS` means no filter applied. A record can carry several filters; `AS_FILTER` repeats the decision for each alternate allele of the record.
+
+### Header settings
+
+Lines of the form `##minorcall_<name>=<value>` record the settings the file was made with: `alpha` (family-wise significance of the error test), `bonferroni_tests` and `indel_bonferroni_tests` (the number of tests the correction used), `min_mapq`, `min_baseq`, `min_depth`, `min_alt_count`, `min_af` (always present; 0 means no floor) and `min_af_indel` and `profile` (only when set), `strand_alpha`, `strand_test` and `sor_max` (the strand rule), `max_indel_len`, `indel_quality` (how indel qualities were obtained), `filter_policy` (`pass_only`, or `all_candidates` with `--no-default-filter`) and `overlap_policy` (how overlapping mates are counted). `replicates` compares these between its inputs.
+
+### Reading the fields
+
+- `PCORR` below `alpha` is what makes an allele pass the error test. `LPERR` is the same tail on a log scale that does not saturate, so use it to rank strong calls that all show `PERR=1e-30`.
+- The error test models **sequencing** error only. Amplification and reverse-transcription errors are not in it, which is why calls at 0.5 to 3% can PASS on amplicon data and still be noise (see the validation notes).
+- `SOR` is a strand effect size that does not grow with depth; `SBP` is a p-value that does. The `STRAND_BIAS` filter needs both to be extreme.
+- `NFRAG` and `FRAGP`: few distinct fragments with a small `FRAGP` look like duplicates carrying an error. In amplicon libraries many true molecules share coordinates, so low values are normal there. `ENDD` well below `ENDB` with a small `ENDP` means the alternate base sits near read ends. Both p-values come from 2,000 fixed-seed random draws, so they cannot fall below 0.0005 and do not depend on thread count.
+- `HRUN` and `HRUNB` mark indels beside a homopolymer run, where polymerase slippage is common: for example `bcftools view -e 'INFO/HRUN>=4 && INFO/AF<0.03'`.
+- `LINK` marks an indel below 10% that failed only the error test (or `INDEL_QUALITY_INCOMPLETE`) and was rescued because its reads also carry a nearby variant of similar fraction.
+
+## `minorcall annotate`
+
+Adds three INFO fields to the records it reads.
+
+| ID | Number | Type | Meaning |
+|---|---|---|---|
+| `MCSQ` | . | String | Amino-acid consequence of each alternate allele for each overlapping transcript, alone against the reference. Format: allele\|consequence\|gene\|protein\|strand\|aa_change\|cds_change\|codon_change\|peptide\|shared_codon\|obs_n\|obs_residues. shared_codon lists other PASS alleles that change the same residue. obs_n and obs_residues (with --bam, substitutions only) are the molecules that show the whole codon and the residues they encode as residue:molecules joined by &, which gives the joint effect of alleles carried together |
+| `MCDENS` | 1 | Integer | Other PASS alleles within 50 bases. Descriptive: on CleanPlex amplicon data it did not separate real variants from errors |
+| `MCCLUSTER` | 0 | Flag | At least 1 other PASS alleles within 50 bases |
+
+`MCSQ` has one entry per alternate allele and transcript, entries separated by commas and columns by `|`:
+
+| Column | Meaning |
+|---|---|
+| 1 `allele` | Index of the alternate allele in the record (1-based). |
+| 2 `consequence` | `synonymous_variant`, `missense_variant`, `stop_gained`, `stop_lost`, `start_lost`, `frameshift_variant`, `inframe_insertion` or `inframe_deletion`. Non-coding alleles get no entry. |
+| 3 `gene`, 4 `protein` | Gene name and protein ID from the GFF3. Entries that differ only in the protein (ORF1a and ORF1ab) are merged, with the proteins joined by `/`. |
+| 5 `strand` | `+` or `-`. |
+| 6 `aa_change` | One-letter change with 1-based protein position, for example `D614G`; `Y1425=` for synonymous, `Q57*` for a stop gained, `L2146fs` for a frameshift, `E156_R158del` or `E156_R157insXYZ` for in-frame events. Several residues joined by `+` when one allele changes more than one. |
+| 7 `cds_change` | Coding-sequence change on the transcript strand, for example `c.2789A>C`. |
+| 8 `codon_change` | Reference and alternate codon for a substitution, for example `GAT>GCT`; `.` otherwise. |
+| 9 `peptide` | Mature-peptide name from the GFF3 (for example `nsp12`, or `nsp12:P323L` for a substitution); `.` if none. |
+| 10 `shared_codon` | Other PASS alleles that change the same residue, `&`-separated, or `.`. Each allele is annotated alone, so their combined effect depends on phase. |
+| 11 `obs_n`, 12 `obs_residues` | With `--bam`, for substitutions: the molecules that show the whole codon, and the residues they encode as `residue:molecules` joined by `&`. This is the joint effect of alleles carried together, read from the data. |
+
+`MCDENS` is descriptive. `MCCLUSTER` is set only if `--cluster-min` is given; no threshold is recommended.
+
+`--codon-table` writes one row per observed codon at each codon a PASS substitution touches: `gene`, `protein`, `strand`, `aa_position`, `ref_codon`, `ref_residue`, `observed_codon`, `observed_residue`, `molecules`, `informative_molecules`, `fraction`, `pass_alleles_in_codon`.
+
+`--haplotype-effects` writes one row per haplotype and transcript: `block`, `haplotype`, `pattern`, `frequency`, `molecules`, `informative_molecules`, `alleles`, `gene`, `protein`, `consequence`, `aa_change`, `cds_change`, `alone` (what each allele does by itself) and `differs` (`yes` when carrying the alleles together changes the outcome, for example compensating frameshifts or two substitutions in one codon).
+
+## `minorcall haplotype`
+
+A tab-separated table, one row per haplotype in each block:
+
+| Column | Meaning |
+|---|---|
+| `block` | Block number. Blocks overlap and are not joined. |
+| `contig`, `first_pos`, `last_pos` | Span of the block (1-based). |
+| `n_sites`, `sites` | Number of alleles and their `pos:REF>ALT` list. |
+| `haplotype` | `H1`, `H2`, ... by decreasing frequency, or `other` for patterns below `--min-haplotype-molecules` and `--min-haplotype-fraction` pooled together. |
+| `pattern` | One character per allele in `sites`: `1` carries the alternate allele, `0` the reference. |
+| `molecules`, `informative_molecules` | Molecules showing this pattern, and molecules that cover every allele of the block (the denominator). |
+| `frequency`, `ci_low`, `ci_high` | `molecules / informative_molecules` and its 95% Wilson interval. |
+
+`00000` means none of the called alleles, not the reference strain. Blocks supported by few molecules have wide intervals.
+
+## `minorcall replicates`
+
+| ID | Number | Type | Meaning |
+|---|---|---|---|
+| `NREP` | 1 | Integer | Replicates in which the allele PASSes |
+| `NSEEN` | 1 | Integer | Replicates with any record for the allele; counts filtered candidates only for inputs made with --no-default-filter |
+| `DP` | 1 | Integer | Usable molecule depth summed over replicates with a record |
+| `AD` | R | Integer | Reference then alternate molecule depths summed over replicates with a record |
+| `AF` | A | Float | Pooled alternate fraction over replicates with a record |
+| `PCORR` | A | Float | Largest Bonferroni-corrected error-test probability among the PASS replicates (the weakest evidence) |
+| `REPHET` | 1 | Float | Smallest pairwise Fisher p-value of the allele-fraction difference between replicates, times the number of pairs. Informational; not used to filter, because template sampling makes true variants disagree |
+
+The `FORMAT` fields `DP`, `AD`, `AF` and `FT` give each replicate's own depth, counts, fraction and filter (`.` where the replicate has no record). `REPLICATE_SUPPORT` marks alleles that PASS in fewer replicates than `--min-replicates`.
+
+For technical replicates only; see the README.
+
+## Audit JSON
+
+The audit file written by `call` records the settings, test counts, candidate and PASS counts, excluded observations, the fitted error models and `significant_calls_by_af` (alleles that pass every filter except `LOW_AF`, by allele-fraction band and per 10 kb). It is meant for reading by people and scripts that need to know how a VCF was made; its keys can change between versions.
