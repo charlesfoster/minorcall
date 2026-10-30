@@ -1,26 +1,20 @@
-//! Evidence that an alternate allele is an artefact rather than a variant:
-//! strand effect size, independence of the supporting molecules, their position
-//! along the read, and amplicon balance.
+//! Strand effect size and read-level evidence for an alternate allele.
 //!
-//! Everything here describes alternate molecules relative to the other
-//! molecules at the same site, so thresholds stay valid for amplicon libraries
-//! where many fragments legitimately share coordinates. Tests that need a null
-//! distribution (fragment diversity, distance from the read end) draw it from
-//! the site's own non-alternate molecules with a fixed-seed Monte Carlo, so
-//! output does not depend on thread count.
+//! The strand test (Fisher p-value and GATK's SOR) filters; fragment diversity
+//! (`NFRAG`/`FRAGP`) and distance from the read end (`ENDD`/`ENDB`/`ENDP`) are
+//! reported as INFO only. They describe the alternate molecules relative to the
+//! other molecules at the same site, drawing the null from the site itself with
+//! a fixed-seed Monte Carlo so output does not depend on thread count. Filters
+//! built on the last two (independent support, read position) and on per-amplicon
+//! balance were removed: on amplicon mixtures they removed true variants or
+//! almost no errors (docs/dev_validation.md).
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Result};
 use rust_htslib::bam::record::Record;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
 
 /// Distance from the alignment end is capped here; farther bases are "interior".
 const END_CAP: u16 = 75;
-/// A read lying this far outside an amplicon still belongs to it (soft clips,
-/// primer trimming differences).
-const AMPLICON_TOLERANCE: i64 = 10;
 /// Monte Carlo draws; the smallest reportable p-value is 1 / (draws + 1).
 const DRAWS: usize = 2_000;
 /// The pool must offer at least this many molecules for a Monte Carlo null.
@@ -47,36 +41,12 @@ impl StrandTest {
     }
 }
 
-/// Which artefact filters are applied. A filter that is off still has its
-/// INFO evidence computed whenever the evidence is available.
+/// How the strand filter is applied.
 #[derive(Clone, Debug)]
 pub struct ArtifactConfig {
     pub strand_test: StrandTest,
     /// SOR above this counts as a large strand imbalance.
     pub sor_max: f64,
-    /// Fragment-diversity filter (LOW_INDEPENDENT_SUPPORT) on or off.
-    pub independence_filter: bool,
-    pub independence_alpha: f64,
-    /// Read-position filter (READ_POSITION_BIAS) on or off.
-    pub position_filter: bool,
-    pub position_alpha: f64,
-    /// Alternate molecules must lie this fraction or less of the pool's mean
-    /// distance from the read end.
-    pub position_ratio: f64,
-    /// Amplicon-balance filter (AMPLICON_BIAS); needs `amplicons`.
-    pub amplicon_filter: bool,
-    pub amplicon_alpha: f64,
-    /// The weakest amplicon's alternate fraction must be at most this fraction
-    /// of the strongest's.
-    pub amplicon_ratio: f64,
-    /// Assignable molecules an amplicon needs before it takes part.
-    pub amplicon_min_molecules: usize,
-    /// An allele carried by more than this fraction of the strongest
-    /// amplicon's molecules is a variant that the other amplicon lost (for
-    /// example to a primer-site mutation), not amplicon-specific noise.
-    pub amplicon_max_af: f64,
-    /// Amplicon intervals or an ARTIC-style primer scheme (BED).
-    pub amplicons: Option<PathBuf>,
 }
 
 impl Default for ArtifactConfig {
@@ -84,44 +54,14 @@ impl Default for ArtifactConfig {
         Self {
             strand_test: StrandTest::Both,
             sor_max: 3.0,
-            independence_filter: false,
-            independence_alpha: 0.001,
-            position_filter: false,
-            position_alpha: 0.001,
-            position_ratio: 0.5,
-            amplicon_filter: false,
-            amplicon_alpha: 0.01,
-            amplicon_ratio: 0.2,
-            amplicon_min_molecules: 20,
-            amplicon_max_af: 0.5,
-            amplicons: None,
         }
     }
 }
 
 impl ArtifactConfig {
     pub fn validate(&self) -> Result<()> {
-        for (name, alpha) in [
-            ("independence", self.independence_alpha),
-            ("position", self.position_alpha),
-            ("amplicon", self.amplicon_alpha),
-        ] {
-            if !(alpha > 0.0 && alpha <= 1.0) {
-                bail!("{name} alpha must be in (0, 1]");
-            }
-        }
         if !(self.sor_max.is_finite() && self.sor_max > 0.0) {
             bail!("sor-max must be positive");
-        }
-        let in_unit = |x: f64| x > 0.0 && x <= 1.0;
-        if !in_unit(self.position_ratio)
-            || !in_unit(self.amplicon_ratio)
-            || !in_unit(self.amplicon_max_af)
-        {
-            bail!("position and amplicon ratios must be in (0, 1]");
-        }
-        if self.amplicon_filter && self.amplicons.is_none() {
-            bail!("the amplicon filter needs --amplicons");
         }
         Ok(())
     }
@@ -135,10 +75,6 @@ impl ArtifactConfig {
             StrandTest::Sor => large,
             StrandTest::Both => significant && large,
         }
-    }
-
-    pub fn any_filter(&self) -> bool {
-        self.independence_filter || self.position_filter || self.amplicon_filter
     }
 }
 
@@ -206,182 +142,6 @@ impl ReadEvidence {
     }
 }
 
-type PrimerPair = (Option<i64>, Option<i64>);
-
-/// Amplicon intervals per contig, zero-based half-open and sorted by start.
-#[derive(Default, Debug)]
-pub struct Amplicons {
-    by_contig: HashMap<String, Vec<Amplicon>>,
-    /// Primer names ignored because no partner defines an amplicon.
-    pub unpaired_primers: usize,
-}
-
-#[derive(Clone, Debug)]
-pub struct Amplicon {
-    pub start: i64,
-    pub end: i64,
-    pub name: String,
-}
-
-/// Strip the primer role from a name: `nCoV-2019_12_LEFT` and `x_12_RIGHT_alt1`
-/// both give the amplicon key `nCoV-2019_12`.
-fn amplicon_key(name: &str) -> String {
-    let mut key = name;
-    if let Some(i) = key.rfind("_alt") {
-        if key[i + 4..].chars().all(|c| c.is_ascii_digit()) {
-            key = &key[..i];
-        }
-    }
-    for suffix in ["_LEFT", "_RIGHT", "_F", "_R"] {
-        if let Some(stripped) = key.strip_suffix(suffix) {
-            return stripped.to_owned();
-        }
-    }
-    key.to_owned()
-}
-
-impl Amplicons {
-    /// Read amplicon intervals (BED3/BED4: start and end of the whole
-    /// amplicon, primers included) or an ARTIC-style six-column primer
-    /// scheme, whose `+` and `-` primers sharing a name (less `_LEFT`/`_RIGHT`
-    /// or `_F`/`_R`, and `_alt`) are paired into amplicons spanning the
-    /// outermost primer coordinates.
-    pub fn read(path: &Path, reference: &HashMap<String, Vec<u8>>) -> Result<Self> {
-        let file = File::open(path).with_context(|| format!("opening BED {}", path.display()))?;
-        let mut plain: HashMap<String, Vec<Amplicon>> = HashMap::new();
-        // contig -> key -> (left start, right end)
-        let mut scheme: HashMap<String, HashMap<String, PrimerPair>> = HashMap::new();
-        for (line_no, line) in BufReader::new(file).lines().enumerate() {
-            let line = line?;
-            let line = line.trim();
-            if line.is_empty()
-                || line.starts_with('#')
-                || line.starts_with("track ")
-                || line.starts_with("browser ")
-            {
-                continue;
-            }
-            let at = || format!("{}:{}", path.display(), line_no + 1);
-            let fields: Vec<_> = line.split_whitespace().collect();
-            if fields.len() < 3 {
-                bail!("{}: BED requires at least three columns", at());
-            }
-            let len = reference
-                .get(fields[0])
-                .ok_or_else(|| anyhow!("{}: BED contig {} absent from FASTA", at(), fields[0]))?
-                .len() as i64;
-            let start: i64 = fields[1]
-                .parse()
-                .with_context(|| format!("{}: invalid BED start", at()))?;
-            let end: i64 = fields[2]
-                .parse()
-                .with_context(|| format!("{}: invalid BED end", at()))?;
-            if start < 0 || start >= end || end > len {
-                bail!("{}: BED interval outside contig or empty", at());
-            }
-            let strand = fields.get(5).copied();
-            if let (Some(name), Some(s @ ("+" | "-"))) = (fields.get(3), strand) {
-                let entry = scheme
-                    .entry(fields[0].to_owned())
-                    .or_default()
-                    .entry(amplicon_key(name))
-                    .or_default();
-                if s == "+" {
-                    entry.0 = Some(entry.0.map_or(start, |x| x.min(start)));
-                } else {
-                    entry.1 = Some(entry.1.map_or(end, |x| x.max(end)));
-                }
-            } else {
-                let name = fields.get(3).map_or_else(
-                    || format!("{}:{}-{}", fields[0], start + 1, end),
-                    |n| (*n).to_owned(),
-                );
-                plain
-                    .entry(fields[0].to_owned())
-                    .or_default()
-                    .push(Amplicon { start, end, name });
-            }
-        }
-        let mut by_contig = plain;
-        let mut unpaired_primers = 0;
-        for (contig, keys) in scheme {
-            for (key, (left, right)) in keys {
-                match (left, right) {
-                    (Some(start), Some(end)) if start < end => {
-                        by_contig.entry(contig.clone()).or_default().push(Amplicon {
-                            start,
-                            end,
-                            name: key,
-                        });
-                    }
-                    // A primer without its partner (an alternate or stray
-                    // entry) cannot define an amplicon.
-                    _ => unpaired_primers += 1,
-                }
-            }
-        }
-        if by_contig.values().all(Vec::is_empty) {
-            bail!("{}: no amplicons found", path.display());
-        }
-        for list in by_contig.values_mut() {
-            list.sort_by(|a, b| (a.start, a.end, &a.name).cmp(&(b.start, b.end, &b.name)));
-        }
-        Ok(Self {
-            by_contig,
-            unpaired_primers,
-        })
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.by_contig.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.by_contig.values().map(Vec::len).sum()
-    }
-
-    pub fn from_intervals(contig: &str, intervals: &[(i64, i64)]) -> Self {
-        let mut list: Vec<_> = intervals
-            .iter()
-            .enumerate()
-            .map(|(i, &(start, end))| Amplicon {
-                start,
-                end,
-                name: format!("amp{}", i + 1),
-            })
-            .collect();
-        list.sort_by_key(|a| (a.start, a.end));
-        Self {
-            by_contig: HashMap::from([(contig.to_owned(), list)]),
-            unpaired_primers: 0,
-        }
-    }
-
-    /// The only amplicon that can contain a fragment, or `None` when none or
-    /// several can (a fragment inside an overlap cannot be told apart).
-    fn unique(&self, list: &[Amplicon], frag: (i64, i64)) -> Option<usize> {
-        let mut found = None;
-        let upper = list.partition_point(|a| a.start <= frag.0 + AMPLICON_TOLERANCE);
-        for (i, a) in list[..upper].iter().enumerate().rev() {
-            if frag.0 >= a.start - AMPLICON_TOLERANCE && frag.1 <= a.end + AMPLICON_TOLERANCE {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(i);
-            }
-        }
-        found
-    }
-}
-
-/// Alternate and other molecules that only one amplicon can explain.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AmpCount {
-    pub name: String,
-    pub alt: usize,
-    pub other: usize,
-}
-
 /// Everything computed about one alternate allele.
 #[derive(Clone, Debug)]
 pub struct Assessment {
@@ -392,9 +152,6 @@ pub struct Assessment {
     pub mean_end_distance: f64,
     pub pool_end_distance: f64,
     pub position_p: f64,
-    pub amplicons: Vec<AmpCount>,
-    pub amplicon_p: Option<f64>,
-    pub amplicon_flag: bool,
 }
 
 struct Rng(u64);
@@ -493,34 +250,8 @@ fn position_p(alt: &[&ReadEvidence], pool: &[&ReadEvidence], rng: &mut Rng) -> (
 
 /// Compare the alternate fraction between amplicons that each have enough
 /// molecules that only they can explain.
-fn amplicon_balance(counts: &[AmpCount], cfg: &ArtifactConfig) -> (Option<f64>, bool) {
-    let usable: Vec<_> = counts
-        .iter()
-        .filter(|c| c.alt + c.other >= cfg.amplicon_min_molecules)
-        .collect();
-    if usable.len() < 2 {
-        return (None, false);
-    }
-    let fraction = |c: &&AmpCount| c.alt as f64 / (c.alt + c.other) as f64;
-    let high = usable
-        .iter()
-        .max_by(|a, b| fraction(a).total_cmp(&fraction(b)))
-        .unwrap();
-    let low = usable
-        .iter()
-        .min_by(|a, b| fraction(a).total_cmp(&fraction(b)))
-        .unwrap();
-    let p = crate::stats::fisher_two_sided(high.other, high.alt, low.other, low.alt);
-    let flag = p < cfg.amplicon_alpha
-        && fraction(low) <= cfg.amplicon_ratio * fraction(high)
-        && fraction(high) <= cfg.amplicon_max_af;
-    (Some(p), flag)
-}
-
 /// Assess one alternate allele against the other molecules at its site.
 pub fn assess(
-    cfg: &ArtifactConfig,
-    amplicons: &Amplicons,
     contig: &str,
     pos: u64,
     alt_allele: &[u8],
@@ -538,91 +269,26 @@ pub fn assess(
     let mut rng = Rng::new(site_seed(contig, pos, alt_allele));
     let (distinct_fragments, fragment_p) = fragment_diversity_p(alt, pool, &mut rng);
     let (mean_end_distance, pool_end_distance, position_p) = position_p(alt, pool, &mut rng);
-    let counts = match amplicons.by_contig.get(contig) {
-        Some(list) => {
-            let mut table: Vec<(usize, usize)> = vec![(0, 0); list.len()];
-            for (group, is_alt) in [(alt, true), (pool, false)] {
-                for e in group {
-                    if let Some(i) = amplicons.unique(list, e.frag) {
-                        if is_alt {
-                            table[i].0 += 1;
-                        } else {
-                            table[i].1 += 1;
-                        }
-                    }
-                }
-            }
-            table
-                .into_iter()
-                .enumerate()
-                .filter(|(_, (a, o))| a + o > 0)
-                .map(|(i, (alt, other))| AmpCount {
-                    name: list[i].name.clone(),
-                    alt,
-                    other,
-                })
-                .collect()
-        }
-        None => Vec::new(),
-    };
-    let (amplicon_p, amplicon_flag) = amplicon_balance(&counts, cfg);
     Assessment {
         distinct_fragments,
         fragment_p,
         mean_end_distance,
         pool_end_distance,
         position_p,
-        amplicons: counts,
-        amplicon_p,
-        amplicon_flag,
     }
 }
 
 impl Assessment {
-    /// Artefact filters this evidence triggers under `cfg`.
-    pub fn filters(&self, cfg: &ArtifactConfig) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        if cfg.independence_filter && self.fragment_p < cfg.independence_alpha {
-            out.push("LOW_INDEPENDENT_SUPPORT");
-        }
-        if cfg.position_filter
-            && self.position_p < cfg.position_alpha
-            && self.mean_end_distance <= cfg.position_ratio * self.pool_end_distance
-        {
-            out.push("READ_POSITION_BIAS");
-        }
-        if cfg.amplicon_filter && self.amplicon_flag {
-            out.push("AMPLICON_BIAS");
-        }
-        out
-    }
-
     /// INFO text for the evidence.
-    pub fn info(&self, with_amplicons: bool) -> String {
-        let mut s = format!(
+    pub fn info(&self) -> String {
+        format!(
             "NFRAG={};FRAGP={:.4e};ENDD={:.2};ENDB={:.2};ENDP={:.4e}",
             self.distinct_fragments,
             self.fragment_p,
             self.mean_end_distance,
             self.pool_end_distance,
             self.position_p
-        );
-        if with_amplicons {
-            let table = if self.amplicons.is_empty() {
-                ".".to_owned()
-            } else {
-                self.amplicons
-                    .iter()
-                    .map(|c| format!("{}|{}|{}", c.name, c.alt, c.other))
-                    .collect::<Vec<_>>()
-                    .join("/")
-            };
-            s.push_str(&format!(";AMPCOUNT={table}"));
-            if let Some(p) = self.amplicon_p {
-                s.push_str(&format!(";AMPP={p:.4e}"));
-            }
-        }
-        s
+        )
     }
 }
 
@@ -633,14 +299,6 @@ pub const INFO_HEADER: &[(&str, &str, &str, &str)] = &[
     ("ENDD", "A", "Float", "Mean aligned-base distance of the alternate base from the nearer alignment end, capped at 75"),
     ("ENDB", "A", "Float", "Mean aligned-base distance from the nearer alignment end among the non-alternate molecules, capped at 75"),
     ("ENDP", "A", "Float", "One-sided probability that random non-alternate molecules lie as near the alignment ends as the alternate molecules do"),
-    ("AMPCOUNT", "A", "String", "Amplicons that alone explain some molecules, as name|alternate|other separated by slashes; molecules inside an overlap are not assigned"),
-    ("AMPP", "A", "Float", "Fisher p-value comparing the alternate fraction of the highest and lowest amplicon among those with enough assignable molecules"),
-];
-
-pub const FILTER_HEADER: &[(&str, &str)] = &[
-    ("LOW_INDEPENDENT_SUPPORT", "Alternate molecules share fragment coordinates more than random molecules at this site would"),
-    ("READ_POSITION_BIAS", "Alternate bases lie significantly nearer the alignment ends than other molecules' bases"),
-    ("AMPLICON_BIAS", "The alternate fraction differs strongly between amplicons that cover the site"),
 ];
 
 #[cfg(test)]
@@ -734,92 +392,5 @@ mod tests {
         let (mean, pool_mean, p) = position_p(&alt, &pool, &mut Rng::new(5));
         assert!(mean < 3.0 && pool_mean > 30.0);
         assert!(p < 0.001, "{p}");
-    }
-
-    #[test]
-    fn plain_intervals_and_primer_schemes_give_amplicons() {
-        let dir = std::env::temp_dir().join(format!("minorcall-amp-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let reference = HashMap::from([("c".to_owned(), vec![b'A'; 1000])]);
-        let scheme = dir.join("scheme.bed");
-        std::fs::write(
-            &scheme,
-            "c\t10\t30\tp_1_LEFT\tpool1\t+\nc\t290\t310\tp_1_RIGHT\tpool1\t-\nc\t200\t225\tp_2_LEFT\tpool2\t+\nc\t190\t210\tp_2_LEFT_alt1\tpool2\t+\nc\t480\t500\tp_2_RIGHT\tpool2\t-\n",
-        )
-        .unwrap();
-        let amplicons = Amplicons::read(&scheme, &reference).unwrap();
-        let list = &amplicons.by_contig["c"];
-        assert_eq!(
-            list.iter()
-                .map(|a| (a.start, a.end, a.name.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(10, 310, "p_1"), (190, 500, "p_2")]
-        );
-        let plain = dir.join("plain.bed");
-        std::fs::write(&plain, "c\t0\t300\ta\nc\t200\t500\n").unwrap();
-        assert_eq!(Amplicons::read(&plain, &reference).unwrap().len(), 2);
-        // A primer without a partner is ignored and counted.
-        let unpaired = dir.join("unpaired.bed");
-        std::fs::write(
-            &unpaired,
-            "c\t10\t30\tp_1_LEFT\tpool1\t+\nc\t290\t310\tp_1_RIGHT\tpool1\t-\nc\t400\t420\tq_9_RIGHT\tpool1\t-\n",
-        )
-        .unwrap();
-        let loaded = Amplicons::read(&unpaired, &reference).unwrap();
-        assert_eq!((loaded.len(), loaded.unpaired_primers), (1, 1));
-        let none = dir.join("none.bed");
-        std::fs::write(&none, "c\t10\t30\tp_1_LEFT\tpool1\t+\n").unwrap();
-        assert!(Amplicons::read(&none, &reference).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn only_fragments_outside_the_overlap_are_assigned() {
-        let amplicons = Amplicons::from_intervals("c", &[(0, 300), (200, 500)]);
-        let list = &amplicons.by_contig["c"];
-        assert_eq!(amplicons.unique(list, (0, 300)), Some(0));
-        assert_eq!(amplicons.unique(list, (220, 280)), None); // in the overlap
-        assert_eq!(amplicons.unique(list, (150, 290)), Some(0));
-        assert_eq!(amplicons.unique(list, (210, 480)), Some(1));
-        assert_eq!(amplicons.unique(list, (100, 400)), None); // spans both
-    }
-
-    #[test]
-    fn amplicon_balance_flags_one_sided_support_only() {
-        let cfg = ArtifactConfig {
-            amplicon_filter: true,
-            amplicons: Some(PathBuf::from("x")),
-            ..Default::default()
-        };
-        let table = |a1: usize, o1, a2, o2| {
-            vec![
-                AmpCount {
-                    name: "a".into(),
-                    alt: a1,
-                    other: o1,
-                },
-                AmpCount {
-                    name: "b".into(),
-                    alt: a2,
-                    other: o2,
-                },
-            ]
-        };
-        // Same fraction in both amplicons: a real variant.
-        assert!(!amplicon_balance(&table(10, 290, 9, 291), &cfg).1);
-        // All in one amplicon, none in the other.
-        assert!(amplicon_balance(&table(20, 280, 0, 300), &cfg).1);
-        // One amplicon only: no test, nothing penalised.
-        let single = vec![AmpCount {
-            name: "a".into(),
-            alt: 20,
-            other: 280,
-        }];
-        assert_eq!(amplicon_balance(&single, &cfg), (None, false));
-        // A variant most molecules of one amplicon carry is dropout in the
-        // other amplicon, not noise.
-        assert!(!amplicon_balance(&table(280, 20, 0, 300), &cfg).1);
-        // An amplicon with too few assignable molecules does not take part.
-        assert_eq!(amplicon_balance(&table(20, 280, 0, 5), &cfg), (None, false));
     }
 }

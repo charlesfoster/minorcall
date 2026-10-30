@@ -49,17 +49,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) type Reference = HashMap<String, Vec<u8>>;
 
-/// Where the base-alignment uncertainty term comes from.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AlignmentMode {
-    /// Compute extended htslib BAQ on each read and separate its added error
-    /// from the original base-call error. This differs from LoFreq's `lb` BAQ.
-    HtslibBaq,
-    /// Use `lb:Z` phred alignment qualities. Missing tags are computed by the
-    /// native pair-HMM unless automatic preparation is disabled.
-    LofreqLb,
-}
-
 /// Serialization format for variant output. VCF can also be streamed to stdout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OutputFormat {
@@ -131,7 +120,6 @@ pub struct CallerConfig {
     pub strand_alpha: f64,
     /// The pileup fails explicitly at this depth; it never silently downsamples.
     pub max_depth: usize,
-    pub alignment_mode: AlignmentMode,
     pub exclude_duplicates: bool,
     /// Number of independent indexed-BAM workers. Output order is deterministic.
     pub threads: usize,
@@ -151,24 +139,12 @@ pub struct CallerConfig {
     /// omitted from output when false.
     pub emit_filtered: bool,
     pub output_format: OutputFormat,
-    /// Estimate BI/BD tags with the internal empirical calibration before
-    /// indel calling. When false, supplied tags are required.
-    pub auto_indelqual: bool,
-    /// With `auto_indelqual`, replace BI/BD tags already on the reads (for
+    /// Replace BI/BD tags already on the reads (for
     /// example LoFreq Dindel qualities) rather than keeping them.
     pub recalibrate_indelqual: bool,
-    /// Compute missing lb and ai/ad alignment qualities internally using the
-    /// native pair-HMM. Existing valid tags are preserved.
-    pub auto_alnqual: bool,
     /// Highest Phred value automatic BI/BD calibration may assign. The
     /// empirical estimate is otherwise unbounded above.
     pub indel_calibration_max_phred: u8,
-    /// Learn substitution error rates from the sample and use them in place of
-    /// nominal base qualities.
-    pub snv_calibration: bool,
-    /// With `snv_calibration`, also model sequence context, cycle, strand and
-    /// site-to-site variation (see the `error_model` module).
-    pub context_model: bool,
     /// Rescue indels the error test rejects when their reads also carry the
     /// alleles of nearby confident SNVs (variants on the same haplotype).
     pub linkage_rescue: bool,
@@ -178,7 +154,7 @@ pub struct CallerConfig {
     pub min_af_indel: f64,
     /// Name of the `--profile` that supplied the floors, for the header and audit.
     pub profile: Option<&'static str>,
-    /// Strand test, independent-support, read-position and amplicon evidence.
+    /// Strand test settings.
     pub artifact: artifact::ArtifactConfig,
 }
 
@@ -192,7 +168,6 @@ impl Default for CallerConfig {
             alpha: 0.05,
             strand_alpha: 0.001,
             max_depth: 1_000_000,
-            alignment_mode: AlignmentMode::HtslibBaq,
             exclude_duplicates: true,
             threads: 1,
             chunk_size: 2_000,
@@ -203,12 +178,8 @@ impl Default for CallerConfig {
             long_indels: LongIndelPolicy::Label,
             emit_filtered: false,
             output_format: OutputFormat::Vcf,
-            auto_indelqual: true,
             recalibrate_indelqual: true,
-            auto_alnqual: true,
             indel_calibration_max_phred: calibration::CalibrationConfig::default().max_phred,
-            snv_calibration: true,
-            context_model: true,
             linkage_rescue: true,
             min_af: 0.0,
             min_af_indel: 0.0,
@@ -290,8 +261,6 @@ pub struct CallSummary {
     pub artifact_sole_filter: BTreeMap<String, u64>,
     /// Alleles whose artefact evidence was computed (statistically significant).
     pub artifact_assessed_alleles: u64,
-    pub amplicons_loaded: u64,
-    pub amplicon_unpaired_primers: u64,
     pub snv_calibration: Option<snv_model::SnvCalibrationSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snv_context_model: Option<ContextSummary>,
@@ -425,22 +394,17 @@ struct CachedAlignment {
 
 impl CachedAlignment {
     /// Alignment error at read offset `qpos`, `None` if it is missing.
-    fn error_at(&self, qpos: usize, mode: AlignmentMode) -> Option<f64> {
+    fn error_at(&self, qpos: usize) -> Option<f64> {
         let code = *self.errors.get(qpos)?;
         if code == NO_ALIGNMENT_ERROR {
             return None;
         }
-        Some(match mode {
-            AlignmentMode::LofreqLb => phred_error(code as u8),
-            AlignmentMode::HtslibBaq => {
-                let pb = phred_error((code >> 8) as u8);
-                let pj = phred_error(code as u8);
-                if pb >= 1.0 {
-                    0.0
-                } else {
-                    ((pj - pb) / (1.0 - pb)).clamp(0.0, 1.0)
-                }
-            }
+        let pb = phred_error((code >> 8) as u8);
+        let pj = phred_error(code as u8);
+        Some(if pb >= 1.0 {
+            0.0
+        } else {
+            ((pj - pb) / (1.0 - pb)).clamp(0.0, 1.0)
         })
     }
 }
@@ -471,13 +435,12 @@ impl AlignmentCache {
         r: &Record,
         reference: &CString,
         reference_len: usize,
-        mode: AlignmentMode,
     ) -> Result<&CachedAlignment> {
         let key = read_key(&mut self.scratch, r);
         match self.by_read.entry(key) {
             hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             hash_map::Entry::Vacant(slot) => {
-                let errors = alignment_errors(r, reference, reference_len, mode)?;
+                let errors = alignment_errors(r, reference, reference_len)?;
                 let end = r.cigar().end_pos().max(r.pos()) as u64;
                 let next_id = self.molecules.len() as u32;
                 let molecule = *self
@@ -500,80 +463,53 @@ fn alignment_errors(
     r: &Record,
     reference: &CString,
     reference_len: usize,
-    mode: AlignmentMode,
 ) -> Result<Box<[u16]>> {
     let missing = || Ok(vec![NO_ALIGNMENT_ERROR; r.seq_len()].into_boxed_slice());
-    match mode {
-        AlignmentMode::LofreqLb => {
-            let Aux::String(s) = (match r.aux(b"lb") {
-                Ok(x) => x,
-                Err(_) => return missing(),
-            }) else {
-                return missing();
-            };
-            let bytes = s.as_bytes();
-            if bytes.len() != r.seq_len() {
-                return missing();
-            }
-            Ok(bytes
-                .iter()
-                .map(|&b| {
-                    if !(33..=126).contains(&b) {
-                        NO_ALIGNMENT_ERROR
-                    } else {
-                        (b - 33) as u16
-                    }
-                })
-                .collect())
+        // Clipped bases beyond the contig ends cannot be aligned and would
+        // zero the quality of the whole read, so leave them out.
+        let trimmed = alignment_quality::trim_overhang(r, reference_len);
+        let (mut copy, lead, trail) = match trimmed {
+            Some(x) => x,
+            None => (r.clone(), 0, 0),
+        };
+        // htslib computes extended BAQ on a private record clone. BQ stores
+        // the offset between original BQ and adjusted BAQ (ASCII +64).
+        let rc = unsafe {
+            rust_htslib::htslib::sam_prob_realn(
+                copy.inner_mut() as *mut _,
+                reference.as_ptr(),
+                reference_len as i64,
+                2,
+            )
+        };
+        if rc != 0 && rc != -3 {
+            return missing();
         }
-        AlignmentMode::HtslibBaq => {
-            // Clipped bases beyond the contig ends cannot be aligned and would
-            // zero the quality of the whole read, so leave them out.
-            let trimmed = alignment_quality::trim_overhang(r, reference_len);
-            let (mut copy, lead, trail) = match trimmed {
-                Some(x) => x,
-                None => (r.clone(), 0, 0),
-            };
-            // htslib computes extended BAQ on a private record clone. BQ stores
-            // the offset between original BQ and adjusted BAQ (ASCII +64).
-            let rc = unsafe {
-                rust_htslib::htslib::sam_prob_realn(
-                    copy.inner_mut() as *mut _,
-                    reference.as_ptr(),
-                    reference_len as i64,
-                    2,
-                )
-            };
-            if rc != 0 && rc != -3 {
-                return missing();
-            }
-            let Aux::String(s) = (match copy.aux(b"BQ") {
-                Ok(x) => x,
-                Err(_) => return missing(),
-            }) else {
-                return missing();
-            };
-            let offsets = s.as_bytes();
-            let qualities = copy.qual();
-            if offsets.len() != copy.seq_len() || qualities.len() != copy.seq_len() {
-                return missing();
-            }
-            let mut codes = Vec::with_capacity(r.seq_len());
-            let original = r.qual();
-            let unaltered = |i: usize| (original[i] as u16) << 8 | original[i] as u16;
-            codes.extend((0..lead).map(unaltered));
-            codes.extend(offsets.iter().zip(qualities).map(|(&offset, &raw_q)| {
-                if raw_q == 255 || offset < 64 {
-                    return NO_ALIGNMENT_ERROR;
-                }
-                let adjusted = raw_q.saturating_sub(offset - 64);
-                (raw_q as u16) << 8 | adjusted as u16
-            }));
-            let tail = lead + offsets.len();
-            codes.extend((0..trail).map(|i| unaltered(tail + i)));
-            Ok(codes.into_boxed_slice())
+        let Aux::String(s) = (match copy.aux(b"BQ") {
+            Ok(x) => x,
+            Err(_) => return missing(),
+        }) else {
+            return missing();
+        };
+        let offsets = s.as_bytes();
+        let qualities = copy.qual();
+        if offsets.len() != copy.seq_len() || qualities.len() != copy.seq_len() {
+            return missing();
         }
-    }
+        let mut codes = Vec::with_capacity(r.seq_len());
+        let original = r.qual();
+        let unaltered = |i: usize| (original[i] as u16) << 8 | original[i] as u16;
+        codes.extend((0..lead).map(unaltered));
+        codes.extend(offsets.iter().zip(qualities).map(|(&offset, &raw_q)| {
+            if raw_q == 255 || offset < 64 {
+                return NO_ALIGNMENT_ERROR;
+            }
+            let adjusted = raw_q.saturating_sub(offset - 64);
+            (raw_q as u16) << 8 | adjusted as u16
+        }));
+        let tail = lead + offsets.len();
+        codes.extend((0..trail).map(|i| unaltered(tail + i)));
+        Ok(codes.into_boxed_slice())
 }
 
 #[derive(Default)]
@@ -744,14 +680,6 @@ fn write_header(
 ) -> Result<()> {
     writeln!(out, "##fileformat=VCFv4.5")?;
     writeln!(out, "##source=minorcall-{}", env!("CARGO_PKG_VERSION"))?;
-    writeln!(
-        out,
-        "##minorcall_alignment_mode={}",
-        match cfg.alignment_mode {
-            AlignmentMode::HtslibBaq => "htslib_extended_BAQ",
-            AlignmentMode::LofreqLb => "lofreq_lb",
-        }
-    )?;
     writeln!(out, "##minorcall_bonferroni_tests={ntests}")?;
     writeln!(
         out,
@@ -789,28 +717,6 @@ fn write_header(
     )?;
     if cfg.artifact.strand_test != artifact::StrandTest::Fisher {
         writeln!(out, "##minorcall_sor_max={}", cfg.artifact.sor_max)?;
-    }
-    let art = &cfg.artifact;
-    if art.independence_filter {
-        writeln!(
-            out,
-            "##minorcall_independence_alpha={}",
-            art.independence_alpha
-        )?;
-    }
-    if art.position_filter {
-        writeln!(out, "##minorcall_position_alpha={}", art.position_alpha)?;
-        writeln!(out, "##minorcall_position_ratio={}", art.position_ratio)?;
-    }
-    if art.amplicon_filter {
-        writeln!(out, "##minorcall_amplicon_alpha={}", art.amplicon_alpha)?;
-        writeln!(out, "##minorcall_amplicon_ratio={}", art.amplicon_ratio)?;
-        writeln!(
-            out,
-            "##minorcall_amplicon_min_molecules={}",
-            art.amplicon_min_molecules
-        )?;
-        writeln!(out, "##minorcall_amplicon_max_af={}", art.amplicon_max_af)?;
     }
     writeln!(
         out,
@@ -973,7 +879,7 @@ fn write_header(
         ("NO_ALIGNMENT_QUALITY", "Supported only by events beyond the ai/ad limit, scored from CIGAR, BI/BD and MAPQ without alignment quality"),
         ("ALIGNMENT_AMBIGUITY", "Equivalent normalized indel appears at multiple raw alignment anchors"),
     ];
-    for (id, description) in filters.iter().chain(artifact::FILTER_HEADER) {
+    for (id, description) in filters.iter() {
         writeln!(out, "##FILTER=<ID={id},Description=\"{description}\">")?;
     }
     writeln!(
@@ -1198,18 +1104,7 @@ pub fn call_to_vcf_with_progress(
         .transpose()?
         .unwrap_or_default();
     cfg.artifact.validate()?;
-    let amplicons = cfg
-        .artifact
-        .amplicons
-        .as_deref()
-        .map(|p| artifact::Amplicons::read(p, &reference))
-        .transpose()?
-        .unwrap_or_default();
-    let mut summary = CallSummary {
-        amplicons_loaded: amplicons.len() as u64,
-        amplicon_unpaired_primers: amplicons.unpaired_primers as u64,
-        ..Default::default()
-    };
+    let mut summary = CallSummary::default();
     for id in &order {
         for (pos, &base) in reference[id].iter().enumerate() {
             let pos = pos as u64;
@@ -1241,16 +1136,14 @@ pub fn call_to_vcf_with_progress(
         fast_compression: true,
     };
     let need_indel_quality = cfg.call_indels
-        && cfg.auto_indelqual
         && (cfg.recalibrate_indelqual
             || missing_indel_tags(bam_path, cfg.min_mapq, cfg.exclude_duplicates, &scan_io)?);
     // BI/BD tags do not affect which alignment tags are missing, so this can be
     // decided on the input even when BI/BD are about to be added.
-    let need_alignment_quality = cfg.auto_alnqual
-        && (cfg.call_indels || cfg.alignment_mode == AlignmentMode::LofreqLb)
+    let need_alignment_quality = cfg.call_indels
         && alignment_prep::bam_has_missing_tags_with(
             bam_path,
-            cfg.alignment_mode == AlignmentMode::LofreqLb,
+            false,
             cfg.max_aligned_event,
             &scan_io,
         )?;
@@ -1258,13 +1151,13 @@ pub fn call_to_vcf_with_progress(
         min_mapq: cfg.min_mapq,
         max_depth: cfg.max_depth as u32,
         max_phred: cfg.indel_calibration_max_phred,
-        context: cfg.context_model,
+        context: true,
         overwrite: cfg.recalibrate_indelqual,
         ..Default::default()
     };
     let prep_config = alignment_prep::AlignmentPrepConfig {
         redo: false,
-        include_lb: cfg.alignment_mode == AlignmentMode::LofreqLb,
+        include_lb: false,
         max_event: cfg.max_aligned_event,
     };
     if need_indel_quality {
@@ -1411,25 +1304,13 @@ pub fn call_to_vcf_with_progress(
             });
         }
     }
-    let snv_model = if cfg.snv_calibration {
-        if let Some(report) = progress {
-            report(ProgressEvent::stage(Stage::CalibratingBaseQualities));
-        }
-        if cfg.context_model {
-            let (model, calibration, context) =
-                error_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg)?;
-            summary.snv_calibration = Some(calibration);
-            summary.snv_context_model = Some(context);
-            model
-        } else {
-            let (model, calibration) =
-                snv_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg)?;
-            summary.snv_calibration = Some(calibration);
-            ErrorModel::Simple(model)
-        }
-    } else {
-        ErrorModel::Simple(SnvErrorModel::nominal())
-    };
+    if let Some(report) = progress {
+        report(ProgressEvent::stage(Stage::CalibratingBaseQualities));
+    }
+    let (snv_model, calibration, context) =
+        error_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg)?;
+    summary.snv_calibration = Some(calibration);
+    summary.snv_context_model = Some(context);
     let indel_dispersion = summary
         .auto_indel_calibration
         .as_ref()
@@ -1448,7 +1329,6 @@ pub fn call_to_vcf_with_progress(
             let chunks = &chunks;
             let targets = targets.as_ref();
             let primers = &primers;
-            let amplicons = &amplicons;
             let snv_model = &snv_model;
             scope.spawn(move || {
                 let mut reader = match bam::IndexedReader::from_path(bam_path) {
@@ -1468,7 +1348,6 @@ pub fn call_to_vcf_with_progress(
                         chunks[index],
                         targets,
                         primers,
-                        amplicons,
                         cfg,
                         ntests,
                         snv_model,
@@ -1531,12 +1410,6 @@ pub fn call_to_vcf_with_progress(
     }
     let validation = (|| -> Result<()> {
         out.flush()?;
-        if cfg.alignment_mode == AlignmentMode::LofreqLb
-            && summary.usable_observations == 0
-            && summary.missing_alignment_qualities > 0
-        {
-            bail!("no usable lb alignment qualities found; native generation failed or was disabled; use --alignment-mode htslib");
-        }
         if cfg.call_indels
             && summary.indel_usable_observations == 0
             && summary.missing_indel_qualities > 0
@@ -1611,7 +1484,6 @@ fn process_chunk(
     chunk: Chunk<'_>,
     targets: Option<&Intervals>,
     primers: &Intervals,
-    amplicons: &artifact::Amplicons,
     cfg: &CallerConfig,
     ntests: u64,
     snv_model: &ErrorModel,
@@ -1660,7 +1532,6 @@ fn process_chunk(
                 chunk,
                 targets,
                 primers,
-                amplicons,
                 cfg,
                 ntests,
                 indel_dispersion,
@@ -1723,8 +1594,8 @@ fn process_chunk(
                 summary.skipped_quality_observations += 1;
                 continue;
             }
-            let alignment = cache.get(&rec, &reference_c, seq.len(), cfg.alignment_mode)?;
-            let Some(alignment_error) = alignment.error_at(qpos, cfg.alignment_mode) else {
+            let alignment = cache.get(&rec, &reference_c, seq.len())?;
+            let Some(alignment_error) = alignment.error_at(qpos) else {
                 summary.missing_alignment_qualities += 1;
                 summary.skipped_quality_observations += 1;
                 continue;
@@ -1821,17 +1692,14 @@ fn process_chunk(
                     .map(|o| &o.evidence)
                     .collect();
                 let assessment = artifact::assess(
-                    &cfg.artifact,
-                    amplicons,
                     id,
                     pos,
                     &[alt],
                     &alt_evidence,
                     &pool,
                 );
-                filters.extend(assessment.filters(&cfg.artifact));
                 artifact_info.push(';');
-                artifact_info.push_str(&assessment.info(!amplicons.is_empty()));
+                artifact_info.push_str(&assessment.info());
                 summary.artifact_assessed_alleles += 1;
             }
             summary
@@ -2175,10 +2043,7 @@ fn is_significant(filters: &[&str]) -> bool {
 /// Count artefact-filter hits, and those where it is the allele's only filter.
 fn tally_artifact_filters(summary: &mut CallSummary, filters: &[&'static str]) {
     for &f in filters {
-        if matches!(
-            f,
-            "STRAND_BIAS" | "LOW_INDEPENDENT_SUPPORT" | "READ_POSITION_BIAS" | "AMPLICON_BIAS"
-        ) {
+        if f == "STRAND_BIAS" {
             *summary.artifact_filtered.entry(f.to_owned()).or_default() += 1;
             if filters.len() == 1 {
                 *summary
@@ -2507,7 +2372,6 @@ fn process_indel_site(
     chunk: Chunk<'_>,
     targets: Option<&Intervals>,
     primers: &Intervals,
-    amplicons: &artifact::Amplicons,
     cfg: &CallerConfig,
     snv_tests: u64,
     dispersion: calibration::IndelDispersion,
@@ -2871,17 +2735,14 @@ fn process_indel_site(
                 .map(|o| &o.evidence)
                 .collect();
             let assessment = artifact::assess(
-                &cfg.artifact,
-                amplicons,
                 chunk.id,
                 output_pos0,
                 &vcf.alternate,
                 &alt_evidence,
                 &pool,
             );
-            filters.extend(assessment.filters(&cfg.artifact));
             artifact_info.push(';');
-            artifact_info.push_str(&assessment.info(!amplicons.is_empty()));
+            artifact_info.push_str(&assessment.info());
             summary.artifact_assessed_alleles += 1;
         }
         let avg = |f: fn(&indel::Observation) -> f64| {
@@ -2960,13 +2821,13 @@ mod caller_tests {
         r.set_pos(0);
         let c_reference = CString::new(&reference[..]).unwrap();
         let errors =
-            alignment_errors(&r, &c_reference, reference.len(), AlignmentMode::HtslibBaq).unwrap();
+            alignment_errors(&r, &c_reference, reference.len()).unwrap();
         let cache = CachedAlignment {
             errors,
             molecule: 0,
         };
         for qpos in 0..sequence.len() {
-            let e = cache.error_at(qpos, AlignmentMode::HtslibBaq).unwrap();
+            let e = cache.error_at(qpos).unwrap();
             assert!(e < 0.01, "alignment error {e} at read offset {qpos}");
         }
     }

@@ -7,7 +7,7 @@ use minorcall::noise_floor;
 use minorcall::profile::{self, Profile};
 use minorcall::report::{self, Report, Style};
 use minorcall::{
-    call_to_vcf_with_progress, AlignmentMode, CallerConfig, LongIndelPolicy, OutputFormat,
+    call_to_vcf_with_progress, CallerConfig, LongIndelPolicy, OutputFormat,
     ProgressEvent, Stage,
 };
 use std::fs::File;
@@ -15,23 +15,6 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-
-#[derive(Clone, ValueEnum)]
-enum BaqArg {
-    Htslib,
-    LofreqLb,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum SnvModelArg {
-    /// Nominal base qualities as error rates.
-    Nominal,
-    /// Error rate per (quality, reference base, ALT) learned from the sample.
-    Calibrated,
-    /// Calibrated, plus sequence context, cycle, strand and site-to-site
-    /// variation, cross-fitted over genome blocks.
-    Context,
-}
 
 #[derive(Clone, ValueEnum)]
 enum LongIndelArg {
@@ -73,16 +56,6 @@ enum StrandTestArg {
     Both,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum ArtifactFilterArg {
-    /// LOW_INDEPENDENT_SUPPORT: duplicate-like alternate molecules.
-    Independence,
-    /// READ_POSITION_BIAS: alternate bases concentrated at alignment ends.
-    ReadPosition,
-    /// AMPLICON_BIAS: alternate support from one of several amplicons (needs --amplicons).
-    Amplicon,
-}
-
 #[derive(Clone, ValueEnum)]
 enum OutputFormatArg {
     Vcf,
@@ -106,8 +79,10 @@ enum Command {
     /// Call SNVs and optional indels from one indexed BAM.
     Call(Box<CallArgs>),
     /// Estimate BI/BD indel qualities; does not create ai/ad alignment qualities.
+    #[command(hide = true)]
     CalibrateIndels(CalibrateArgs),
     /// Add native lb and ai/ad alignment qualities to a BAM.
+    #[command(hide = true)]
     Alnqual(AlnqualArgs),
     /// Keep alleles that PASS in several technical replicates of one sample.
     ///
@@ -134,10 +109,10 @@ enum Command {
 struct AnnotateArgs {
     /// VCF or VCF.GZ to annotate (BCF: convert with `bcftools view` first).
     vcf: PathBuf,
-    #[arg(long, required = true)]
+    #[arg(short, long, required = true)]
     reference: PathBuf,
     /// GFF3 with CDS features (NCBI or Ensembl style). Mature-peptide features name nsp-level changes.
-    #[arg(long, required = true)]
+    #[arg(short, long, required = true)]
     gff: PathBuf,
     /// Output VCF/VCF.GZ/BCF (by extension); '-' writes VCF to standard output.
     #[arg(short, long, default_value = "-")]
@@ -148,7 +123,7 @@ struct AnnotateArgs {
     /// BAM the VCF was called from. Adds, for each substitution, the residues the molecules
     /// actually show at its codon (columns obs_n and obs_residues), which gives the joint effect
     /// of alleles carried together.
-    #[arg(long)]
+    #[arg(short, long)]
     bam: Option<PathBuf>,
     /// With --bam: table of every observed codon and residue at the codons PASS substitutions touch.
     #[arg(long)]
@@ -181,10 +156,10 @@ struct AnnotateArgs {
 
 #[derive(Args)]
 struct HaplotypeArgs {
-    #[arg(long, required = true)]
+    #[arg(short, long, required = true)]
     reference: PathBuf,
     /// Coordinate-sorted, indexed BAM the VCF was called from.
-    #[arg(long, required = true)]
+    #[arg(short, long, required = true)]
     bam: PathBuf,
     /// VCF, VCF.GZ or BCF from `minorcall call`; PASS alleles are used.
     #[arg(long, required = true)]
@@ -241,298 +216,110 @@ struct ReplicatesArgs {
 
 #[derive(Args)]
 struct CallArgs {
-    #[arg(long, required = true, help_heading = "Input and output")]
+    /// Reference FASTA the BAM was aligned to.
+    #[arg(short, long, required = true, help_heading = "Input and output")]
     reference: Option<PathBuf>,
-    #[arg(long, required = true, help_heading = "Input and output")]
+    /// Coordinate-sorted, indexed BAM.
+    #[arg(short, long, required = true, help_heading = "Input and output")]
     bam: Option<PathBuf>,
-    /// Output VCF/VCF.GZ/BCF path; '-' streams to standard output.
-    #[arg(
-        long,
-        default_value = "-",
-        global = true,
-        help_heading = "Input and output"
-    )]
+    /// Output VCF/VCF.GZ/BCF path (format from the extension); '-' streams VCF to standard output.
+    #[arg(short, long, default_value = "-", help_heading = "Input and output")]
     output: PathBuf,
-    /// Output encoding. By default inferred from the output filename.
-    #[arg(long, value_enum, global = true, help_heading = "Input and output")]
+    /// Output encoding, when the extension is not enough.
+    #[arg(long, value_enum, help_heading = "Input and output")]
     output_format: Option<OutputFormatArg>,
     /// Audit JSON path; defaults to OUTPUT.audit.json for file output.
-    #[arg(long, global = true, help_heading = "Input and output")]
+    #[arg(long, help_heading = "Input and output")]
     audit: Option<PathBuf>,
-    #[arg(long, global = true, help_heading = "Targeting")]
-    targets: Option<PathBuf>,
-    #[arg(long, global = true, help_heading = "Targeting")]
-    primers: Option<PathBuf>,
-    #[arg(
-        long,
-        default_value = "SAMPLE",
-        global = true,
-        help_heading = "Input and output"
-    )]
+    /// Sample name in the VCF.
+    #[arg(short, long, default_value = "SAMPLE", help_heading = "Input and output")]
     sample: String,
-    #[arg(
-        long,
-        default_value_t = 20,
-        global = true,
-        help_heading = "Read and call filters"
-    )]
+    /// BED of regions to call; other positions are not examined.
+    #[arg(long, help_heading = "Targeting")]
+    targets: Option<PathBuf>,
+    /// BED of primer-binding positions to mask.
+    #[arg(long, help_heading = "Targeting")]
+    primers: Option<PathBuf>,
+    /// Minimum mapping quality.
+    #[arg(long, default_value_t = 20, help_heading = "Read and call filters")]
     min_mapq: u8,
-    #[arg(
-        long,
-        default_value_t = 10,
-        global = true,
-        help_heading = "Read and call filters"
-    )]
+    /// Minimum base quality.
+    #[arg(long, default_value_t = 10, help_heading = "Read and call filters")]
     min_baseq: u8,
-    #[arg(
-        long,
-        default_value_t = 10,
-        global = true,
-        help_heading = "Read and call filters"
-    )]
+    /// Minimum molecule depth at a site.
+    #[arg(long, default_value_t = 10, help_heading = "Read and call filters")]
     min_depth: usize,
-    #[arg(
-        long,
-        default_value_t = 2,
-        global = true,
-        help_heading = "Read and call filters"
-    )]
+    /// Minimum alternate molecules.
+    #[arg(long, default_value_t = 2, help_heading = "Read and call filters")]
     min_alt_count: usize,
-    #[arg(
-        long,
-        default_value_t = 0.05,
-        global = true,
-        help_heading = "Read and call filters"
-    )]
+    /// Family-wise significance level for the error test.
+    #[arg(long, default_value_t = 0.05, help_heading = "Read and call filters")]
     alpha: f64,
-    #[arg(
-        long,
-        default_value_t = 0.001,
-        global = true,
-        help_heading = "Read and call filters"
-    )]
-    strand_alpha: f64,
+    /// Include reads marked as duplicates.
+    #[arg(long, help_heading = "Read and call filters")]
+    include_duplicates: bool,
     /// Lowest allele fraction you care about, as a fraction (0.01 = 1%).
     /// Alleles below it are labelled LOW_AF and do not PASS; nothing else
     /// about the call changes. Default 0 (off). Overrides --profile.
-    #[arg(long, global = true, help_heading = "Calibration goals")]
+    #[arg(long, help_heading = "Calling goals")]
     min_af: Option<f64>,
     /// Allele-fraction floor for indels when it should differ from --min-af
     /// (indel false positives rise faster than SNV ones below 0.5%).
-    #[arg(long, global = true, help_heading = "Calibration goals")]
+    #[arg(long, help_heading = "Calling goals")]
     min_af_indel: Option<f64>,
-    /// Documented bundle of settings for a goal. It sets the allele-fraction
-    /// floors (surveillance 5%, within-host 1%, ultra-low 0.25% SNV / 0.5%
-    /// indel) and nothing else: the statistical model is the same. Explicit
-    /// flags override it. `ultra-low` calls from one sample include recurrent
-    /// site-specific artefacts (RT-PCR, polymerase, sequencing hotspots) that
-    /// look like real variants for every caller; use replicates or a control.
-    #[arg(long, value_enum, global = true, help_heading = "Calibration goals")]
+    /// Documented bundle of allele-fraction floors for a goal (surveillance
+    /// 5%, within-host 1%, ultra-low 0.25% SNV / 0.5% indel); the statistical
+    /// model is the same. Explicit flags override it. `ultra-low` calls from
+    /// one sample include recurrent site-specific artefacts that look like real
+    /// variants for every caller; use replicates or a control.
+    #[arg(long, value_enum, help_heading = "Calling goals")]
     profile: Option<ProfileArg>,
-    /// Strand filter: Fisher p-value below --strand-alpha, GATK SOR above
-    /// --sor-max, or both (default). Fisher alone flags small imbalances at
-    /// high depth, such as variants carried by nearly every molecule.
-    #[arg(
-        long,
-        value_enum,
-        default_value = "both",
-        global = true,
-        help_heading = "Artefact evidence"
-    )]
-    strand_test: StrandTestArg,
-    /// SOR above this is a large strand imbalance (--strand-test sor|both).
-    /// GATK's hard-filter value for SNVs is 3.
-    #[arg(
-        long,
-        default_value_t = 3.0,
-        global = true,
-        help_heading = "Artefact evidence"
-    )]
-    sor_max: f64,
-    /// Amplicon intervals or an ARTIC-style primer scheme (BED); reports
-    /// alternate support per amplicon.
-    #[arg(long, global = true, help_heading = "Artefact evidence")]
-    amplicons: Option<PathBuf>,
-    /// Artefact filters to apply, comma separated (off by default). Their
-    /// evidence is always reported in INFO. `independence` assumes sheared
-    /// libraries: amplicon libraries share fragment coordinates, and in an
-    /// influenza amplicon benchmark it removed about a third of true variants.
-    #[arg(
-        long,
-        value_enum,
-        value_delimiter = ',',
-        global = true,
-        help_heading = "Artefact evidence"
-    )]
-    artifact_filters: Vec<ArtifactFilterArg>,
-    #[arg(
-        long,
-        default_value_t = 0.001,
-        global = true,
-        help_heading = "Artefact evidence"
-    )]
-    independence_alpha: f64,
-    #[arg(
-        long,
-        default_value_t = 0.001,
-        global = true,
-        help_heading = "Artefact evidence"
-    )]
-    position_alpha: f64,
-    /// Alternate bases must lie at most this fraction of the other molecules'
-    /// mean distance from the alignment end to be filtered.
-    #[arg(
-        long,
-        default_value_t = 0.5,
-        global = true,
-        help_heading = "Artefact evidence"
-    )]
-    position_ratio: f64,
-    #[arg(
-        long,
-        default_value_t = 0.01,
-        global = true,
-        help_heading = "Artefact evidence"
-    )]
-    amplicon_alpha: f64,
-    /// The weakest amplicon's alternate fraction must be at most this
-    /// fraction of the strongest's to be filtered.
-    #[arg(
-        long,
-        default_value_t = 0.2,
-        global = true,
-        help_heading = "Artefact evidence"
-    )]
-    amplicon_ratio: f64,
-    /// Molecules only one amplicon can explain, needed before it takes part.
-    #[arg(
-        long,
-        default_value_t = 20,
-        global = true,
-        help_heading = "Artefact evidence"
-    )]
-    amplicon_min_molecules: usize,
-    /// An allele above this alternate fraction in the strongest amplicon is
-    /// treated as a variant the other amplicon lost, not filtered.
-    #[arg(
-        long,
-        default_value_t = 0.5,
-        global = true,
-        help_heading = "Artefact evidence"
-    )]
-    amplicon_max_af: f64,
-    #[arg(
-        long,
-        default_value_t = 1_000_000,
-        global = true,
-        help_heading = "Read and call filters"
-    )]
-    max_depth: usize,
-    /// Independent indexed-BAM workers. Output remains reference ordered.
-    #[arg(long, default_value_t = 1, global = true, help_heading = "Performance")]
-    threads: usize,
-    /// Reference positions per worker task.
-    #[arg(
-        long,
-        default_value_t = 2_000,
-        global = true,
-        help_heading = "Performance"
-    )]
-    chunk_size: usize,
-    #[arg(
-        long,
-        value_enum,
-        default_value = "htslib",
-        global = true,
-        help_heading = "Alignment and indels"
-    )]
-    alignment_mode: BaqArg,
-    #[arg(long, global = true, help_heading = "Alignment and indels")]
-    include_duplicates: bool,
-    /// Call short indels; missing BI/BD and ai/ad are prepared internally.
-    #[arg(long, global = true, help_heading = "Alignment and indels")]
+    /// Call short indels; missing BI/BD and ai/ad qualities are prepared internally.
+    #[arg(long, help_heading = "Indels")]
     call_indels: bool,
-    #[arg(
-        long,
-        default_value_t = 50,
-        global = true,
-        help_heading = "Alignment and indels"
-    )]
+    /// Longest indel called.
+    #[arg(long, default_value_t = 50, help_heading = "Indels")]
     max_indel_len: usize,
-    #[arg(
-        long,
-        default_value_t = 1_000,
-        global = true,
-        help_heading = "Alignment and indels"
-    )]
-    max_indel_shift: usize,
-    /// Longest indel scored for ai/ad; longer events follow --long-indels.
-    /// Defaults to the smaller of 50 and --max-indel-len. 16 reproduces LoFreq.
-    #[arg(long, global = true, help_heading = "Alignment and indels")]
-    max_aligned_event: Option<usize>,
-    /// Handling of indels longer than --max-aligned-event, which have no ai/ad.
-    #[arg(
-        long,
-        value_enum,
-        default_value = "label",
-        global = true,
-        help_heading = "Alignment and indels"
-    )]
-    long_indels: LongIndelArg,
-    /// Highest Phred value automatic BI/BD calibration may assign.
-    #[arg(
-        long,
-        default_value_t = 60,
-        global = true,
-        help_heading = "Alignment and indels"
-    )]
-    indel_calibration_max_phred: u8,
-    /// Use nominal base qualities as error rates instead of learning the
-    /// sample's own substitution error rates (same as `--snv-model nominal`).
-    #[arg(long, global = true, help_heading = "Alignment and indels")]
-    no_snv_calibration: bool,
-    /// Substitution error model. The default `context` model learns sequence
-    /// context, cycle, strand and site-to-site variation from the sample.
-    #[arg(
-        long,
-        value_enum,
-        default_value_t = SnvModelArg::Context,
-        global = true,
-        help_heading = "Alignment and indels"
-    )]
-    snv_model: SnvModelArg,
-    /// Use the simpler calibrated substitution model (error rate per quality,
-    /// reference base and ALT) and plain homopolymer-length indel calibration
-    /// instead of the context model, for comparison.
-    #[arg(
-        long,
-        global = true,
-        conflicts_with_all = ["snv_model", "no_snv_calibration"],
-        help_heading = "Advanced"
-    )]
-    disable_context_model: bool,
-    /// Do not rescue error-test failures of indels that travel with nearby confident SNVs.
-    #[arg(long, global = true, help_heading = "Advanced")]
-    disable_linkage_rescue: bool,
-    /// Require BI/BD tags and skip automatic calibration when they are absent.
-    #[arg(long, global = true, help_heading = "Alignment and indels")]
-    require_indelqual: bool,
-    /// Keep BI/BD tags already in the BAM (for example from `lofreq indelqual`)
-    /// instead of recalibrating them; reads without tags are still calibrated.
-    #[arg(long, global = true, help_heading = "Alignment and indels")]
+    /// Use the BI/BD indel qualities already in the BAM (for example from `lofreq indelqual`)
+    /// instead of recalibrating them. Advanced: supplied qualities are often
+    /// miscalibrated for this model; on test data they gave many more indel calls.
+    /// Reads without tags are still calibrated.
+    #[arg(long, help_heading = "Indels")]
     keep_indelqual: bool,
-    /// Require existing lb and ai/ad tags; skip native alignment preparation.
-    #[arg(long, global = true, help_heading = "Alignment and indels")]
-    require_alnqual: bool,
-    /// Emit filtered records in addition to PASS records.
-    #[arg(long, global = true, help_heading = "Output and reporting")]
+    /// Worker threads (output order is deterministic).
+    #[arg(short, long, default_value_t = 1, help_heading = "Performance and output")]
+    threads: usize,
+    /// Write filtered candidates as well as PASS records.
+    #[arg(long, help_heading = "Performance and output")]
     no_default_filter: bool,
     /// Print nothing to the terminal on success; errors are still reported.
-    #[arg(short, long, global = true, help_heading = "Output and reporting")]
+    #[arg(short, long, help_heading = "Performance and output")]
     quiet: bool,
     /// Plain terminal output without colour. Also honoured: NO_COLOR.
-    #[arg(long, global = true, help_heading = "Output and reporting")]
+    #[arg(long, help_heading = "Performance and output")]
     no_color: bool,
+
+    // Settings with defaults chosen from the validation work; hidden from --help.
+    #[arg(long, default_value_t = 0.001, hide = true)]
+    strand_alpha: f64,
+    #[arg(long, value_enum, default_value = "both", hide = true)]
+    strand_test: StrandTestArg,
+    #[arg(long, default_value_t = 3.0, hide = true)]
+    sor_max: f64,
+    #[arg(long, default_value_t = 1_000_000, hide = true)]
+    max_depth: usize,
+    #[arg(long, default_value_t = 2_000, hide = true)]
+    chunk_size: usize,
+    #[arg(long, default_value_t = 1_000, hide = true)]
+    max_indel_shift: usize,
+    #[arg(long, hide = true)]
+    max_aligned_event: Option<usize>,
+    #[arg(long, value_enum, default_value = "label", hide = true)]
+    long_indels: LongIndelArg,
+    #[arg(long, default_value_t = 60, hide = true)]
+    indel_calibration_max_phred: u8,
+    #[arg(long, hide = true)]
+    disable_linkage_rescue: bool,
 }
 
 #[derive(Args)]
@@ -564,11 +351,6 @@ struct CalibrateArgs {
     prior_observations: f64,
     #[arg(long, default_value_t = 60, help_heading = "Calibration parameters")]
     max_phred: u8,
-    /// Use plain homopolymer-length bins instead of also splitting by the base
-    /// after the anchor and cross-fitting over genome blocks, which is the
-    /// default and what `call` does with the context model.
-    #[arg(long, help_heading = "Advanced")]
-    disable_context_model: bool,
     /// Hide the completion summary.
     #[arg(short, long, help_heading = "Output and reporting")]
     quiet: bool,
@@ -727,7 +509,7 @@ fn run_calibration(args: CalibrateArgs) -> Result<()> {
         prior_error_rate: args.prior_error_rate,
         prior_observations: args.prior_observations,
         max_phred: args.max_phred,
-        context: !args.disable_context_model,
+        context: true,
         overwrite: false,
     };
     let audit_path = args
@@ -757,46 +539,20 @@ fn run_calibration(args: CalibrateArgs) -> Result<()> {
     Ok(())
 }
 
-/// Strand test and the artefact filters that are on, with their thresholds.
+/// Strand test settings.
 fn artifact_settings(a: &minorcall::artifact::ArtifactConfig) -> serde_json::Value {
-    let mut filters = serde_json::Map::new();
-    if a.independence_filter {
-        filters.insert(
-            "independence".into(),
-            serde_json::json!({"alpha": a.independence_alpha}),
-        );
-    }
-    if a.position_filter {
-        filters.insert(
-            "read_position".into(),
-            serde_json::json!({"alpha": a.position_alpha, "ratio": a.position_ratio}),
-        );
-    }
-    if a.amplicon_filter {
-        filters.insert(
-            "amplicon".into(),
-            serde_json::json!({"alpha": a.amplicon_alpha, "ratio": a.amplicon_ratio,
-                "min_molecules": a.amplicon_min_molecules, "max_af": a.amplicon_max_af}),
-        );
-    }
     serde_json::json!({
         "strand_test": a.strand_test.name(),
         "sor_max": a.sor_max,
-        "filters": filters,
-        "amplicons": a.amplicons,
     })
 }
 
 fn run_call(args: CallArgs) -> Result<()> {
-    if !args.quiet
-        && args
-            .artifact_filters
-            .contains(&ArtifactFilterArg::Independence)
-    {
+    if args.keep_indelqual && !args.quiet {
         eprintln!(
-            "warning: --artifact-filters independence assumes sheared libraries. Amplicon libraries \
-             share fragment coordinates, so true variants can be removed; check PASS counts with and \
-             without it."
+            "warning: --keep-indelqual uses the BI/BD qualities in the BAM as given. They were \
+             not calibrated against this sample, and on test data they gave many more indel \
+             calls than recalibration; check the indel PASS count with and without it."
         );
     }
     if let Some(value) = args.min_af {
@@ -840,10 +596,6 @@ fn run_call(args: CallArgs) -> Result<()> {
         alpha: args.alpha,
         strand_alpha: args.strand_alpha,
         max_depth: args.max_depth,
-        alignment_mode: match args.alignment_mode {
-            BaqArg::Htslib => AlignmentMode::HtslibBaq,
-            BaqArg::LofreqLb => AlignmentMode::LofreqLb,
-        },
         exclude_duplicates: !args.include_duplicates,
         threads: args.threads,
         chunk_size: args.chunk_size,
@@ -859,14 +611,8 @@ fn run_call(args: CallArgs) -> Result<()> {
             LongIndelArg::Label => LongIndelPolicy::Label,
             LongIndelArg::Pass => LongIndelPolicy::Pass,
         },
-        auto_indelqual: !args.require_indelqual,
         recalibrate_indelqual: !args.keep_indelqual,
-        auto_alnqual: !args.require_alnqual,
         indel_calibration_max_phred: args.indel_calibration_max_phred,
-        snv_calibration: !args.no_snv_calibration
-            && !matches!(args.snv_model, SnvModelArg::Nominal),
-        context_model: matches!(args.snv_model, SnvModelArg::Context)
-            && !args.disable_context_model,
         linkage_rescue: !args.disable_linkage_rescue,
         emit_filtered: args.no_default_filter,
         output_format,
@@ -880,21 +626,6 @@ fn run_call(args: CallArgs) -> Result<()> {
                 StrandTestArg::Both => StrandTest::Both,
             },
             sor_max: args.sor_max,
-            independence_filter: args
-                .artifact_filters
-                .contains(&ArtifactFilterArg::Independence),
-            independence_alpha: args.independence_alpha,
-            position_filter: args
-                .artifact_filters
-                .contains(&ArtifactFilterArg::ReadPosition),
-            position_alpha: args.position_alpha,
-            position_ratio: args.position_ratio,
-            amplicon_filter: args.artifact_filters.contains(&ArtifactFilterArg::Amplicon),
-            amplicon_alpha: args.amplicon_alpha,
-            amplicon_ratio: args.amplicon_ratio,
-            amplicon_min_molecules: args.amplicon_min_molecules,
-            amplicon_max_af: args.amplicon_max_af,
-            amplicons: args.amplicons.clone(),
         },
     };
 
@@ -996,17 +727,11 @@ fn run_call(args: CallArgs) -> Result<()> {
                     LongIndelPolicy::Label => "label",
                     LongIndelPolicy::Pass => "pass",
                 },
-                "auto_indelqual": cfg.auto_indelqual,
                 "linkage_rescue": cfg.linkage_rescue,
                 "recalibrate_indelqual": cfg.recalibrate_indelqual,
-                "auto_alnqual": cfg.auto_alnqual,
                 "emit_filtered": cfg.emit_filtered,
                 "min_af": cfg.min_af, "min_af_indel": cfg.min_af_indel,
                 "profile": cfg.profile,
-                "alignment_mode": match cfg.alignment_mode {
-                    AlignmentMode::HtslibBaq => "htslib_extended_BAQ",
-                    AlignmentMode::LofreqLb => "lofreq_lb"
-                },
                 "exclude_duplicates": cfg.exclude_duplicates,
                 "bonferroni_tests": summary.callable_reference_bases * 3,
                 "indel_bonferroni_tests": if cfg.call_indels { Some(summary.callable_reference_bases * 2) } else { None },

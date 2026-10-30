@@ -327,13 +327,6 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             m.dispersion
         ));
     }
-    if s.amplicons_loaded > 0 {
-        prepare.push(format!(
-            "{} {} loaded; alternate support is reported per amplicon (AMPCOUNT, AMPP)",
-            style.ok(),
-            plural(s.amplicons_loaded, "amplicon", "amplicons")
-        ));
-    }
     if prepare.is_empty()
         && report.call_indels
         && s.missing_indel_qualities == 0
@@ -442,18 +435,6 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
     let mut note = |glyph: String, headline: String, detail: Vec<String>| {
         notices.push((format!("{glyph} {headline}"), detail));
     };
-    if s.amplicon_unpaired_primers > 0 {
-        note(
-            style.warn(),
-            format!(
-                "{} in the amplicon scheme had no partner and were ignored",
-                plural(s.amplicon_unpaired_primers, "primer name", "primer names")
-            ),
-            vec![
-                "Each amplicon needs a forward and a reverse primer with the same name.".to_owned(),
-            ],
-        );
-    }
     if !s.artifact_filtered.is_empty() {
         let parts: Vec<String> = s
             .artifact_filtered
@@ -465,11 +446,11 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             .collect();
         note(
             style.info(),
-            format!("Artefact evidence filtered alleles: {}", parts.join(", ")),
+            format!("Strand filter removed alleles: {}", parts.join(", ")),
             vec![if report.emit_filtered {
-                "See SOR, NFRAG/FRAGP, ENDD/ENDP and AMPP in INFO.".to_owned()
+                "See SOR, SBP, SAF and SAR in INFO.".to_owned()
             } else {
-                "Not in the VCF unless --no-default-filter; see SOR, FRAGP, ENDP and AMPP in INFO."
+                "Not in the VCF unless --no-default-filter; see SOR, SBP, SAF and SAR in INFO."
                     .to_owned()
             }],
         );
@@ -866,24 +847,16 @@ mod tests {
     }
 
     #[test]
-    fn artefact_filters_and_amplicons_are_reported() {
+    fn strand_filtering_is_reported() {
         let mut s = summary();
         let output = PathBuf::from("out.vcf");
         let quiet = render(&report(&s, &output), &Style::plain());
-        assert!(!quiet.contains("Artefact"), "{quiet}");
-        assert!(!quiet.contains("amplicon"), "{quiet}");
-        s.amplicons_loaded = 29;
-        s.amplicon_unpaired_primers = 2;
+        assert!(!quiet.contains("Strand filter"), "{quiet}");
         s.artifact_filtered.insert("STRAND_BIAS".to_owned(), 5);
         s.artifact_sole_filter.insert("STRAND_BIAS".to_owned(), 3);
         let text = render(&report(&s, &output), &Style::plain());
-        assert!(text.contains("29 amplicons loaded"), "{text}");
         assert!(
-            text.contains("2 primer names in the amplicon scheme"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Artefact evidence filtered alleles: STRAND_BIAS 5 (3 only by it)"),
+            text.contains("Strand filter removed alleles: STRAND_BIAS 5 (3 only by it)"),
             "{text}"
         );
     }

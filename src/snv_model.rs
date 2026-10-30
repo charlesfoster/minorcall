@@ -11,12 +11,8 @@
 //! Residual true variants below the exclusion threshold only inflate the
 //! estimated rates, which errs towards fewer calls.
 
-use super::{is_acgt, phred_error, CallerConfig, Chunk, Intervals};
-use anyhow::{Context, Result};
-use rust_htslib::{bam, bam::Read};
+use super::phred_error;
 use serde::Serialize;
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Quality values above this share the last row.
 pub(crate) const MAX_Q: usize = 64;
@@ -118,121 +114,6 @@ pub struct SnvCalibrationSummary {
     pub quality_rows: Vec<QualityRow>,
 }
 
-fn train_chunk(
-    reader: &mut bam::IndexedReader,
-    chunk: &Chunk<'_>,
-    targets: Option<&Intervals>,
-    primers: &Intervals,
-    cfg: &CallerConfig,
-    counts: &mut Counts,
-) -> Result<()> {
-    reader
-        .fetch((chunk.tid, chunk.start as i64, chunk.end as i64))
-        .with_context(|| format!("fetching {}:{}-{}", chunk.id, chunk.start, chunk.end))?;
-    let mut pileups = reader.pileup();
-    pileups.set_max_depth(cfg.max_depth as u32);
-    let mut observed: Vec<(usize, usize)> = Vec::new();
-    for pileup in pileups {
-        let pileup = pileup.with_context(|| format!("reading pileup for {}", chunk.id))?;
-        let pos = pileup.pos() as u64;
-        if pos < chunk.start || pos >= chunk.end || pos as usize >= chunk.seq.len() {
-            continue;
-        }
-        let ref_base = chunk.seq[pos as usize];
-        if !is_acgt(ref_base)
-            || targets.is_some_and(|t| !t.contains(chunk.id, pos))
-            || primers.contains(chunk.id, pos)
-        {
-            continue;
-        }
-        observed.clear();
-        let mut per_base = [0usize; 4];
-        for aln in pileup.alignments() {
-            let Some(qpos) = aln.qpos() else { continue };
-            let rec = aln.record();
-            if rec.is_unmapped()
-                || rec.is_secondary()
-                || rec.is_supplementary()
-                || rec.is_quality_check_failed()
-                || (cfg.exclude_duplicates && rec.is_duplicate())
-                || rec.mapq() == 255
-                || rec.mapq() < cfg.min_mapq
-            {
-                continue;
-            }
-            let seq = rec.seq();
-            let (true, Some(&bq)) = (qpos < seq.len(), rec.qual().get(qpos)) else {
-                continue;
-            };
-            let base = seq[qpos].to_ascii_uppercase();
-            if !is_acgt(base) || bq == 255 || bq < cfg.min_baseq {
-                continue;
-            }
-            per_base[base_index(base)] += 1;
-            observed.push((bq as usize, base_index(base)));
-        }
-        if observed.len() < MIN_SITE_DEPTH {
-            continue;
-        }
-        let r = base_index(ref_base);
-        let strongest_alt = (0..4)
-            .filter(|&b| b != r)
-            .map(|b| per_base[b])
-            .max()
-            .unwrap_or(0);
-        if strongest_alt >= VARIANT_SITE_COUNT
-            && strongest_alt as f64 >= VARIANT_SITE_FRACTION * observed.len() as f64
-        {
-            counts.excluded_sites += 1;
-            continue;
-        }
-        counts.sites += 1;
-        for &(q, b) in &observed {
-            let q = q.min(MAX_Q);
-            counts.observations[q][r] += 1;
-            if b != r {
-                counts.errors[q][r][b] += 1;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Count mismatches at non-variant sites over every chunk, in parallel.
-fn count(
-    bam_path: &Path,
-    chunks: &[Chunk<'_>],
-    targets: Option<&Intervals>,
-    primers: &Intervals,
-    cfg: &CallerConfig,
-) -> Result<Counts> {
-    let next = AtomicUsize::new(0);
-    let workers = cfg.threads.min(chunks.len()).max(1);
-    std::thread::scope(|scope| -> Result<Counts> {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                let next = &next;
-                scope.spawn(move || -> Result<Counts> {
-                    let mut reader = bam::IndexedReader::from_path(bam_path)
-                        .context("opening BAM for SNV calibration")?;
-                    let mut counts = Counts::new();
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(chunk) = chunks.get(i) else { break };
-                        train_chunk(&mut reader, chunk, targets, primers, cfg, &mut counts)?;
-                    }
-                    Ok(counts)
-                })
-            })
-            .collect();
-        let mut total = Counts::new();
-        for handle in handles {
-            total.merge(&handle.join().expect("SNV calibration worker panicked")?);
-        }
-        Ok(total)
-    })
-}
-
 pub(crate) fn estimate(counts: &Counts) -> (SnvErrorModel, SnvCalibrationSummary) {
     let mut model = SnvErrorModel::nominal();
     let (mut observations, mut mismatches, mut expected) = (0u64, 0u64, 0f64);
@@ -293,17 +174,6 @@ pub(crate) fn estimate(counts: &Counts) -> (SnvErrorModel, SnvCalibrationSummary
 }
 
 /// Learn the sample's substitution error rates.
-pub(crate) fn train(
-    bam_path: &Path,
-    chunks: &[Chunk<'_>],
-    targets: Option<&Intervals>,
-    primers: &Intervals,
-    cfg: &CallerConfig,
-) -> Result<(SnvErrorModel, SnvCalibrationSummary)> {
-    let counts = count(bam_path, chunks, targets, primers, cfg)?;
-    Ok(estimate(&counts))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

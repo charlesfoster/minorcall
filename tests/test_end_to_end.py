@@ -1,18 +1,31 @@
 """Real indexed-BAM-to-VCF checks; requires samtools and bcftools."""
 
-import pathlib
 import json
 import math
+import pathlib
 import shutil
 import subprocess
 import tempfile
 import unittest
 
-from make_fixture import make, make_library
+from make_fixture import make, make_indels
 from validate_minorcall_vcf import validate
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def records(vcf):
+    return [line.split("\t") for line in vcf.read_text().splitlines() if not line.startswith("#")]
+
+
+def summary(vcf, without=()):
+    """Audit summary; `without` drops key prefixes (temporary work paths) at any depth."""
+    def strip(value):
+        if isinstance(value, dict):
+            return {k: strip(v) for k, v in value.items() if not k.startswith(tuple(without))}
+        return [strip(v) for v in value] if isinstance(value, list) else value
+    return strip(json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())["summary"])
 
 
 @unittest.skipUnless(shutil.which("samtools") and shutil.which("bcftools"),
@@ -23,230 +36,116 @@ class EndToEnd(unittest.TestCase):
         subprocess.run(["cargo", "build", "--quiet"], cwd=ROOT, check=True)
         cls.binary = ROOT / "target/debug/minorcall"
 
-    def call(self, directory, *extra):
-        vcf = directory / "calls.vcf"
-        command = [str(self.binary), "--reference", str(directory / "ref.fa"),
-                   "--bam", str(directory / "reads.bam"), "--output", str(vcf), *extra]
+    def call(self, directory, *extra, output="calls.vcf"):
+        vcf = directory / output
+        command = [str(self.binary), "call", "-r", str(directory / "ref.fa"),
+                   "-b", str(directory / "reads.bam"), "-o", str(vcf), "--quiet", *extra]
         proc = subprocess.run(command, capture_output=True, text=True)
-        return proc, vcf
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return vcf
 
-    def test_overlap_missing_quality_and_roundtrips(self):
+    def roundtrip(self, directory, vcf):
+        """vcf.gz and bcf conversions keep the records; bcftools norm accepts them."""
+        baseline = subprocess.check_output(["bcftools", "view", "-H", str(vcf)])
+        for fmt, suffix in [("z", "vcf.gz"), ("b", "bcf")]:
+            converted = directory / f"converted.{suffix}"
+            subprocess.run(["bcftools", "view", f"-O{fmt}", "-o", str(converted), str(vcf)], check=True)
+            self.assertEqual(baseline, subprocess.check_output(["bcftools", "view", "-H", str(converted)]))
+        subprocess.run(["bcftools", "norm", "-f", str(directory / "ref.fa"), "-c", "e", str(vcf),
+                        "-Ov", "-o", str(directory / "normalized.vcf")], check=True)
+
+    def test_snv_records_filters_audit_and_roundtrips(self):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)
             make(directory)
-            proc, vcf = self.call(directory, "--targets", str(directory / "targets.bed"),
-                                  "--primers", str(directory / "primer-mask.bed"),
-                                  "--no-default-filter")
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            vcf = self.call(directory, "--targets", str(directory / "targets.bed"),
+                            "--primers", str(directory / "primer-mask.bed"), "--no-default-filter")
             self.assertEqual(validate(vcf, directory / "ref.fa"), 2)
-            record = [line for line in vcf.read_text().splitlines() if not line.startswith("#")][0].split("\t")
-            self.assertEqual((record[0], record[1], record[3], record[4]), ("virus", "51", "G", "T"))
-            self.assertEqual(record[6], "PASS")
-            self.assertIn("DP=200;AD=188,12;OD=0;", record[7])
-            self.assertIn("SAF=6;SAR=6", record[7])
-            info = dict(kv.split("=", 1) for kv in record[7].split(";") if "=" in kv)
+            self.assertIn("##minorcall_min_af=0", vcf.read_text())
+            first, other = records(vcf)
+            self.assertEqual((first[0], first[1], first[3], first[4]), ("virus", "51", "G", "T"))
+            self.assertEqual(first[5:7], [".", "PASS"])
+            self.assertIn("DP=200;AD=188,12;OD=0;AF=0.06000000;", first[7])
+            self.assertIn("SAF=6;SAR=6", first[7])
+            info = dict(kv.split("=", 1) for kv in first[7].split(";") if "=" in kv)
             self.assertGreaterEqual(float(info["LPERR"]), -math.log10(float(info["PERR"])) - 1e-3)
-            self.assertEqual(record[5], ".")
-            other_record = [line for line in vcf.read_text().splitlines() if not line.startswith("#")][1].split("\t")
-            self.assertEqual(other_record[1], "186")
-            self.assertIn("LOW_DEPTH", other_record[6])
-            audit = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())
-            self.assertEqual(audit["summary"]["missing_base_qualities"], 80)
-            self.assertEqual(audit["summary"]["missing_mapping_qualities"], 80)
-            self.assertEqual(audit["summary"]["pass_alleles"], 1)
-            for fmt, suffix in [("z", "vcf.gz"), ("b", "bcf")]:
-                converted = directory / f"calls.{suffix}"
-                subprocess.run(["bcftools", "view", f"-O{fmt}", "-o", str(converted), str(vcf)], check=True)
-                initial = subprocess.check_output(["bcftools", "view", "-H", str(vcf)])
-                after = subprocess.check_output(["bcftools", "view", "-H", str(converted)])
-                self.assertEqual(initial, after)
-            subprocess.run(["bcftools", "norm", "-f", str(directory / "ref.fa"),
-                            "-c", "e", str(vcf), "-Ov", "-o", str(directory / "normalized.vcf")], check=True)
+            self.assertEqual(other[1], "186")
+            self.assertIn("LOW_DEPTH", other[6])
+            audit = summary(vcf)
+            self.assertEqual(audit["missing_base_qualities"], 80)
+            self.assertEqual(audit["missing_mapping_qualities"], 80)
+            self.assertEqual(audit["pass_alleles"], 1)
+            self.roundtrip(directory, vcf)
 
-    def test_multiallelic_and_strand_filter(self):
-        with tempfile.TemporaryDirectory() as name:
-            directory = pathlib.Path(name)
-            make(directory, depth=200, alt_reads=20, second_alt_reads=12,
-                 alt_one_strand=True, include_edges=False)
-            proc, vcf = self.call(directory, "--no-default-filter")
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(validate(vcf, directory / "ref.fa"), 2)
-            records = [line.split("\t") for line in vcf.read_text().splitlines() if not line.startswith("#")]
-            self.assertEqual({r[4] for r in records}, {"A", "T"})
-            self.assertTrue(all("STRAND_BIAS" in r[6] for r in records))
-            self.assertEqual({r[7].split(";OD=")[0] for r in records}, {"DP=200;AD=168,12", "DP=200;AD=168,20"})
-
-    def test_depth_limit_and_primer_mask(self):
-        with tempfile.TemporaryDirectory() as name:
-            directory = pathlib.Path(name)
-            make(directory, include_edges=False)
-            proc, _ = self.call(directory, "--max-depth", "100")
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("refusing possible truncation", proc.stderr)
-            (directory / "truth-mask.bed").write_text("virus\t50\t51\n")
-            proc, vcf = self.call(directory, "--primers", str(directory / "truth-mask.bed"))
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(validate(vcf, directory / "ref.fa"), 0)
-            (directory / "left-target.bed").write_text("virus\t0\t50\n")
-            proc, vcf = self.call(directory, "--targets", str(directory / "left-target.bed"))
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(validate(vcf, directory / "ref.fa"), 0)
-            (directory / "site-target.bed").write_text("virus\t50\t51\n")
-            proc, vcf = self.call(directory, "--targets", str(directory / "site-target.bed"))
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(validate(vcf, directory / "ref.fa"), 1)
-
-    def test_missing_lofreq_alignment_qualities_abstain(self):
-        with tempfile.TemporaryDirectory() as name:
-            directory = pathlib.Path(name)
-            make(directory, include_edges=False)
-            proc, vcf = self.call(directory, "--alignment-mode", "lofreq-lb",
-                                  "--require-alnqual")
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("no usable lb alignment qualities", proc.stderr)
-            self.assertFalse(vcf.exists())
-
-    def test_parallel_chunks_match_single_worker(self):
-        with tempfile.TemporaryDirectory() as name:
-            directory = pathlib.Path(name)
-            make(directory, depth=200, alt_reads=12, include_edges=True)
-            proc, single = self.call(directory, "--threads", "1", "--chunk-size", "37")
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            single_text = single.read_text()
-            single_summary = json.loads(pathlib.Path(str(single) + ".audit.json").read_text())["summary"]
-            proc, parallel = self.call(directory, "--threads", "4", "--chunk-size", "37")
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(single_text, parallel.read_text())
-            parallel_summary = json.loads(pathlib.Path(str(parallel) + ".audit.json").read_text())["summary"]
-            self.assertEqual(single_summary, parallel_summary)
-
-    def test_indels_abstain_without_bi_bd(self):
-        with tempfile.TemporaryDirectory() as name:
-            directory = pathlib.Path(name)
-            make(directory, include_edges=True)
-            proc, vcf = self.call(directory, "--call-indels", "--require-indelqual")
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("no usable BI/BD", proc.stderr)
-            self.assertFalse(vcf.exists())
-
-    def test_default_pass_filter_and_native_output_formats(self):
-        with tempfile.TemporaryDirectory() as name:
-            directory = pathlib.Path(name)
-            make(directory)
-            proc, vcf = self.call(directory)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(validate(vcf, directory / "ref.fa"), 1)
-            self.assertIn("##minorcall_filter_policy=pass_only", vcf.read_text())
-            audit = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())
-            self.assertGreater(audit["summary"]["candidate_alleles"],
-                               audit["summary"]["pass_alleles"])
-            expected = subprocess.check_output(["bcftools", "view", "-H", str(vcf)])
+            # The default output keeps only PASS records, in every output format.
+            default = self.call(directory)
+            self.assertEqual(validate(default, directory / "ref.fa"), 1)
+            self.assertIn("##minorcall_filter_policy=pass_only", default.read_text())
+            expected = subprocess.check_output(["bcftools", "view", "-H", str(default)])
             for suffix in ["vcf.gz", "bcf"]:
-                output = directory / f"calls.{suffix}"
-                command = [str(self.binary), "call", "--reference", str(directory / "ref.fa"),
-                           "--bam", str(directory / "reads.bam"), "--output", str(output),
-                           "--quiet"]
-                result = subprocess.run(command, capture_output=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(expected,
-                                 subprocess.check_output(["bcftools", "view", "-H", str(output)]))
-                subprocess.run(["bcftools", "norm", "-f", str(directory / "ref.fa"),
-                                "-c", "e", str(output), "-Ov", "-o", str(directory / "norm.vcf")],
-                               check=True, capture_output=True)
-            for fmt in ["vcf", "vcf-gz", "bcf"]:
-                command = [str(self.binary), "call", "--reference", str(directory / "ref.fa"),
-                           "--bam", str(directory / "reads.bam"), "--output", "-",
-                           "--output-format", fmt, "--quiet"]
-                result = subprocess.run(command, cwd=directory, capture_output=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                stream = directory / f"stream.{fmt}"
-                stream.write_bytes(result.stdout)
-                self.assertEqual(expected,
-                                 subprocess.check_output(["bcftools", "view", "-H", str(stream)]))
-                self.assertFalse((directory / "minorcall.audit.json").exists())
-            result = subprocess.run(
-                [str(self.binary), "call", "--reference", str(directory / "ref.fa"),
-                 "--bam", str(directory / "reads.bam"), "--quiet"],
-                cwd=directory, capture_output=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(expected, subprocess.check_output(
-                ["bcftools", "view", "-H", "-"], input=result.stdout))
+                output = self.call(directory, output=f"calls.{suffix}")
+                self.assertEqual(expected, subprocess.check_output(["bcftools", "view", "-H", str(output)]))
 
-    def library_records(self, kind, *extra, alt_reads=15):
+    def test_multiallelic_and_default_strand_filter(self):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)
-            _, _, site, alt = make_library(directory, kind, alt_reads=alt_reads)
-            extra = [str(directory / "amplicons.bed") if x == "AMP" else x for x in extra]
-            proc, vcf = self.call(directory, "--no-default-filter", *extra)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            validate(vcf, directory / "ref.fa")
-            records = [line.split("\t") for line in vcf.read_text().splitlines()
-                       if not line.startswith("#")]
-            wanted = [r for r in records if r[1] == str(site) and r[4] == alt]
-            self.assertEqual(len(wanted), 1, records)
-            info = dict(item.split("=", 1) for item in wanted[0][7].split(";"))
-            return wanted[0][6], info
+            make(directory, alt_reads=20, second_alt_reads=12, alt_one_strand=True, include_edges=False)
+            vcf = self.call(directory, "--no-default-filter")
+            self.assertEqual(validate(vcf, directory / "ref.fa"), 2)
+            rows = records(vcf)
+            self.assertEqual({r[4] for r in rows}, {"A", "T"})
+            self.assertTrue(all("STRAND_BIAS" in r[6] for r in rows))
+            self.assertEqual({r[7].split(";OD=")[0] for r in rows}, {"DP=200;AD=168,12", "DP=200;AD=168,20"})
 
-    def test_clean_library_passes_every_artefact_filter(self):
-        everything = ("--artifact-filters", "independence,read-position,amplicon",
-                      "--strand-test", "both")
-        filt, info = self.library_records("clean", *everything, "--amplicons", "AMP")
-        self.assertEqual(filt, "PASS", info)
-
-    def test_artefact_evidence_is_reported_and_filters_are_opt_in(self):
-        for kind, flag, evidence in [
-            ("edge", "read-position", "READ_POSITION_BIAS"),
-            ("duplicate", "independence", "LOW_INDEPENDENT_SUPPORT"),
-        ]:
-            filt, info = self.library_records(kind)
-            self.assertEqual(filt, "PASS", (kind, info))
-            filt, info = self.library_records(kind, "--artifact-filters", flag)
-            self.assertEqual(filt, evidence, (kind, info))
-        _, info = self.library_records("edge")
-        self.assertLess(float(info["ENDD"]), 0.3 * float(info["ENDB"]))
-        self.assertLess(float(info["ENDP"]), 0.001)
-        _, info = self.library_records("duplicate")
-        self.assertEqual(info["NFRAG"], "1")
-        self.assertLess(float(info["FRAGP"]), 0.001)
-
-    def test_amplicon_balance_flags_single_amplicon_support_only(self):
+    def test_threads_give_identical_output(self):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)
-            _, _, site, alt = make_library(directory, "one_amplicon")
-            for bed, expected in [("amplicons.bed", "AMPLICON_BIAS"), ("single.bed", "PASS")]:
-                proc, vcf = self.call(directory, "--no-default-filter", "--amplicons",
-                                      str(directory / bed), "--artifact-filters", "amplicon")
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                validate(vcf, directory / "ref.fa")
-                record = [line.split("\t") for line in vcf.read_text().splitlines()
-                          if not line.startswith("#")]
-                record = [r for r in record if r[1] == str(site) and r[4] == alt][0]
-                self.assertEqual(record[6], expected, record[7])
-                if bed == "single.bed":
-                    self.assertNotIn("AMPP=", record[7])   # one amplicon: nothing to compare
-                else:
-                    self.assertIn("AMPCOUNT=A|15|", record[7])
-            audit = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())
-            self.assertEqual(audit["summary"]["amplicons_loaded"], 1)
+            make_indels(directory)
+            args = ["--call-indels", "--min-alt-count", "3", "--chunk-size", "37"]
+            single = self.call(directory, "--threads", "1", *args, output="single.vcf")
+            parallel = self.call(directory, "--threads", "4", *args, output="parallel.vcf")
+            self.assertEqual(single.read_text(), parallel.read_text())
+            self.assertEqual(summary(single, ['output_']), summary(parallel, ['output_']))
 
     def test_strand_test_modes(self):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)
-            make(directory, depth=200, alt_reads=20, alt_one_strand=True, include_edges=False)
+            make(directory, alt_reads=20, alt_one_strand=True, include_edges=False)
             outcomes = {}
-            for mode, extra in [("fisher", []), ("sor", []), ("both", []),
-                                ("both", ["--sor-max", "50"])]:
-                proc, vcf = self.call(directory, "--no-default-filter", "--strand-test", mode, *extra)
-                self.assertEqual(proc.returncode, 0, proc.stderr)
+            for mode, extra in [("fisher", []), ("sor", []), ("both", []), ("both", ["--sor-max", "50"])]:
+                vcf = self.call(directory, "--no-default-filter", "--strand-test", mode, *extra)
                 validate(vcf, directory / "ref.fa")
-                record = [line.split("\t") for line in vcf.read_text().splitlines()
-                          if not line.startswith("#")][0]
-                outcomes[(mode, tuple(extra))] = record[6]
+                outcomes[(mode, tuple(extra))] = records(vcf)[0][6]
             self.assertEqual(outcomes[("fisher", ())], "STRAND_BIAS")
             self.assertEqual(outcomes[("sor", ())], "STRAND_BIAS")
             self.assertEqual(outcomes[("both", ())], "STRAND_BIAS")
             self.assertEqual(outcomes[("both", ("--sor-max", "50"))], "PASS")
+
+    def test_indels_insertions_deletion_repeat_and_multiallelic(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            fasta, _, reference = make_indels(directory)
+            vcf = self.call(directory, "--call-indels", "--min-alt-count", "3", "--no-default-filter")
+            rows = records(vcf)
+            self.assertEqual(validate(vcf, fasta), len(rows))
+            raw = vcf.read_text()
+            for bad in [raw.replace("VARIANT_TYPE=INS", "VARIANT_TYPE=DEL", 1),
+                        raw.replace("RAWPOS=20", "RAWPOS=1", 1),
+                        raw.replace("MIQ=", "UNDECLARED=", 1),
+                        raw.replace("\tPASS\t", "\t.\t", 1)]:
+                invalid = directory / "invalid.vcf"
+                invalid.write_text(bad)
+                with self.assertRaises((ValueError, KeyError)):
+                    validate(invalid, fasta)
+            alleles = {(row[0], int(row[1]), row[3], row[4]) for row in rows}
+            self.assertTrue(any(len(alt) > len(ref) and "C" in alt for _, _, ref, alt in alleles), alleles)
+            self.assertTrue(any(len(ref) > len(alt) for _, _, ref, alt in alleles), alleles)
+            # Both inserted sequences at the multiallelic site occur.
+            inserted = {alt[1:] for _, _, ref, alt in alleles if len(alt) > len(ref)}
+            self.assertTrue({"C", "G"}.issubset(inserted), alleles)
+            for _, pos, ref, _ in alleles:
+                self.assertEqual(reference[pos - 1:pos - 1 + len(ref)], ref)
+            self.roundtrip(directory, vcf)
 
 
 if __name__ == "__main__":

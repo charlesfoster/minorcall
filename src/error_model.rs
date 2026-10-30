@@ -599,10 +599,7 @@ impl ContextModel {
 }
 
 /// The error model used by the caller.
-pub(crate) enum ErrorModel {
-    Simple(SnvErrorModel),
-    Context(ContextModel),
-}
+pub(crate) struct ErrorModel(ContextModel);
 
 impl ErrorModel {
     pub(crate) fn site(&self, seq: &[u8], tid: u32, pos: u64) -> SiteContext {
@@ -622,20 +619,17 @@ impl ErrorModel {
         let mut scaled = 0.0;
         probs.clear();
         probs.extend(observations.iter().map(|o| {
-            let base = match self {
-                ErrorModel::Simple(m) => m.rate(o.bq, site.reference as usize, alt),
-                ErrorModel::Context(c) => c.base_rate(
-                    site,
-                    &ReadBase {
-                        quality: o.bq,
-                        base: 0,
-                        reverse: o.reverse,
-                        second: o.second,
-                        cycle: o.cycle,
-                    },
-                    alt,
-                ),
-            };
+            let base = self.0.base_rate(
+                site,
+                &ReadBase {
+                    quality: o.bq,
+                    base: 0,
+                    reverse: o.reverse,
+                    second: o.second,
+                    cycle: o.cycle,
+                },
+                alt,
+            );
             scaled += base * (1.0 - o.other_error());
             o.error_probability_with(base)
         }));
@@ -663,12 +657,7 @@ impl ErrorModel {
         total: f64,
         scaled: f64,
     ) -> (f64, f64) {
-        match self {
-            ErrorModel::Context(c) => {
-                widen_scored_tail(p, ln_p, count, total, scaled, c.dispersion)
-            }
-            _ => (p, ln_p),
-        }
+        widen_scored_tail(p, ln_p, count, total, scaled, self.0.dispersion)
     }
 }
 
@@ -1025,7 +1014,7 @@ pub(crate) fn train(
         dispersion: model.dispersion,
         dispersion_sites: pairs.len() as u64,
     };
-    Ok((ErrorModel::Context(model), calibration, summary))
+    Ok((ErrorModel(model), calibration, summary))
 }
 
 /// (count, expected count) for every alternate at every training site, using
@@ -1153,7 +1142,7 @@ mod tests {
 
     #[test]
     fn dispersion_widens_only_upper_tails_and_stays_finite_for_huge_counts() {
-        let model = ErrorModel::Context(ContextModel {
+        let model = ErrorModel(ContextModel {
             folds: Vec::new(),
             dispersion: 0.5,
             contextual: false,
@@ -1175,7 +1164,7 @@ mod tests {
             "{moderate} vs {tail}"
         );
         // Without dispersion nothing changes.
-        let plain = ErrorModel::Context(ContextModel {
+        let plain = ErrorModel(ContextModel {
             folds: Vec::new(),
             dispersion: 0.0,
             contextual: false,
@@ -1185,7 +1174,7 @@ mod tests {
 
     #[test]
     fn scored_tail_matches_the_decision_tail_and_goes_below_the_floor() {
-        let model = ErrorModel::Context(ContextModel {
+        let model = ErrorModel(ContextModel {
             folds: Vec::new(),
             dispersion: 0.5,
             contextual: false,

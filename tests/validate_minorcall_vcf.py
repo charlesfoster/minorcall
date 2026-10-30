@@ -111,17 +111,9 @@ def validate(path, reference):
             for key in allele_fields:
                 if len(info[key]) != len(alts):
                     raise ValueError(f"wrong {key} Number=A cardinality")
-            assessed = "FRAGP" in info
-            if assessed:
-                for key in ["NFRAG", "FRAGP", "ENDD", "ENDB", "ENDP"]:
-                    if len(info.get(key, [])) != len(alts):
-                        raise ValueError(f"wrong {key} Number=A cardinality")
-                if not (0 < float(info["FRAGP"][0]) <= 1 and 0 < float(info["ENDP"][0]) <= 1):
-                    raise ValueError("artefact p-value outside probability range")
-                if not 1 <= int(info["NFRAG"][0]) <= int(info["AD"][1]):
-                    raise ValueError("NFRAG outside 1..alternate count")
-            elif any(key in info for key in ["NFRAG", "ENDP", "AMPP", "AMPCOUNT"]):
-                raise ValueError("artefact evidence on an allele that failed the error test")
+            for key in ["FRAGP", "ENDP"]:
+                if key in info and not 0 < float(info[key][0]) <= 1:
+                    raise ValueError(f"{key} outside probability range")
             if float(info["SOR"][0]) < 0:
                 raise ValueError("negative SOR")
             if indel_record:
@@ -169,49 +161,33 @@ def validate(path, reference):
             for key in site_filters:
                 if ("FILTER", key) not in declarations:
                     raise ValueError(f"undeclared FILTER {key}")
-            if all(key in settings for key in ["minorcall_min_depth", "minorcall_min_alt_count", "minorcall_alpha", "minorcall_strand_alpha"]):
-                expected = set()
-                if depth < int(settings["minorcall_min_depth"]):
-                    expected.add("LOW_DEPTH")
-                if ad[1] < int(settings["minorcall_min_alt_count"]):
-                    expected.add("LOW_ALT")
-                if float(info["PCORR"][0]) > float(settings["minorcall_alpha"]):
-                    expected.add("STAT_UNRESOLVED" if info["PMETHOD"][0] == "CHERNOFF_UPPER" else "ERROR_TEST")
-                floor = float(settings.get("minorcall_min_af_indel" if indel_record else "minorcall_min_af", 0))
-                if floor > 0 and ad[1] / depth < floor:
-                    expected.add("LOW_AF")
-                significant = float(info["SBP"][0]) < float(settings["minorcall_strand_alpha"])
-                large = float(info["SOR"][0]) > float(settings.get("minorcall_sor_max", "inf"))
-                strand_test = settings.get("minorcall_strand_test", "fisher")
-                if {"fisher": significant, "sor": large, "both": significant and large}[strand_test]:
-                    expected.add("STRAND_BIAS")
-                allowed_extra = (
-                    {"INDEL_QUALITY_INCOMPLETE", "ALIGNMENT_AMBIGUITY", "NO_ALIGNMENT_QUALITY"}
-                    if indel_record else set()
-                )
-                artefact = {"LOW_INDEPENDENT_SUPPORT", "READ_POSITION_BIAS", "AMPLICON_BIAS"}
-                if assessed:
-                    if "minorcall_independence_alpha" in settings and \
-                            float(info["FRAGP"][0]) < float(settings["minorcall_independence_alpha"]):
-                        expected.add("LOW_INDEPENDENT_SUPPORT")
-                    if "minorcall_position_alpha" in settings and \
-                            float(info["ENDP"][0]) < float(settings["minorcall_position_alpha"]) and \
-                            float(info["ENDD"][0]) <= float(settings["minorcall_position_ratio"]) * float(info["ENDB"][0]):
-                        expected.add("READ_POSITION_BIAS")
-                    if "AMPLICON_BIAS" in site_filters:
-                        # Needs the amplicon table; check what the record itself shows.
-                        if "minorcall_amplicon_alpha" not in settings or \
-                                float(info.get("AMPP", ["1"])[0]) >= float(settings["minorcall_amplicon_alpha"]):
-                            raise ValueError("AMPLICON_BIAS without a significant AMPP")
-                        expected.add("AMPLICON_BIAS")
-                if expected != site_filters - allowed_extra:
-                    raise ValueError("FILTER conflicts with declared thresholds and evidence")
-                if not (site_filters & artefact) <= (expected & artefact):
-                    raise ValueError("artefact filter without its evidence")
+            expected = set()
+            if depth < int(settings["minorcall_min_depth"]):
+                expected.add("LOW_DEPTH")
+            if ad[1] < int(settings["minorcall_min_alt_count"]):
+                expected.add("LOW_ALT")
+            if float(info["PCORR"][0]) > float(settings["minorcall_alpha"]):
+                expected.add("STAT_UNRESOLVED" if info["PMETHOD"][0] == "CHERNOFF_UPPER" else "ERROR_TEST")
+            floor = float(settings.get("minorcall_min_af_indel", settings["minorcall_min_af"])
+                          if indel_record else settings["minorcall_min_af"])
+            if floor > 0 and ad[1] / depth < floor:
+                expected.add("LOW_AF")
+            significant = float(info["SBP"][0]) < float(settings["minorcall_strand_alpha"])
+            large = float(info["SOR"][0]) > float(settings.get("minorcall_sor_max", "inf"))
+            strand_test = settings.get("minorcall_strand_test", "both")
+            if {"fisher": significant, "sor": large, "both": significant and large}[strand_test]:
+                expected.add("STRAND_BIAS")
+            allowed_extra = (
+                {"INDEL_QUALITY_INCOMPLETE", "ALIGNMENT_AMBIGUITY", "NO_ALIGNMENT_QUALITY"}
+                if indel_record else set()
+            )
+            if expected != site_filters - allowed_extra:
+                raise ValueError("FILTER conflicts with declared thresholds and evidence")
             records += 1
     if header is None or ntests is None:
         raise ValueError("missing header or Bonferroni test count")
-    for key in ["minorcall_min_depth", "minorcall_min_alt_count", "minorcall_alpha", "minorcall_strand_alpha"]:
+    for key in ["minorcall_min_depth", "minorcall_min_alt_count", "minorcall_alpha",
+                "minorcall_strand_alpha", "minorcall_min_af"]:
         if key not in settings:
             raise ValueError(f"missing declared filter setting {key}")
     for key in ["AF", "PERR", "PCORR", "PMETHOD", "SBP", "SAF", "SAR", "MBQ", "MMQ", "MAQ", "AS_FILTER"] + (["LPERR"] if ("INFO", "LPERR") in declarations else []):
