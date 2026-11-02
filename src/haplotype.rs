@@ -63,15 +63,18 @@ enum Kind {
 }
 
 #[derive(Clone, Debug)]
-struct Site {
-    contig: String,
+pub(crate) struct Site {
+    pub(crate) contig: String,
     /// VCF position, zero-based (the anchor base for indels).
-    pos0: i64,
-    reference: Vec<u8>,
-    alt: Vec<u8>,
+    pub(crate) pos0: i64,
+    pub(crate) reference: Vec<u8>,
+    pub(crate) alt: Vec<u8>,
     kind: Kind,
     /// Indels: left-aligned (position, bases) of the event on the reference.
     event: (i64, Vec<u8>),
+    /// SNVs: the other alternate bases listed at this position; a read that shows one of them does
+    /// not carry this allele. Empty unless multiallelic SNVs are kept.
+    siblings: Vec<u8>,
 }
 
 #[derive(Debug, Default)]
@@ -117,10 +120,11 @@ fn conflicts(a: &Site, b: &Site) -> bool {
     a0 <= b1 && b0 <= a1
 }
 
-fn load_sites(
+pub(crate) fn load_sites(
     vcf: &Path,
     reference: &HashMap<String, Vec<u8>>,
     summary: &mut HaplotypeSummary,
+    keep_multiallelic_snvs: bool,
 ) -> Result<Vec<Site>> {
     let mut reader = vcf_io::open_reader(vcf)?;
     let mut sites = Vec::new();
@@ -167,6 +171,7 @@ fn load_sites(
                 alt,
                 kind,
                 event,
+                siblings: Vec::new(),
             });
         }
     }
@@ -178,25 +183,48 @@ fn load_sites(
             if sites[j].contig != sites[i].contig || sites[j].pos0 > sites[i].pos0 + 1 + sites[i].reference.len() as i64 + 1 {
                 break;
             }
-            if conflicts(&sites[i], &sites[j]) {
+            let shared_snv = keep_multiallelic_snvs
+                && sites[i].kind == Kind::Snv
+                && sites[j].kind == Kind::Snv
+                && sites[i].pos0 == sites[j].pos0;
+            if !shared_snv && conflicts(&sites[i], &sites[j]) {
                 drop[i] = true;
                 drop[j] = true;
             }
         }
     }
     summary.multiallelic = drop.iter().filter(|&&d| d).count();
-    let kept: Vec<Site> = sites
+    let mut kept: Vec<Site> = sites
         .into_iter()
         .zip(drop)
         .filter_map(|(s, d)| (!d).then_some(s))
         .collect();
+    if keep_multiallelic_snvs {
+        // Sorted, so alleles at one position are neighbours.
+        let mut start = 0;
+        while start < kept.len() {
+            let mut end = start + 1;
+            while end < kept.len() && kept[end].contig == kept[start].contig && kept[end].pos0 == kept[start].pos0 {
+                end += 1;
+            }
+            for i in start..end {
+                if kept[i].kind == Kind::Snv {
+                    kept[i].siblings = (start..end)
+                        .filter(|&j| j != i && kept[j].kind == Kind::Snv)
+                        .map(|j| kept[j].alt[0])
+                        .collect();
+                }
+            }
+            start = end;
+        }
+    }
     Ok(kept)
 }
 
-const NA: u8 = 0;
-const REF: u8 = 1;
-const ALT: u8 = 2;
-const CONFLICT: u8 = 3;
+pub(crate) const NA: u8 = 0;
+pub(crate) const REF: u8 = 1;
+pub(crate) const ALT: u8 = 2;
+pub(crate) const CONFLICT: u8 = 3;
 
 /// State of one read at each site it reaches: REF, ALT, or NA when it does not
 /// show the allele or its reference unambiguously.
@@ -251,7 +279,7 @@ fn read_states(
                         .then(|| seq.as_bytes()[qi].to_ascii_uppercase())
                 })
                 .map_or(NA, |b| {
-                    if b == site.reference[0] {
+                    if b == site.reference[0] || site.siblings.contains(&b) {
                         REF
                     } else if b == site.alt[0] {
                         ALT
@@ -291,7 +319,7 @@ const HARD_CAP_READS: usize = 400_000;
 
 /// The window of alleles that start at `i`: the index of its last allele and the reference interval
 /// `[lo, hi)` whose reads bear on it.
-fn window_bounds(sites: &[Site], i: usize, max_span: i64) -> (usize, i64, i64) {
+pub(crate) fn window_bounds(sites: &[Site], i: usize, max_span: i64) -> (usize, i64, i64) {
     let mut j = i;
     while j + 1 < sites.len()
         && sites[j + 1].contig == sites[i].contig
@@ -322,10 +350,10 @@ struct CachedRead {
 
 /// The usable reads of one stretch of a contig with their state at every allele they can bear on,
 /// so that the overlapping windows of neighbouring alleles share one pass over the BAM.
-struct ReadCache {
-    contig: String,
+pub(crate) struct ReadCache {
+    pub(crate) contig: String,
     /// Starts `[from, to)` whose windows this cache can answer.
-    to: usize,
+    pub(crate) to: usize,
     /// Sorted by start.
     reads: Vec<CachedRead>,
     /// The states of all reads, back to back.
@@ -334,7 +362,7 @@ struct ReadCache {
 }
 
 impl ReadCache {
-    fn build(
+    pub(crate) fn build(
         bam: &mut bam::IndexedReader,
         tid: u32,
         reference: &HashMap<String, Vec<u8>>,
@@ -433,6 +461,57 @@ impl ReadCache {
     }
 }
 
+/// The state of every molecule at the alleles `i..=j`, mates combined (`CONFLICT` where they disagree).
+/// `pos:REF>ALT` of each allele, comma-separated (the `sites` column of the tables).
+pub(crate) fn block_label(block: &[Site]) -> String {
+    block
+        .iter()
+        .map(|s| {
+            format!(
+                "{}:{}>{}",
+                s.pos0 + 1,
+                String::from_utf8_lossy(&s.reference),
+                String::from_utf8_lossy(&s.alt)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub(crate) fn window_molecules(
+    cache: &ReadCache,
+    i: usize,
+    j: usize,
+    lo: i64,
+    hi: i64,
+) -> HashMap<u128, Vec<u8>> {
+    let width = j + 1 - i;
+    let mut molecules: HashMap<u128, Vec<u8>> = HashMap::new();
+    let mut states = vec![NA; width];
+    for read in cache.overlapping(lo, hi) {
+        states.fill(NA);
+        let (first, read_states) = (read.first as usize, cache.states(read));
+        let (from_site, to_site) = (first.max(i), (first + read_states.len()).min(j + 1));
+        if from_site < to_site {
+            states[from_site - i..to_site - i]
+                .copy_from_slice(&read_states[from_site - first..to_site - first]);
+        }
+        if states.iter().all(|&s| s == NA) {
+            continue;
+        }
+        let entry = molecules.entry(read.key).or_insert_with(|| vec![NA; width]);
+        for (slot, &s) in entry.iter_mut().zip(&states) {
+            *slot = match (*slot, s) {
+                (x, NA) => x,
+                (NA, y) => y,
+                (x, y) if x == y => x,
+                _ => CONFLICT,
+            };
+        }
+    }
+    molecules
+}
+
 pub fn run(
     reference_path: &Path,
     bam_path: &Path,
@@ -442,7 +521,7 @@ pub fn run(
 ) -> Result<HaplotypeSummary> {
     let (_, reference) = crate::reference::read_fasta(reference_path)?;
     let mut summary = HaplotypeSummary::default();
-    let sites = load_sites(vcf_path, &reference, &mut summary)?;
+    let sites = load_sites(vcf_path, &reference, &mut summary, false)?;
     let mut bam = bam::IndexedReader::from_path(bam_path)
         .with_context(|| format!("opening {}", bam_path.display()))?;
     let header = bam.header().clone();
@@ -472,31 +551,7 @@ pub fn run(
         let cache_ref = cache.as_ref().expect("cache built above");
         let (j, lo, hi) = window_bounds(&sites, i, cfg.max_span);
         let window = &sites[i..=j];
-        let mut molecules: HashMap<u128, Vec<u8>> = HashMap::new();
-        let mut states = vec![NA; window.len()];
-        for read in cache_ref.overlapping(lo, hi) {
-            states.fill(NA);
-            let (first, read_states) = (read.first as usize, cache_ref.states(read));
-            let (from_site, to_site) = (first.max(i), (first + read_states.len()).min(j + 1));
-            if from_site < to_site {
-                states[from_site - i..to_site - i]
-                    .copy_from_slice(&read_states[from_site - first..to_site - first]);
-            }
-            if states.iter().all(|&s| s == NA) {
-                continue;
-            }
-            let entry = molecules
-                .entry(read.key)
-                .or_insert_with(|| vec![NA; window.len()]);
-            for (slot, &s) in entry.iter_mut().zip(&states) {
-                *slot = match (*slot, s) {
-                    (x, NA) => x,
-                    (NA, y) => y,
-                    (x, y) if x == y => x,
-                    _ => CONFLICT,
-                };
-            }
-        }
+        let molecules = window_molecules(cache_ref, i, j, lo, hi);
         // Longest run of sites that at least min_molecules molecules all inform.
         let informative = |m: &Vec<u8>, upto: usize| m[..=upto].iter().all(|&s| s == REF || s == ALT);
         let mut k = 0usize;
@@ -526,18 +581,7 @@ pub fn run(
         let total: usize = patterns.values().sum();
         let mut rows: Vec<(Vec<u8>, usize)> = patterns.into_iter().collect();
         rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        let label = block
-            .iter()
-            .map(|s| {
-                format!(
-                    "{}:{}>{}",
-                    s.pos0 + 1,
-                    String::from_utf8_lossy(&s.reference),
-                    String::from_utf8_lossy(&s.alt)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
+        let label = block_label(block);
         let (mut other, mut shown) = (0usize, 0usize);
         for (pattern, count) in &rows {
             if *count < cfg.min_haplotype_molecules

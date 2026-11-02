@@ -29,6 +29,7 @@ pub mod noise_floor;
 pub mod preflight;
 mod prepare;
 pub mod profile;
+pub mod reconstruct;
 mod read_identity;
 mod reference;
 pub mod replicates;

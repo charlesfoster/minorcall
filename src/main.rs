@@ -95,6 +95,12 @@ enum Command {
     /// Joins alleles into blocks while enough molecules cover all of them and counts the
     /// haplotypes those molecules show. Blocks are not joined to each other.
     Haplotype(HaplotypeArgs),
+    /// Reconstruct local haplotypes and their frequencies from the PASS alleles of a VCF.
+    ///
+    /// Fits a mixture of haplotypes to what molecules show, including molecules that cover only part
+    /// of a group of linked alleles; reports each haplotype with a bootstrap frequency interval.
+    /// Components never cross a window of --max-span. Output has the columns of `haplotype`.
+    Reconstruct(ReconstructArgs),
     /// Add amino-acid consequences (INFO/MCSQ) from a GFF3 annotation.
     ///
     /// By default each allele is annotated alone against the reference (unlike `bcftools csq`,
@@ -191,6 +197,50 @@ struct HaplotypeArgs {
     /// Fraction of informative molecules a haplotype needs to be reported on its own.
     #[arg(long, default_value_t = 0.01)]
     min_haplotype_fraction: f64,
+    /// Suppress the terminal summary.
+    #[arg(short, long)]
+    quiet: bool,
+}
+
+#[derive(Args)]
+struct ReconstructArgs {
+    #[arg(short, long, required = true)]
+    reference: PathBuf,
+    /// Coordinate-sorted, indexed BAM the VCF was called from.
+    #[arg(short, long, required = true)]
+    bam: PathBuf,
+    /// VCF, VCF.GZ or BCF from `minorcall call`; PASS alleles are used.
+    #[arg(long, required = true)]
+    vcf: PathBuf,
+    /// Output table (TSV), one row per haplotype.
+    #[arg(short, long, required = true)]
+    output: PathBuf,
+    #[arg(long, default_value_t = 20)]
+    min_mapq: u8,
+    #[arg(long, default_value_t = 20)]
+    min_baseq: u8,
+    /// Include reads marked as duplicates.
+    #[arg(long)]
+    include_duplicates: bool,
+    /// Widest stretch of reference (bp) one window may cover.
+    #[arg(long, default_value_t = 1000)]
+    max_span: i64,
+    /// Molecules that must inform an allele, and a pair of alleles, for them to be linked.
+    #[arg(long, default_value_t = 10)]
+    min_molecules: usize,
+    /// Molecules a haplotype needs to be reported.
+    #[arg(long, default_value_t = 5)]
+    min_haplotype_molecules: usize,
+    /// Fraction of the molecules a haplotype needs to be reported.
+    #[arg(long, default_value_t = 0.01)]
+    min_haplotype_fraction: f64,
+    /// Most haplotypes fitted to one group of linked alleles.
+    #[arg(long, default_value_t = 12)]
+    max_haplotypes: usize,
+    /// Chance that a molecule shows the wrong base at an allele it informs, from sequencing and
+    /// library error together. Reported frequencies are corrected for it.
+    #[arg(long, default_value_t = 0.01)]
+    error_rate: f64,
     /// Suppress the terminal summary.
     #[arg(short, long)]
     quiet: bool,
@@ -402,6 +452,7 @@ fn main() -> Result<()> {
         Command::Call(args) => run_call(*args),
         Command::Replicates(args) => run_replicates(args),
         Command::Haplotype(args) => run_haplotype(args),
+        Command::Reconstruct(args) => run_reconstruct(args),
         Command::Annotate(args) => run_annotate(args),
     }
 }
@@ -426,6 +477,28 @@ fn run_annotate(args: AnnotateArgs) -> Result<()> {
         minorcall::annotate::annotate(&args.vcf, &args.reference, &args.gff, &args.output, &opts)?;
     if !args.quiet {
         eprint!("{}", minorcall::annotate::render_summary(&summary));
+    }
+    Ok(())
+}
+
+fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
+    let cfg = minorcall::reconstruct::ReconstructConfig {
+        reads: minorcall::haplotype::HaplotypeConfig {
+            min_mapq: args.min_mapq,
+            min_baseq: args.min_baseq,
+            exclude_duplicates: !args.include_duplicates,
+            max_span: args.max_span,
+            min_molecules: args.min_molecules,
+            min_haplotype_molecules: args.min_haplotype_molecules,
+            min_haplotype_fraction: args.min_haplotype_fraction,
+        },
+        max_haplotypes: args.max_haplotypes,
+        error_rate: args.error_rate,
+    };
+    let summary =
+        minorcall::reconstruct::run(&args.reference, &args.bam, &args.vcf, &args.output, &cfg)?;
+    if !args.quiet {
+        eprint!("{}", minorcall::reconstruct::render_summary(&summary));
     }
     Ok(())
 }
@@ -468,7 +541,7 @@ where
     let mut args: Vec<_> = args.into_iter().collect();
     if args.len() > 1 {
         let first = args[1].to_string_lossy();
-        let is_command = matches!(first.as_ref(), "call" | "calibrate-indels" | "alnqual" | "replicates" | "haplotype" | "annotate");
+        let is_command = matches!(first.as_ref(), "call" | "calibrate-indels" | "alnqual" | "replicates" | "haplotype" | "reconstruct" | "annotate");
         let is_global_help = matches!(first.as_ref(), "--help" | "-h" | "--version" | "-V");
         if !is_command && !is_global_help {
             args.insert(1, "call".into());

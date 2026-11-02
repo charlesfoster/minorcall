@@ -70,11 +70,13 @@ Below about 1% the limit is the data. Recurrent site-specific errors at 0.2-0.9%
 minorcall replicates rep1.vcf rep2.vcf -o concordant.vcf
 ```
 
-`haplotype` joins PASS alleles into blocks while enough molecules cover all of them (`--min-molecules`, `--max-span`) and counts the haplotypes those molecules show, with Wilson intervals; rare patterns are pooled as `other`, and blocks are not joined to each other.
+`haplotype` counts patterns; it joins PASS alleles into blocks while enough molecules cover all of them (`--min-molecules`, `--max-span`) and counts the haplotypes those molecules show, with Wilson intervals; rare patterns are pooled as `other`, and blocks are not joined to each other.
 
 ```sh
 minorcall haplotype --reference ref.fa --bam sample.bam --vcf calls.vcf -o haplotypes.tsv
 ```
+
+`reconstruct` (experimental) fits a haplotype mixture to the PASS alleles and reports frequencies; same table format as `haplotype`. See `minorcall reconstruct --help`.
 
 `annotate` (VCF, VCF.GZ or BCF in; VCF, VCF.GZ or BCF out) adds amino-acid consequences (`INFO/MCSQ`) from a GFF3 with CDS features, handling both strands, spliced and frameshifted genes (such as SARS-CoV-2 ORF1ab) and mature-peptide names; entries that differ only in the protein (ORF1a and ORF1ab) are merged. By default each allele is annotated alone against the reference, unlike `bcftools csq`, which merges records it takes to be on one haplotype. `--bam` adds the residues molecules actually show at each codon, and `--haplotypes` (with `--haplotype-effects`) applies the alleles of each `minorcall haplotype` result together. `--phase` does the haplotyping itself, with `haplotype`'s defaults, so one command is enough; keep using `haplotype` to change its settings or to keep the table.
 

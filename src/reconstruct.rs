@@ -1,0 +1,663 @@
+//! Local haplotype reconstruction: which haplotypes, at what frequencies, explain the alleles that
+//! molecules show together.
+//!
+//! `minorcall haplotype` counts the patterns molecules show over a block they all span. This command
+//! infers the haplotypes behind them. Within a window of at most `max_span` bp, alleles are joined
+//! into components by molecules that inform both (so two alleles that no single molecule spans are
+//! still linked through a third that overlaps both), and each component is fitted with a mixture of
+//! haplotypes: a molecule drawn from haplotype `h` shows each allele it informs as `h` has it, except
+//! with probability `error_rate` (0.01 by default). Molecules that cover only part of a
+//! component count for the alleles they cover. Haplotypes are added one at a time, starting from the
+//! pattern the current model explains worst, and kept only while the likelihood gain pays for them and
+//! each is supported by enough molecules (`min_haplotype_molecules`, `min_haplotype_fraction`).
+//!
+//! The molecule is the unit (a read pair for Illumina; a single read for long reads), so the same model
+//! applies to any read length; the reach of a component is set by the molecules, not assumed.
+//!
+//! Limits: components never cross a window, so phase beyond `max_span` is not inferred; `error_rate`
+//! is one value for sequencing and library error, so an error that recurs on one background can look like a rare
+//! haplotype; frequency intervals are a bootstrap over molecules and ignore uncertainty in the
+//! haplotypes themselves.
+
+use crate::haplotype::{self, HaplotypeConfig, ReadCache, Site};
+use anyhow::{bail, Context, Result};
+use rust_htslib::bam::{self, Read};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
+
+const MISSING: u8 = 2;
+const BOOTSTRAP: usize = 100;
+
+pub struct ReconstructConfig {
+    pub reads: HaplotypeConfig,
+    pub max_haplotypes: usize,
+    /// Chance that a molecule shows the wrong base at an allele it informs (sequencing and library error).
+    pub error_rate: f64,
+}
+
+#[derive(Debug, Default)]
+pub struct ReconstructSummary {
+    pub sites: usize,
+    pub components: usize,
+    pub haplotypes: usize,
+    pub unlinked_sites: usize,
+    pub widest: i64,
+}
+
+/// Distinct molecule patterns over a component's alleles (0 reference, 1 alternate, 2 not informed),
+/// also held as bit masks (informed, alternate) so a pattern is compared with a haplotype in a few words.
+struct Patterns {
+    width: usize,
+    words: usize,
+    rows: Vec<Vec<u8>>,
+    obs: Vec<u64>,
+    alt: Vec<u64>,
+    seen: Vec<u32>,
+    counts: Vec<f64>,
+    total: f64,
+}
+
+impl Patterns {
+    fn new(width: usize, rows: Vec<Vec<u8>>, counts: Vec<f64>) -> Self {
+        let words = width.div_ceil(64).max(1);
+        let mut obs = vec![0u64; rows.len() * words];
+        let mut alt = vec![0u64; rows.len() * words];
+        let mut seen = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let mut n = 0;
+            for (s, &v) in row.iter().enumerate() {
+                if v != MISSING {
+                    obs[i * words + s / 64] |= 1 << (s % 64);
+                    n += 1;
+                    if v == 1 {
+                        alt[i * words + s / 64] |= 1 << (s % 64);
+                    }
+                }
+            }
+            seen.push(n);
+        }
+        let total = counts.iter().sum();
+        Self { width, words, rows, obs, alt, seen, counts, total }
+    }
+
+    fn with_counts(&self, counts: Vec<f64>) -> Self {
+        let total = counts.iter().sum();
+        Self {
+            width: self.width,
+            words: self.words,
+            rows: self.rows.clone(),
+            obs: self.obs.clone(),
+            alt: self.alt.clone(),
+            seen: self.seen.clone(),
+            counts,
+            total,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Model {
+    haps: Vec<Vec<u8>>,
+    pi: Vec<f64>,
+    eps: f64,
+}
+
+fn mismatches(row: &[u8], hap: &[u8]) -> (usize, usize) {
+    let (mut seen, mut bad) = (0, 0);
+    for (&r, &h) in row.iter().zip(hap) {
+        if r != MISSING {
+            seen += 1;
+            bad += usize::from(r != h);
+        }
+    }
+    (seen, bad)
+}
+
+/// A model prepared for scoring many patterns: haplotypes as bit masks and the log weights.
+struct Scorer {
+    masks: Vec<Vec<u64>>,
+    ln_pi: Vec<f64>,
+    ln_match: f64,
+    ln_miss: f64,
+}
+
+impl Scorer {
+    fn new(model: &Model, words: usize) -> Self {
+        let masks = model
+            .haps
+            .iter()
+            .map(|h| {
+                let mut m = vec![0u64; words];
+                for (s, &b) in h.iter().enumerate() {
+                    if b == 1 {
+                        m[s / 64] |= 1 << (s % 64);
+                    }
+                }
+                m
+            })
+            .collect();
+        Self {
+            masks,
+            ln_pi: model.pi.iter().map(|p| p.max(1e-300).ln()).collect(),
+            ln_match: (1.0 - model.eps).ln(),
+            ln_miss: model.eps.ln(),
+        }
+    }
+
+    /// `ln pi_h + ln P(pattern i | h)` for every haplotype.
+    fn terms(&self, data: &Patterns, i: usize, out: &mut [f64]) {
+        let (from, to) = (i * data.words, (i + 1) * data.words);
+        let (obs, alt) = (&data.obs[from..to], &data.alt[from..to]);
+        for (h, mask) in self.masks.iter().enumerate() {
+            let bad: u32 = (0..data.words).map(|w| ((alt[w] ^ mask[w]) & obs[w]).count_ones()).sum();
+            out[h] = self.ln_pi[h]
+                + f64::from(data.seen[i] - bad) * self.ln_match
+                + f64::from(bad) * self.ln_miss;
+        }
+    }
+}
+
+fn log_sum_exp(terms: &[f64]) -> f64 {
+    let top = terms.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    top + terms.iter().map(|t| (t - top).exp()).sum::<f64>().ln()
+}
+
+fn total_loglik(model: &Model, data: &Patterns) -> f64 {
+    let scorer = Scorer::new(model, data.words);
+    let mut terms = vec![0.0; model.haps.len()];
+    (0..data.rows.len())
+        .map(|i| {
+            scorer.terms(data, i, &mut terms);
+            data.counts[i] * log_sum_exp(&terms)
+        })
+        .sum()
+}
+
+/// Expectation-maximisation from the model's current values; returns the log-likelihood.
+/// With `fixed` the haplotypes stay as they are and only the weights are refitted; `eps` is never fitted.
+fn fit(model: &mut Model, data: &Patterns, fixed: bool, max_iter: usize) -> f64 {
+    let (k, width) = (model.haps.len(), data.width);
+    let mut previous = f64::NEG_INFINITY;
+    let mut loglik = previous;
+    let mut terms = vec![0.0; k];
+    for _ in 0..max_iter {
+        let scorer = Scorer::new(model, data.words);
+        let mut weight = vec![0.0; k];
+        let mut votes = vec![[0.0f64; 2]; if fixed { 0 } else { k * width }];
+        loglik = 0.0;
+        for i in 0..data.rows.len() {
+            let count = data.counts[i];
+            scorer.terms(data, i, &mut terms);
+            let lse = log_sum_exp(&terms);
+            loglik += count * lse;
+            for h in 0..k {
+                let r = count * (terms[h] - lse).exp();
+                if r < 1e-6 {
+                    continue;
+                }
+                weight[h] += r;
+                if !fixed {
+                    for w in 0..data.words {
+                        let (mut seen, alt) = (data.obs[i * data.words + w], data.alt[i * data.words + w]);
+                        while seen != 0 {
+                            let bit = seen.trailing_zeros() as usize;
+                            seen &= seen - 1;
+                            votes[h * width + w * 64 + bit][usize::from((alt >> bit) & 1 == 1)] += r;
+                        }
+                    }
+                }
+            }
+        }
+        for h in 0..k {
+            model.pi[h] = (weight[h] / data.total).max(1e-12);
+            if !fixed {
+                for (bit, &[w0, w1]) in model.haps[h].iter_mut().zip(&votes[h * width..(h + 1) * width]) {
+                    if w1 > w0 {
+                        *bit = 1;
+                    } else if w0 > w1 {
+                        *bit = 0;
+                    }
+                }
+            }
+        }
+        let norm: f64 = model.pi.iter().sum();
+        model.pi.iter_mut().for_each(|p| *p /= norm);
+        if (loglik - previous).abs() < 1e-3 {
+            break;
+        }
+        previous = loglik;
+    }
+    loglik
+}
+
+fn majority_haplotype(data: &Patterns) -> Vec<u8> {
+    (0..data.width)
+        .map(|s| {
+            let (mut w0, mut w1) = (0.0, 0.0);
+            for (row, &c) in data.rows.iter().zip(&data.counts) {
+                match row[s] {
+                    0 => w0 += c,
+                    1 => w1 += c,
+                    _ => {}
+                }
+            }
+            u8::from(w1 > w0)
+        })
+        .collect()
+}
+
+fn hamming(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).filter(|(x, y)| x != y).count()
+}
+
+/// Smallest pairwise difference among the haplotypes (0 if two are identical).
+fn closest_pair(haps: &[Vec<u8>]) -> usize {
+    let mut best = usize::MAX;
+    for a in 0..haps.len() {
+        for b in a + 1..haps.len() {
+            best = best.min(hamming(&haps[a], &haps[b]));
+        }
+    }
+    best
+}
+
+/// Fills the alleles a pattern does not inform with what the molecules that agree with it show there,
+/// round by round as the known stretch grows; `fallback` supplies any that no molecule reaches.
+fn complete(row: &[u8], data: &Patterns, fallback: &[u8]) -> Vec<u8> {
+    let mut known: Vec<u8> = row.to_vec();
+    loop {
+        let informed = known.iter().filter(|&&s| s != MISSING).count();
+        let need = informed.min(3);
+        let mut votes = vec![[0.0f64; 2]; data.width];
+        for (r, &count) in data.rows.iter().zip(&data.counts) {
+            let (mut shared, mut agree) = (0usize, true);
+            for (&x, &k) in r.iter().zip(&known) {
+                if x != MISSING && k != MISSING {
+                    shared += 1;
+                    if x != k {
+                        agree = false;
+                        break;
+                    }
+                }
+            }
+            if agree && shared >= need {
+                for (s, &x) in r.iter().enumerate() {
+                    if x != MISSING && known[s] == MISSING {
+                        votes[s][usize::from(x)] += count;
+                    }
+                }
+            }
+        }
+        let mut grew = false;
+        for (s, v) in votes.iter().enumerate() {
+            if known[s] == MISSING && v[0] + v[1] > 0.0 {
+                known[s] = u8::from(v[1] > v[0]);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    known.iter().zip(fallback).map(|(&k, &f)| if k == MISSING { f } else { k }).collect()
+}
+
+/// Merges two haplotypes into one (alternate wherever either has it) while the loss in likelihood is
+/// less than what keeping them apart is worth: a split of one real haplotype, which happens when few
+/// molecules span both halves, fits worse than the whole.
+fn merge_pairs(model: &mut Model, loglik: &mut f64, data: &Patterns) {
+    let ln_n = data.total.max(2.0).ln();
+    loop {
+        // Rank the pairs by the likelihood of the merged model before refitting it, and refit only
+        // the most promising few.
+        let mut pairs: Vec<(f64, usize, usize, Model)> = Vec::new();
+        for a in 0..model.haps.len() {
+            for b in a + 1..model.haps.len() {
+                let apart = hamming(&model.haps[a], &model.haps[b]);
+                let mut candidate = model.clone();
+                let merged: Vec<u8> = model.haps[a].iter().zip(&model.haps[b]).map(|(x, y)| x | y).collect();
+                candidate.haps[a] = merged;
+                candidate.pi[a] = model.pi[a] + model.pi[b];
+                candidate.haps.remove(b);
+                candidate.pi.remove(b);
+                let rough = total_loglik(&candidate, data) + 0.5 * (1 + apart) as f64 * ln_n - *loglik;
+                pairs.push((rough, a, b, candidate));
+            }
+        }
+        pairs.sort_by(|x, y| y.0.partial_cmp(&x.0).expect("finite"));
+        let mut best: Option<(f64, Model)> = None;
+        for (_, a, b, mut candidate) in pairs.into_iter().take(3) {
+            let apart = hamming(&model.haps[a], &model.haps[b]);
+            let ll = fit(&mut candidate, data, false, 200);
+            let margin = ll + 0.5 * (1 + apart) as f64 * ln_n - *loglik;
+            if closest_pair(&candidate.haps) > 0 && margin > 0.0 && best.as_ref().is_none_or(|(m, _)| margin > *m) {
+                best = Some((margin, candidate));
+            }
+        }
+        match best {
+            Some((_, candidate)) => {
+                *model = candidate;
+                *loglik = total_loglik(model, data);
+            }
+            None => break,
+        }
+    }
+}
+
+/// Grows the mixture from one haplotype while a new one pays for itself.
+fn reconstruct(data: &Patterns, cfg: &ReconstructConfig) -> Model {
+    let mut model = Model { haps: vec![majority_haplotype(data)], pi: vec![1.0], eps: cfg.error_rate };
+    let mut loglik = fit(&mut model, data, false, 200);
+    let ln_n = data.total.max(2.0).ln();
+    while model.haps.len() < cfg.max_haplotypes {
+        // The pattern the model explains worst, in total.
+        let mut worst = (0usize, 0.0f64);
+        let scorer = Scorer::new(&model, data.words);
+        let mut terms = vec![0.0; model.haps.len()];
+        for idx in 0..data.rows.len() {
+            scorer.terms(data, idx, &mut terms);
+            let deficit = -data.counts[idx] * log_sum_exp(&terms);
+            if deficit > worst.1 {
+                worst = (idx, deficit);
+            }
+        }
+        let row = &data.rows[worst.0];
+        let nearest = model
+            .haps
+            .iter()
+            .min_by_key(|h| mismatches(row, h).1)
+            .expect("one haplotype at least");
+        let hap = complete(row, data, nearest);
+        let share = (data.counts[worst.0] / data.total).clamp(0.01, 0.5);
+        let mut candidate = model.clone();
+        candidate.pi.iter_mut().for_each(|p| *p *= 1.0 - share);
+        candidate.haps.push(hap);
+        candidate.pi.push(share);
+        let candidate_loglik = fit(&mut candidate, data, false, 200);
+        let distinct = closest_pair(&candidate.haps);
+        let supported = candidate.pi.iter().all(|&p| {
+            p * data.total >= cfg.reads.min_haplotype_molecules as f64
+                && p >= cfg.reads.min_haplotype_fraction
+        });
+        // A haplotype costs its weight and the alleles that set it apart from its nearest relative.
+        let price = 0.5 * (1 + distinct) as f64 * ln_n;
+        if distinct == 0 || !supported || candidate_loglik - loglik <= price {
+            break;
+        }
+        model = candidate;
+        loglik = candidate_loglik;
+    }
+    merge_pairs(&mut model, &mut loglik, data);
+    model
+}
+
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Poisson(mean), normal approximation for large means.
+    fn poisson(&mut self, mean: f64) -> f64 {
+        if mean >= 30.0 {
+            let (u, v) = (self.next().max(1e-12), self.next());
+            let z = (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos();
+            return (mean + mean.sqrt() * z).round().max(0.0);
+        }
+        let limit = (-mean).exp();
+        let (mut k, mut p) = (0.0, 1.0);
+        loop {
+            p *= self.next();
+            if p <= limit {
+                return k;
+            }
+            k += 1.0;
+        }
+    }
+}
+
+/// 95% percentile interval of each haplotype's frequency, bootstrapping the molecules.
+fn frequency_intervals(model: &Model, data: &Patterns, seed: u64) -> Vec<(f64, f64)> {
+    let mut rng = XorShift(seed | 1);
+    let mut draws: Vec<Vec<f64>> = vec![Vec::with_capacity(BOOTSTRAP); model.haps.len()];
+    for _ in 0..BOOTSTRAP {
+        let counts: Vec<f64> = data.counts.iter().map(|&c| rng.poisson(c)).collect();
+        let total: f64 = counts.iter().sum();
+        if total < 1.0 {
+            continue;
+        }
+        let sample = data.with_counts(counts);
+        let mut replicate = model.clone();
+        fit(&mut replicate, &sample, true, 60);
+        for (h, p) in replicate.pi.iter().enumerate() {
+            draws[h].push(*p);
+        }
+    }
+    draws
+        .into_iter()
+        .map(|mut d| {
+            d.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+            if d.is_empty() {
+                return (0.0, 1.0);
+            }
+            let at = |q: f64| d[((d.len() - 1) as f64 * q).round() as usize];
+            (at(0.025), at(0.975))
+        })
+        .collect()
+}
+
+struct Component {
+    /// Indices into the window.
+    members: Vec<usize>,
+}
+
+/// Alleles joined by at least `min_molecules` molecules that inform both, transitively.
+fn components(molecules: &[(Vec<u8>, usize)], width: usize, min_molecules: usize) -> Vec<Component> {
+    let mut informed = vec![0usize; width];
+    let mut pairs: HashMap<(usize, usize), usize> = HashMap::new();
+    for (m, count) in molecules {
+        let seen: Vec<usize> = (0..width).filter(|&s| m[s] != MISSING).collect();
+        for &a in &seen {
+            informed[a] += count;
+        }
+        for (x, &a) in seen.iter().enumerate() {
+            for &b in &seen[x + 1..] {
+                *pairs.entry((a, b)).or_insert(0) += count;
+            }
+        }
+    }
+    let mut parent: Vec<usize> = (0..width).collect();
+    fn root(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for (&(a, b), &n) in &pairs {
+        if n >= min_molecules && informed[a] >= min_molecules && informed[b] >= min_molecules {
+            let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+            parent[ra.max(rb)] = ra.min(rb);
+        }
+    }
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (s, &seen) in informed.iter().enumerate() {
+        if seen >= min_molecules {
+            let r = root(&mut parent, s);
+            groups.entry(r).or_default().push(s);
+        }
+    }
+    let mut out: Vec<Component> = groups.into_values().map(|members| Component { members }).collect();
+    out.sort_by_key(|c| c.members[0]);
+    out
+}
+
+pub fn run(
+    reference_path: &Path,
+    bam_path: &Path,
+    vcf_path: &Path,
+    output: &Path,
+    cfg: &ReconstructConfig,
+) -> Result<ReconstructSummary> {
+    let (_, reference) = crate::reference::read_fasta(reference_path)?;
+    let mut hap_summary = haplotype::HaplotypeSummary::default();
+    let sites = haplotype::load_sites(vcf_path, &reference, &mut hap_summary, true)?;
+    let mut summary = ReconstructSummary { sites: sites.len(), ..Default::default() };
+    let mut bam = bam::IndexedReader::from_path(bam_path)
+        .with_context(|| format!("opening {}", bam_path.display()))?;
+    let header = bam.header().clone();
+    let mut out = std::io::BufWriter::new(
+        std::fs::File::create(output).with_context(|| format!("creating {}", output.display()))?,
+    );
+    writeln!(
+        out,
+        "block\tcontig\tfirst_pos\tlast_pos\tn_sites\tsites\thaplotype\tpattern\tmolecules\tinformative_molecules\tfrequency\tci_low\tci_high"
+    )?;
+    let max_ref = sites.iter().map(|s| s.reference.len() as i64).max().unwrap_or(1);
+    let mut cache: Option<ReadCache> = None;
+    let mut linked = vec![false; sites.len()];
+    let mut block_id = 0usize;
+    let mut i = 0usize;
+    while i < sites.len() {
+        let contig = sites[i].contig.clone();
+        if cache.as_ref().is_none_or(|c| i >= c.to || c.contig != contig) {
+            let Some(tid) = header.tid(contig.as_bytes()) else {
+                bail!("VCF contig {contig} is absent from the BAM");
+            };
+            cache = Some(ReadCache::build(&mut bam, tid, &reference, &sites, i, &cfg.reads, max_ref)?);
+        }
+        let cache_ref = cache.as_ref().expect("cache built above");
+        let (j, lo, hi) = haplotype::window_bounds(&sites, i, cfg.reads.max_span);
+        let window = &sites[i..=j];
+        let mut distinct: HashMap<Vec<u8>, usize> = HashMap::new();
+        for state in haplotype::window_molecules(cache_ref, i, j, lo, hi).into_values() {
+            let row: Vec<u8> = state
+                .iter()
+                .map(|&s| match s {
+                    haplotype::REF => 0,
+                    haplotype::ALT => 1,
+                    _ => MISSING,
+                })
+                .collect();
+            if row.iter().any(|&s| s != MISSING) {
+                *distinct.entry(row).or_insert(0) += 1;
+            }
+        }
+        let mut molecules: Vec<(Vec<u8>, usize)> = distinct.into_iter().collect();
+        molecules.sort();
+        for component in components(&molecules, window.len(), cfg.reads.min_molecules) {
+            if component.members.len() < 2 {
+                continue;
+            }
+            // The component's own patterns: molecules that inform at least one of its alleles.
+            let mut merged: HashMap<Vec<u8>, usize> = HashMap::new();
+            for (row, count) in &molecules {
+                let sub: Vec<u8> = component.members.iter().map(|&s| row[s]).collect();
+                if sub.iter().any(|&s| s != MISSING) {
+                    *merged.entry(sub).or_insert(0) += count;
+                }
+            }
+            let mut rows: Vec<(Vec<u8>, usize)> = merged.into_iter().collect();
+            rows.sort();
+            let total: usize = rows.iter().map(|(_, c)| c).sum();
+            let counts = rows.iter().map(|(_, c)| *c as f64).collect();
+            let data = Patterns::new(component.members.len(), rows.into_iter().map(|(r, _)| r).collect(), counts);
+            let model = reconstruct(&data, cfg);
+            let intervals = frequency_intervals(&model, &data, 0x9E37_79B9_7F4A_7C15 ^ (i as u64) << 8);
+            let members: Vec<Site> = component.members.iter().map(|&s| window[s].clone()).collect();
+            let label = haplotype::block_label(&members);
+            let (first, last) = (members[0].pos0 + 1, members[members.len() - 1].pos0 + 1);
+            summary.widest = summary.widest.max(last - first + 1);
+            for &s in &component.members {
+                linked[i + s] = true;
+            }
+            block_id += 1;
+            summary.components += 1;
+            let mut order: Vec<usize> = (0..model.haps.len()).collect();
+            order.sort_by(|&a, &b| model.pi[b].partial_cmp(&model.pi[a]).expect("finite"));
+            for (rank, &h) in order.iter().enumerate() {
+                let pattern: String = model.haps[h].iter().map(|&b| if b == 1 { '1' } else { '0' }).collect();
+                writeln!(
+                    out,
+                    "{block_id}\t{contig}\t{first}\t{last}\t{}\t{label}\tH{}\t{pattern}\t{}\t{total}\t{:.6}\t{:.6}\t{:.6}",
+                    members.len(),
+                    rank + 1,
+                    (model.pi[h] * data.total).round() as usize,
+                    model.pi[h],
+                    intervals[h].0,
+                    intervals[h].1
+                )?;
+                summary.haplotypes += 1;
+            }
+        }
+        i = j + 1;
+    }
+    summary.unlinked_sites = linked.iter().filter(|&&l| !l).count();
+    out.flush()?;
+    Ok(summary)
+}
+
+pub fn render_summary(s: &ReconstructSummary) -> String {
+    format!(
+        "  Alleles read: {}; {} linked into {} components (widest {} bp), {} unlinked\n  Haplotypes reconstructed: {}\n  i Local only: components never cross a window. Haplotypes rarer than the error rate of the alleles\n    they combine cannot be told from errors; the error rate is one fixed value (--error-rate).\n",
+        s.sites,
+        s.sites - s.unlinked_sites,
+        s.components,
+        s.widest,
+        s.unlinked_sites,
+        s.haplotypes
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(rows: &[(&[u8], f64)]) -> Patterns {
+        Patterns::new(
+            rows[0].0.len(),
+            rows.iter().map(|(r, _)| r.to_vec()).collect(),
+            rows.iter().map(|(_, c)| *c).collect(),
+        )
+    }
+
+    fn cfg() -> ReconstructConfig {
+        ReconstructConfig { reads: HaplotypeConfig::default(), max_haplotypes: 8, error_rate: 0.01 }
+    }
+
+    #[test]
+    fn two_haplotypes_with_partial_molecules_and_errors_are_recovered() {
+        // 80% 0000, 20% 1111; some molecules cover only part; a few single-site errors.
+        let d = data(&[
+            (&[0, 0, 0, 0], 700.0),
+            (&[1, 1, 1, 1], 180.0),
+            (&[0, 0, MISSING, MISSING], 50.0),
+            (&[MISSING, MISSING, 1, 1], 20.0),
+            (&[0, 1, 0, 0], 3.0),
+            (&[0, 0, 0, 1], 3.0),
+            (&[1, 1, 0, 1], 2.0),
+        ]);
+        let m = reconstruct(&d, &cfg());
+        assert_eq!(m.haps.len(), 2, "{:?}", m.haps);
+        let (major, minor) = if m.pi[0] > m.pi[1] { (0, 1) } else { (1, 0) };
+        assert_eq!(m.haps[major], vec![0, 0, 0, 0]);
+        assert_eq!(m.haps[minor], vec![1, 1, 1, 1]);
+        assert!((m.pi[minor] - 0.20).abs() < 0.03, "{}", m.pi[minor]);
+    }
+
+    #[test]
+    fn a_pure_background_with_scattered_errors_stays_one_haplotype() {
+        let d = data(&[
+            (&[0, 0, 0], 990.0),
+            (&[1, 0, 0], 4.0),
+            (&[0, 1, 0], 3.0),
+            (&[0, 0, 1], 3.0),
+        ]);
+        assert_eq!(reconstruct(&d, &cfg()).haps.len(), 1);
+    }
+}
