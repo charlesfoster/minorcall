@@ -379,9 +379,9 @@ impl ReadCache {
         bam.fetch((tid, sites[from].pos0.max(0), probe_hi))?;
         let density = bam.records().filter_map(Result::ok).count() as f64 / PROBE_BP as f64;
         let span = if density > 0.0 {
-            ((CACHE_READS as f64 / density) as i64).clamp((2 * cfg.max_span).max(1_000), 5_000)
+            ((CACHE_READS as f64 / density) as i64).clamp((2 * cfg.max_span).max(1_000), 5_000.max(2 * cfg.max_span))
         } else {
-            5_000
+            5_000.max(2 * cfg.max_span)
         };
         let mut to = from;
         while to < sites.len() && sites[to].contig == contig && sites[to].pos0 - sites[from].pos0 <= span {

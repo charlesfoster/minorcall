@@ -43,6 +43,7 @@ pub struct ReconstructSummary {
     pub haplotypes: usize,
     pub unlinked_sites: usize,
     pub widest: i64,
+    pub windows: usize,
 }
 
 /// Distinct molecule patterns over a component's alleles (0 reference, 1 alternate, 2 not informed),
@@ -101,6 +102,10 @@ struct Model {
     haps: Vec<Vec<u8>>,
     pi: Vec<f64>,
     eps: f64,
+    /// For each haplotype, which seeded (carried-over) haplotype it descends from, if any.
+    ids: Vec<Option<usize>>,
+    /// The seeds' known alleles (2 where unknown); a haplotype that descends from a seed keeps them.
+    seed_bits: Vec<Vec<u8>>,
 }
 
 fn mismatches(row: &[u8], hap: &[u8]) -> (usize, usize) {
@@ -212,11 +217,13 @@ fn fit(model: &mut Model, data: &Patterns, fixed: bool, max_iter: usize) -> f64 
         for h in 0..k {
             model.pi[h] = (weight[h] / data.total).max(1e-12);
             if !fixed {
-                for (bit, &[w0, w1]) in model.haps[h].iter_mut().zip(&votes[h * width..(h + 1) * width]) {
-                    if w1 > w0 {
-                        *bit = 1;
-                    } else if w0 > w1 {
-                        *bit = 0;
+                let locked = model.ids[h].map(|j| model.seed_bits[j].clone());
+                for (s, (bit, &[w0, w1])) in model.haps[h].iter_mut().zip(&votes[h * width..(h + 1) * width]).enumerate() {
+                    match locked.as_ref().map(|l| l[s]) {
+                        Some(known) if known != MISSING => *bit = known,
+                        _ if w1 > w0 => *bit = 1,
+                        _ if w0 > w1 => *bit = 0,
+                        _ => {}
                     }
                 }
             }
@@ -319,8 +326,10 @@ fn merge_pairs(model: &mut Model, loglik: &mut f64, data: &Patterns) {
                 let merged: Vec<u8> = model.haps[a].iter().zip(&model.haps[b]).map(|(x, y)| x | y).collect();
                 candidate.haps[a] = merged;
                 candidate.pi[a] = model.pi[a] + model.pi[b];
+                candidate.ids[a] = model.ids[a].or(model.ids[b]);
                 candidate.haps.remove(b);
                 candidate.pi.remove(b);
+                candidate.ids.remove(b);
                 let rough = total_loglik(&candidate, data) + 0.5 * (1 + apart) as f64 * ln_n - *loglik;
                 pairs.push((rough, a, b, candidate));
             }
@@ -346,9 +355,41 @@ fn merge_pairs(model: &mut Model, loglik: &mut f64, data: &Patterns) {
 }
 
 /// Grows the mixture from one haplotype while a new one pays for itself.
-fn reconstruct(data: &Patterns, cfg: &ReconstructConfig) -> Model {
-    let mut model = Model { haps: vec![majority_haplotype(data)], pi: vec![1.0], eps: cfg.error_rate };
+///
+/// With `seeds` (haplotypes carried over from the neighbouring window, partly known) the fit starts
+/// from them, so each keeps its identity; a seed that the data does not support is dropped.
+fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)]) -> Model {
+    let mut model = if seeds.is_empty() {
+        Model { haps: vec![majority_haplotype(data)], pi: vec![1.0], eps: cfg.error_rate, ids: vec![None], seed_bits: Vec::new() }
+    } else {
+        let fallback = majority_haplotype(data);
+        let total: f64 = seeds.iter().map(|s| s.1).sum();
+        Model {
+            haps: seeds.iter().map(|(bits, _)| complete(bits, data, &fallback)).collect(),
+            pi: seeds.iter().map(|s| s.1 / total).collect(),
+            eps: cfg.error_rate,
+            ids: (0..seeds.len()).map(Some).collect(),
+            seed_bits: seeds.iter().map(|s| s.0.clone()).collect(),
+        }
+    };
     let mut loglik = fit(&mut model, data, false, 200);
+    // Drop seeds the window does not support, weakest first.
+    while model.haps.len() > 1 {
+        let weakest = (0..model.haps.len())
+            .min_by(|&a, &b| model.pi[a].partial_cmp(&model.pi[b]).expect("finite"))
+            .expect("non-empty");
+        let weak = model.pi[weakest] * data.total < cfg.reads.min_haplotype_molecules as f64
+            || model.pi[weakest] < cfg.reads.min_haplotype_fraction;
+        if !weak {
+            break;
+        }
+        model.haps.remove(weakest);
+        model.pi.remove(weakest);
+        model.ids.remove(weakest);
+        let norm: f64 = model.pi.iter().sum();
+        model.pi.iter_mut().for_each(|p| *p /= norm);
+        loglik = fit(&mut model, data, false, 200);
+    }
     let ln_n = data.total.max(2.0).ln();
     while model.haps.len() < cfg.max_haplotypes {
         // The pattern the model explains worst, in total.
@@ -374,6 +415,7 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig) -> Model {
         candidate.pi.iter_mut().for_each(|p| *p *= 1.0 - share);
         candidate.haps.push(hap);
         candidate.pi.push(share);
+        candidate.ids.push(None);
         let candidate_loglik = fit(&mut candidate, data, false, 200);
         let distinct = closest_pair(&candidate.haps);
         let supported = candidate.pi.iter().all(|&p| {
@@ -497,6 +539,109 @@ fn components(molecules: &[(Vec<u8>, usize)], width: usize, min_molecules: usize
     out
 }
 
+/// One fitted component of one window; `sites` are indices into the allele list.
+struct Fitted {
+    contig: String,
+    sites: Vec<usize>,
+    haps: Vec<Vec<u8>>,
+    freq: Vec<f64>,
+    ci: Vec<(f64, f64)>,
+    total: f64,
+}
+
+struct ChainHap {
+    bits: Vec<u8>,
+    freq: f64,
+    lo: f64,
+    hi: f64,
+    /// The window component and haplotype that contributed it last.
+    origin: (usize, usize),
+}
+
+/// Haplotypes joined across overlapping windows.
+struct Chain {
+    contig: String,
+    sites: Vec<usize>,
+    haps: Vec<ChainHap>,
+    weight: f64,
+    windows: usize,
+}
+
+/// The chain, if any, that a window component continues: it must share at least three alleles, hold
+/// every one of the component's alleles up to the chain's end, and reach beyond it.
+fn continues(chains: &[Chain], sites: &[usize], contig: &str) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (c, chain) in chains.iter().enumerate().rev() {
+        if chain.contig != contig {
+            break;
+        }
+        let last = *chain.sites.last().expect("a chain has sites");
+        if last < sites[0] {
+            continue;
+        }
+        let shared = sites.iter().filter(|s| chain.sites.binary_search(s).is_ok()).count();
+        let inside_only = sites.iter().all(|&s| s > last || chain.sites.binary_search(&s).is_ok());
+        if shared >= 3 && inside_only && best.is_none_or(|(_, n)| shared > n) {
+            best = Some((c, shared));
+        }
+    }
+    best.map(|b| b.0)
+}
+
+/// Adds the alleles a fitted window component reaches beyond a chain to the haplotypes that descend
+/// from the chain's. Chain haplotypes the window dropped or merged, and haplotypes new to the window,
+/// go to `residual` as the window component's own.
+fn absorb(chain: &mut Chain, index: usize, f: &Fitted, ids: &[Option<usize>], residual: &mut Vec<(usize, usize)>) {
+    let last = *chain.sites.last().expect("a chain has sites");
+    let fresh: Vec<usize> = (0..f.sites.len()).filter(|&fi| f.sites[fi] > last).collect();
+    let w = chain.weight + f.total;
+    let mut kept: Vec<ChainHap> = Vec::new();
+    for (a, mut hap) in std::mem::take(&mut chain.haps).into_iter().enumerate() {
+        match ids.iter().position(|&id| id == Some(a)) {
+            Some(h) => {
+                hap.bits.extend(fresh.iter().map(|&fi| f.haps[h][fi]));
+                hap.freq = (hap.freq * chain.weight + f.freq[h] * f.total) / w;
+                hap.lo = (hap.lo * chain.weight + f.ci[h].0 * f.total) / w;
+                hap.hi = (hap.hi * chain.weight + f.ci[h].1 * f.total) / w;
+                hap.origin = (index, h);
+                kept.push(hap);
+            }
+            None => residual.push(hap.origin),
+        }
+    }
+    for (h, id) in ids.iter().enumerate() {
+        if id.is_none() {
+            residual.push((index, h));
+        }
+    }
+    chain.haps = kept;
+    chain.sites.extend(fresh.iter().map(|&fi| f.sites[fi]));
+    chain.weight = w;
+    chain.windows += 1;
+}
+
+/// Where the next window starts: half a window further on, so neighbours overlap by half.
+fn next_start(sites: &[Site], i: usize, j: usize, max_span: i64) -> usize {
+    let stride = (max_span / 2).max(1);
+    let mut k = i + 1;
+    while k <= j && sites[k].pos0 - sites[i].pos0 < stride {
+        k += 1;
+    }
+    if k > j {
+        j + 1
+    } else {
+        k
+    }
+}
+
+struct Block {
+    contig: String,
+    sites: Vec<usize>,
+    /// Pattern, frequency, interval.
+    rows: Vec<(Vec<u8>, f64, f64, f64)>,
+    total: f64,
+}
+
 pub fn run(
     reference_path: &Path,
     bam_path: &Path,
@@ -511,17 +656,11 @@ pub fn run(
     let mut bam = bam::IndexedReader::from_path(bam_path)
         .with_context(|| format!("opening {}", bam_path.display()))?;
     let header = bam.header().clone();
-    let mut out = std::io::BufWriter::new(
-        std::fs::File::create(output).with_context(|| format!("creating {}", output.display()))?,
-    );
-    writeln!(
-        out,
-        "block\tcontig\tfirst_pos\tlast_pos\tn_sites\tsites\thaplotype\tpattern\tmolecules\tinformative_molecules\tfrequency\tci_low\tci_high"
-    )?;
     let max_ref = sites.iter().map(|s| s.reference.len() as i64).max().unwrap_or(1);
     let mut cache: Option<ReadCache> = None;
-    let mut linked = vec![false; sites.len()];
-    let mut block_id = 0usize;
+    let mut fitted: Vec<Fitted> = Vec::new();
+    let mut chains: Vec<Chain> = Vec::new();
+    let mut residual: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
     while i < sites.len() {
         let contig = sites[i].contig.clone();
@@ -533,7 +672,7 @@ pub fn run(
         }
         let cache_ref = cache.as_ref().expect("cache built above");
         let (j, lo, hi) = haplotype::window_bounds(&sites, i, cfg.reads.max_span);
-        let window = &sites[i..=j];
+        summary.windows += 1;
         let mut distinct: HashMap<Vec<u8>, usize> = HashMap::new();
         for state in haplotype::window_molecules(cache_ref, i, j, lo, hi).into_values() {
             let row: Vec<u8> = state
@@ -550,7 +689,7 @@ pub fn run(
         }
         let mut molecules: Vec<(Vec<u8>, usize)> = distinct.into_iter().collect();
         molecules.sort();
-        for component in components(&molecules, window.len(), cfg.reads.min_molecules) {
+        for component in components(&molecules, j + 1 - i, cfg.reads.min_molecules) {
             if component.members.len() < 2 {
                 continue;
             }
@@ -564,38 +703,142 @@ pub fn run(
             }
             let mut rows: Vec<(Vec<u8>, usize)> = merged.into_iter().collect();
             rows.sort();
-            let total: usize = rows.iter().map(|(_, c)| c).sum();
             let counts = rows.iter().map(|(_, c)| *c as f64).collect();
             let data = Patterns::new(component.members.len(), rows.into_iter().map(|(r, _)| r).collect(), counts);
-            let model = reconstruct(&data, cfg);
-            let intervals = frequency_intervals(&model, &data, 0x9E37_79B9_7F4A_7C15 ^ (i as u64) << 8);
-            let members: Vec<Site> = component.members.iter().map(|&s| window[s].clone()).collect();
-            let label = haplotype::block_label(&members);
-            let (first, last) = (members[0].pos0 + 1, members[members.len() - 1].pos0 + 1);
-            summary.widest = summary.widest.max(last - first + 1);
-            for &s in &component.members {
-                linked[i + s] = true;
+            let component_sites: Vec<usize> = component.members.iter().map(|&s| i + s).collect();
+            let chain = continues(&chains, &component_sites, &contig);
+            if let Some(c) = chain {
+                if component_sites.iter().all(|s| chains[c].sites.binary_search(s).is_ok()) {
+                    continue; // nothing beyond the chain
+                }
             }
-            block_id += 1;
-            summary.components += 1;
-            let mut order: Vec<usize> = (0..model.haps.len()).collect();
-            order.sort_by(|&a, &b| model.pi[b].partial_cmp(&model.pi[a]).expect("finite"));
-            for (rank, &h) in order.iter().enumerate() {
-                let pattern: String = model.haps[h].iter().map(|&b| if b == 1 { '1' } else { '0' }).collect();
-                writeln!(
-                    out,
-                    "{block_id}\t{contig}\t{first}\t{last}\t{}\t{label}\tH{}\t{pattern}\t{}\t{total}\t{:.6}\t{:.6}\t{:.6}",
-                    members.len(),
-                    rank + 1,
-                    (model.pi[h] * data.total).round() as usize,
-                    model.pi[h],
-                    intervals[h].0,
-                    intervals[h].1
-                )?;
-                summary.haplotypes += 1;
+            // A haplotype's identity is carried forward only if the window can tell it from the
+            // others: of two that agree over the overlap, the rarer is left to be found again.
+            let carried: Vec<usize> = chain.map_or_else(Vec::new, |c| {
+                let overlap: Vec<usize> = component_sites
+                    .iter()
+                    .filter_map(|s| chains[c].sites.binary_search(s).ok())
+                    .collect();
+                let haps = &chains[c].haps;
+                let mut order: Vec<usize> = (0..haps.len()).collect();
+                order.sort_by(|&a, &b| haps[b].freq.partial_cmp(&haps[a].freq).expect("finite"));
+                let mut kept: Vec<usize> = Vec::new();
+                for a in order {
+                    // A rare haplotype must stand further apart: near-copies of a major one are
+                    // usually its errors or recombinants, and carrying them swaps identities.
+                    let apart = if haps[a].freq >= 0.05 { 2 } else { (overlap.len() / 2).clamp(2, 5) };
+                    let distinct = kept
+                        .iter()
+                        .all(|&k| overlap.iter().filter(|&&ci| haps[a].bits[ci] != haps[k].bits[ci]).count() >= apart);
+                    if haps[a].freq >= 0.05 && !distinct {
+                        // Two major haplotypes the window cannot tell apart: no join is safe.
+                        return Vec::new();
+                    }
+                    if haps[a].freq >= cfg.reads.min_haplotype_fraction && distinct {
+                        kept.push(a);
+                    }
+                }
+                kept.sort_unstable();
+                kept
+            });
+            let chain = chain.filter(|_| !carried.is_empty());
+            let seeds: Vec<(Vec<u8>, f64)> = chain.map_or_else(Vec::new, |c| {
+                carried
+                    .iter()
+                    .map(|&a| {
+                        let bits = component_sites
+                            .iter()
+                            .map(|s| chains[c].sites.binary_search(s).map_or(MISSING, |ci| chains[c].haps[a].bits[ci]))
+                            .collect();
+                        (bits, chains[c].haps[a].freq)
+                    })
+                    .collect()
+            });
+            let model = reconstruct(&data, cfg, &seeds);
+            let ids: Vec<Option<usize>> = model.ids.iter().map(|id| id.map(|j| carried[j])).collect();
+            let intervals = frequency_intervals(&model, &data, 0x9E37_79B9_7F4A_7C15 ^ (i as u64) << 8);
+            let index = fitted.len();
+            fitted.push(Fitted {
+                contig: contig.clone(),
+                sites: component_sites,
+                haps: model.haps,
+                freq: model.pi,
+                ci: intervals,
+                total: data.total,
+            });
+            match chain {
+                Some(c) => absorb(&mut chains[c], index, &fitted[index], &ids, &mut residual),
+                None => {
+                    let f = &fitted[index];
+                    chains.push(Chain {
+                        contig: f.contig.clone(),
+                        sites: f.sites.clone(),
+                        haps: (0..f.haps.len())
+                            .map(|h| ChainHap { bits: f.haps[h].clone(), freq: f.freq[h], lo: f.ci[h].0, hi: f.ci[h].1, origin: (index, h) })
+                            .collect(),
+                        weight: f.total,
+                        windows: 1,
+                    });
+                }
             }
         }
-        i = j + 1;
+        i = next_start(&sites, i, j, cfg.reads.max_span);
+    }
+    let mut blocks: Vec<Block> = chains
+        .into_iter()
+        .map(|c| Block {
+            contig: c.contig,
+            sites: c.sites,
+            total: c.weight / c.windows as f64,
+            rows: c.haps.into_iter().map(|h| (h.bits, h.freq, h.lo, h.hi)).collect(),
+        })
+        .collect();
+    let mut leftover: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (index, h) in residual {
+        leftover.entry(index).or_default().push(h);
+    }
+    for (index, haps) in leftover {
+        let f = &fitted[index];
+        blocks.push(Block {
+            contig: f.contig.clone(),
+            sites: f.sites.clone(),
+            total: f.total,
+            rows: haps.iter().map(|&h| (f.haps[h].clone(), f.freq[h], f.ci[h].0, f.ci[h].1)).collect(),
+        });
+    }
+    blocks.sort_by(|a, b| (a.sites[0], a.sites.len()).cmp(&(b.sites[0], b.sites.len())));
+    let mut out = std::io::BufWriter::new(
+        std::fs::File::create(output).with_context(|| format!("creating {}", output.display()))?,
+    );
+    writeln!(
+        out,
+        "block\tcontig\tfirst_pos\tlast_pos\tn_sites\tsites\thaplotype\tpattern\tmolecules\tinformative_molecules\tfrequency\tci_low\tci_high"
+    )?;
+    let mut linked = vec![false; sites.len()];
+    for (n, block) in blocks.iter_mut().enumerate() {
+        block.rows.sort_by(|a, b| b.1.partial_cmp(&a.1).expect("finite"));
+        let members: Vec<Site> = block.sites.iter().map(|&s| sites[s].clone()).collect();
+        let label = haplotype::block_label(&members);
+        let (first, last) = (members[0].pos0 + 1, members[members.len() - 1].pos0 + 1);
+        summary.widest = summary.widest.max(last - first + 1);
+        for &s in &block.sites {
+            linked[s] = true;
+        }
+        summary.components += 1;
+        for (rank, (bits, freq, lo, hi)) in block.rows.iter().enumerate() {
+            let pattern: String = bits.iter().map(|&b| if b == 1 { '1' } else { '0' }).collect();
+            writeln!(
+                out,
+                "{}\t{}\t{first}\t{last}\t{}\t{label}\tH{}\t{pattern}\t{}\t{}\t{freq:.6}\t{lo:.6}\t{hi:.6}",
+                n + 1,
+                block.contig,
+                members.len(),
+                rank + 1,
+                (freq * block.total).round() as usize,
+                block.total.round() as usize,
+            )?;
+            summary.haplotypes += 1;
+        }
     }
     summary.unlinked_sites = linked.iter().filter(|&&l| !l).count();
     out.flush()?;
@@ -642,7 +885,7 @@ mod tests {
             (&[0, 0, 0, 1], 3.0),
             (&[1, 1, 0, 1], 2.0),
         ]);
-        let m = reconstruct(&d, &cfg());
+        let m = reconstruct(&d, &cfg(), &[]);
         assert_eq!(m.haps.len(), 2, "{:?}", m.haps);
         let (major, minor) = if m.pi[0] > m.pi[1] { (0, 1) } else { (1, 0) };
         assert_eq!(m.haps[major], vec![0, 0, 0, 0]);
@@ -658,6 +901,6 @@ mod tests {
             (&[0, 1, 0], 3.0),
             (&[0, 0, 1], 3.0),
         ]);
-        assert_eq!(reconstruct(&d, &cfg()).haps.len(), 1);
+        assert_eq!(reconstruct(&d, &cfg(), &[]).haps.len(), 1);
     }
 }
