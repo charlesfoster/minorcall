@@ -99,7 +99,11 @@ enum Command {
     ///
     /// Fits a mixture of haplotypes to what molecules show, including molecules that cover only part
     /// of a group of linked alleles; reports each haplotype with a bootstrap frequency interval.
-    /// Components never cross a window of --max-span. Output has the columns of `haplotype`.
+    /// Windows of --max-span overlap by half and are joined into longer haplotypes where the major
+    /// ones can be told apart. A rare haplotype seen in two or more windows is written against the
+    /// haplotype it resembles; `inferred_sites` counts the alleles copied from it rather than seen,
+    /// and that parent's frequency is not reduced, so frequencies in a block can sum above 1.
+    /// Other columns as in `haplotype`.
     Reconstruct(ReconstructArgs),
     /// Add amino-acid consequences (INFO/MCSQ) from a GFF3 annotation.
     ///

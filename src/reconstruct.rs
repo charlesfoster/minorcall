@@ -620,6 +620,90 @@ fn absorb(chain: &mut Chain, index: usize, f: &Fitted, ids: &[Option<usize>], re
     chain.windows += 1;
 }
 
+/// A rare haplotype seen in some windows of a chain, written out against the chain haplotype it resembles.
+struct Attached {
+    parent: usize,
+    bits: Vec<u8>,
+    seen: Vec<bool>,
+    freq: f64,
+    lo: f64,
+    hi: f64,
+    weight: f64,
+    /// The window haplotypes it was made of.
+    members: Vec<(usize, usize)>,
+}
+
+/// Haplotypes the window fits found but the chain did not carry (a sub-lineage of a major haplotype,
+/// or a rare one) are attached to the chain haplotype they differ least from over their own window,
+/// and take its alleles elsewhere; the alleles they were actually seen at are recorded, the rest are
+/// inferred. Ones with no close relative in the chain are returned for reporting on their own.
+fn attach(
+    chain: &mut Chain,
+    candidates: &[(usize, usize)],
+    fitted: &[Fitted],
+) -> (Vec<Attached>, Vec<(usize, usize)>) {
+    let mut attached: Vec<Attached> = Vec::new();
+    let mut alone: Vec<(usize, usize)> = Vec::new();
+    let base: Vec<(Vec<u8>, f64)> = chain.haps.iter().map(|h| (h.bits.clone(), h.freq)).collect();
+    let mut ordered = candidates.to_vec();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then(fitted[b.0].freq[b.1].partial_cmp(&fitted[a.0].freq[a.1]).expect("finite")));
+    for (index, h) in ordered {
+        let f = &fitted[index];
+        let at: Vec<usize> = f.sites.iter().filter_map(|s| chain.sites.binary_search(s).ok()).collect();
+        if at.len() != f.sites.len() {
+            alone.push((index, h));
+            continue;
+        }
+        let distance = |p: usize| at.iter().zip(&f.haps[h]).filter(|&(&ci, &b)| base[p].0[ci] != b).count();
+        let parent = (0..base.len())
+            .min_by(|&a, &b| distance(a).cmp(&distance(b)).then(base[b].1.partial_cmp(&base[a].1).expect("finite")))
+            .expect("a chain has haplotypes");
+        let d = distance(parent);
+        if d == 0 {
+            continue; // the same as a carried haplotype over this window
+        }
+        if d > (at.len() * 3 / 10).max(3) {
+            alone.push((index, h));
+            continue;
+        }
+        let existing = attached.iter_mut().find(|a| {
+            a.parent == parent
+                && at.iter().filter(|&&ci| a.seen[ci]).count() >= 3
+                && at.iter().zip(&f.haps[h]).all(|(&ci, &b)| !a.seen[ci] || a.bits[ci] == b)
+        });
+        match existing {
+            Some(a) => {
+                for (&ci, &b) in at.iter().zip(&f.haps[h]) {
+                    a.bits[ci] = b;
+                    a.seen[ci] = true;
+                }
+                let w = a.weight + f.total;
+                a.freq = (a.freq * a.weight + f.freq[h] * f.total) / w;
+                a.lo = (a.lo * a.weight + f.ci[h].0 * f.total) / w;
+                a.hi = (a.hi * a.weight + f.ci[h].1 * f.total) / w;
+                a.weight = w;
+                a.members.push((index, h));
+            }
+            None => {
+                let mut bits = base[parent].0.clone();
+                let mut seen = vec![false; bits.len()];
+                for (&ci, &b) in at.iter().zip(&f.haps[h]) {
+                    bits[ci] = b;
+                    seen[ci] = true;
+                }
+                attached.push(Attached { parent, bits, seen, freq: f.freq[h], lo: f.ci[h].0, hi: f.ci[h].1, weight: f.total, members: vec![(index, h)] });
+            }
+        }
+    }
+    // Only a haplotype seen in two or more windows, at 3% or more, is written into the chain; one
+    // seen once is as likely an error or a recombinant of the window.
+    let (kept, dropped): (Vec<Attached>, Vec<Attached>) =
+        attached.into_iter().partition(|a| a.members.len() >= 2 && a.freq >= 0.03);
+    alone.extend(dropped.into_iter().flat_map(|a| a.members));
+    let attached = kept;
+    (attached, alone)
+}
+
 /// Where the next window starts: half a window further on, so neighbours overlap by half.
 fn next_start(sites: &[Site], i: usize, j: usize, max_span: i64) -> usize {
     let stride = (max_span / 2).max(1);
@@ -637,8 +721,8 @@ fn next_start(sites: &[Site], i: usize, j: usize, max_span: i64) -> usize {
 struct Block {
     contig: String,
     sites: Vec<usize>,
-    /// Pattern, frequency, interval.
-    rows: Vec<(Vec<u8>, f64, f64, f64)>,
+    /// Pattern, frequency, interval, and how many alleles were inferred from a relative.
+    rows: Vec<(Vec<u8>, f64, f64, f64, usize)>,
     total: f64,
 }
 
@@ -661,6 +745,7 @@ pub fn run(
     let mut fitted: Vec<Fitted> = Vec::new();
     let mut chains: Vec<Chain> = Vec::new();
     let mut residual: Vec<(usize, usize)> = Vec::new();
+    let mut chain_of: Vec<usize> = Vec::new();
     let mut i = 0usize;
     while i < sites.len() {
         let contig = sites[i].contig.clone();
@@ -767,8 +852,12 @@ pub fn run(
                 total: data.total,
             });
             match chain {
-                Some(c) => absorb(&mut chains[c], index, &fitted[index], &ids, &mut residual),
+                Some(c) => {
+                    chain_of.push(c);
+                    absorb(&mut chains[c], index, &fitted[index], &ids, &mut residual);
+                }
                 None => {
+                    chain_of.push(chains.len());
                     let f = &fitted[index];
                     chains.push(Chain {
                         contig: f.contig.clone(),
@@ -784,18 +873,24 @@ pub fn run(
         }
         i = next_start(&sites, i, j, cfg.reads.max_span);
     }
-    let mut blocks: Vec<Block> = chains
-        .into_iter()
-        .map(|c| Block {
-            contig: c.contig,
-            sites: c.sites,
-            total: c.weight / c.windows as f64,
-            rows: c.haps.into_iter().map(|h| (h.bits, h.freq, h.lo, h.hi)).collect(),
-        })
-        .collect();
-    let mut leftover: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut by_chain: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
     for (index, h) in residual {
-        leftover.entry(index).or_default().push(h);
+        by_chain.entry(chain_of[index]).or_default().push((index, h));
+    }
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut leftover: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (c, mut chain) in chains.into_iter().enumerate() {
+        let (attached, alone) = attach(&mut chain, &by_chain.remove(&c).unwrap_or_default(), &fitted);
+        for (index, h) in alone {
+            leftover.entry(index).or_default().push(h);
+        }
+        let mut rows: Vec<(Vec<u8>, f64, f64, f64, usize)> =
+            chain.haps.into_iter().map(|h| (h.bits, h.freq, h.lo, h.hi, 0)).collect();
+        rows.extend(attached.into_iter().map(|a| {
+            let inferred = a.seen.iter().filter(|&&s| !s).count();
+            (a.bits, a.freq, a.lo, a.hi, inferred)
+        }));
+        blocks.push(Block { contig: chain.contig, sites: chain.sites, total: chain.weight / chain.windows as f64, rows });
     }
     for (index, haps) in leftover {
         let f = &fitted[index];
@@ -803,7 +898,7 @@ pub fn run(
             contig: f.contig.clone(),
             sites: f.sites.clone(),
             total: f.total,
-            rows: haps.iter().map(|&h| (f.haps[h].clone(), f.freq[h], f.ci[h].0, f.ci[h].1)).collect(),
+            rows: haps.iter().map(|&h| (f.haps[h].clone(), f.freq[h], f.ci[h].0, f.ci[h].1, 0)).collect(),
         });
     }
     blocks.sort_by(|a, b| (a.sites[0], a.sites.len()).cmp(&(b.sites[0], b.sites.len())));
@@ -812,7 +907,7 @@ pub fn run(
     );
     writeln!(
         out,
-        "block\tcontig\tfirst_pos\tlast_pos\tn_sites\tsites\thaplotype\tpattern\tmolecules\tinformative_molecules\tfrequency\tci_low\tci_high"
+        "block\tcontig\tfirst_pos\tlast_pos\tn_sites\tsites\thaplotype\tpattern\tmolecules\tinformative_molecules\tfrequency\tci_low\tci_high\tinferred_sites"
     )?;
     let mut linked = vec![false; sites.len()];
     for (n, block) in blocks.iter_mut().enumerate() {
@@ -825,11 +920,11 @@ pub fn run(
             linked[s] = true;
         }
         summary.components += 1;
-        for (rank, (bits, freq, lo, hi)) in block.rows.iter().enumerate() {
+        for (rank, (bits, freq, lo, hi, inferred)) in block.rows.iter().enumerate() {
             let pattern: String = bits.iter().map(|&b| if b == 1 { '1' } else { '0' }).collect();
             writeln!(
                 out,
-                "{}\t{}\t{first}\t{last}\t{}\t{label}\tH{}\t{pattern}\t{}\t{}\t{freq:.6}\t{lo:.6}\t{hi:.6}",
+                "{}\t{}\t{first}\t{last}\t{}\t{label}\tH{}\t{pattern}\t{}\t{}\t{freq:.6}\t{lo:.6}\t{hi:.6}\t{inferred}",
                 n + 1,
                 block.contig,
                 members.len(),
