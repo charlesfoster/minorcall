@@ -100,10 +100,10 @@ enum Command {
     /// Fits a mixture of haplotypes to what molecules show, including molecules that cover only part
     /// of a group of linked alleles; reports each haplotype with a bootstrap frequency interval.
     /// Windows of --max-span overlap by half and are joined into longer haplotypes where the major
-    /// ones can be told apart. A rare haplotype seen in two or more windows is written against the
-    /// haplotype it resembles; `inferred_sites` counts the alleles copied from it rather than seen,
-    /// and that parent's frequency is not reduced, so frequencies in a block can sum above 1.
-    /// Other columns as in `haplotype`.
+    /// ones can be told apart; a join stops where two major haplotypes agree over a stretch longer
+    /// than a fragment. A rare haplotype too unlike any of the chain's (a minor strain first found
+    /// part-way along) is followed across windows as a block of its own. Other columns as in
+    /// `haplotype`.
     Reconstruct(ReconstructArgs),
     /// Add amino-acid consequences (INFO/MCSQ) from a GFF3 annotation.
     ///
@@ -242,9 +242,15 @@ struct ReconstructArgs {
     #[arg(long, default_value_t = 12)]
     max_haplotypes: usize,
     /// Chance that a molecule shows the wrong base at an allele it informs, from sequencing and
-    /// library error together. Reported frequencies are corrected for it.
+    /// library error together. Reported frequencies are corrected for it. The default allows for
+    /// amplicon and RT-PCR error (real amplicon data gave far more spurious haplotypes at 0.002);
+    /// for clean shotgun libraries about 0.003 found more true haplotypes in simulations.
     #[arg(long, default_value_t = 0.01)]
     error_rate: f64,
+    /// Also write rare haplotypes seen in only one window and below 5%: the least reliable output,
+    /// mostly library errors and recombinants, off by default.
+    #[arg(long)]
+    keep_local: bool,
     /// Suppress the terminal summary.
     #[arg(short, long)]
     quiet: bool,
@@ -498,6 +504,7 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
         },
         max_haplotypes: args.max_haplotypes,
         error_rate: args.error_rate,
+        keep_local: args.keep_local,
     };
     let summary =
         minorcall::reconstruct::run(&args.reference, &args.bam, &args.vcf, &args.output, &cfg)?;
