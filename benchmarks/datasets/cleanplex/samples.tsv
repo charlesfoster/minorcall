@@ -1,0 +1,11 @@
+sample	run	group	ref	truth	control
+vf0_1	SRR13168424	vf0	NC_045512.2.fa	-	vf0_2
+vf0_2	SRR13168423	vf0	NC_045512.2.fa	-	vf0_1
+vf1_1	SRR13168422	vf1	NC_045512.2.fa	truth.tsv	vf0_1
+vf1_2	SRR13168421	vf1	NC_045512.2.fa	truth.tsv	vf0_1
+vf2_5_1	SRR13168413	vf2_5	NC_045512.2.fa	truth.tsv	vf0_1
+vf2_5_2	SRR13168412	vf2_5	NC_045512.2.fa	truth.tsv	vf0_1
+vf5_1	SRR13168404	vf5	NC_045512.2.fa	truth.tsv	vf0_1
+vf5_2	SRR13168403	vf5	NC_045512.2.fa	truth.tsv	vf0_1
+vf10_1	SRR13168418	vf10	NC_045512.2.fa	truth.tsv	vf0_1
+vf10_2	SRR13168416	vf10	NC_045512.2.fa	truth.tsv	vf0_1

@@ -1,0 +1,8 @@
+sample	run	group	ref	truth
+m1to64_r1	SRR14854220	m1to64	NC_045512.2.fa	truth.tsv
+m1to64_r2	SRR14854219	m1to64	NC_045512.2.fa	truth.tsv
+m1to32_r2	SRR14854221	m1to32	NC_045512.2.fa	truth.tsv
+m1to16_r2	SRR14854223	m1to16	NC_045512.2.fa	truth.tsv
+m1to4_r2	SRR14854213	m1to4	NC_045512.2.fa	truth.tsv
+pure15_r1	SRR14854226	pure15	NC_045512.2.fa	-
+pure15_r2	SRR14854225	pure15	NC_045512.2.fa	-

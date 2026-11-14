@@ -2,8 +2,12 @@
 **/__pycache__/
 *.pyc
 
-# Benchmarks, harness and their data live outside version control until a release ships them.
-/benchmarks/
+# Legacy benchmark harness and result folders, plus the suite's own pixi env and outputs.
+/benchmarks/harness/
+/benchmarks/dev_*/
+/benchmarks/final_*/
+/benchmarks/.pixi/
+/benchmarks/work/
 *.bam
 *.bai
 *.cram
