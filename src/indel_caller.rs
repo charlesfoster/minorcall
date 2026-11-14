@@ -153,16 +153,23 @@ fn hypotheses(
             caps: caps(&positions),
         }
     };
+    let inside: Vec<&Event> = neighbours
+        .iter()
+        .copied()
+        .filter(|other| other.start >= lo && other.end() <= hi)
+        .collect();
     let mut out = vec![build(&[], false), build(&[allele], true)];
-    for &other in neighbours {
-        if other.start < lo || other.end() > hi {
-            continue;
-        }
-        out.push(build(&[other], false));
-        if allele.compatible(other) {
-            let mut pair = [allele, other];
-            pair.sort();
-            out.push(build(&pair, true));
+    out.extend(inside.iter().map(|&other| build(&[other], false)));
+    // The allele together with a neighbour can spell what a single allele (or
+    // the reference) spells: in a run, one base inserted and two deleted is
+    // one base deleted. A read showing that is explained by the single allele
+    // and says nothing for this one.
+    for &other in inside.iter().filter(|&&other| allele.compatible(other)) {
+        let mut pair = [allele, other];
+        pair.sort();
+        let pair = build(&pair, true);
+        if out.iter().all(|h| h.bases != pair.bases) {
+            out.push(pair);
         }
     }
     out

@@ -69,8 +69,9 @@ const COMMON_MIN_FRACTION: f64 = 0.01;
 const BESIDE_MIN_READS: u32 = 3;
 const BESIDE_MIN_FRACTION: f64 = 0.02;
 const BESIDE_REACH: usize = 5;
-/// Counts at or above this are pooled when grouping sites for the dispersion fit.
-const SITE_COUNT_CAP: u32 = 10;
+/// Site counts up to this are kept exactly when grouping sites for the
+/// dispersion fit; larger ones are rounded on a 5% geometric grid.
+const SITE_COUNT_EXACT: u32 = 40;
 /// Fewer fitted sites than this in a class borrow another class's variation.
 const MIN_DISPERSION_SITES: u64 = 100;
 /// Upper limit of the fitted gamma variance for events within homopolymer
@@ -85,11 +86,22 @@ const RUN_DISPERSION_MAX: f64 = 1.0;
 /// Assumed share of sites carrying a real indel the exclusion rule missed.
 const CONTAMINATION: f64 = 3e-3;
 
-/// Indel counts are sparse, so a handful of real low-frequency indels would
-/// otherwise drive the fit: counts above a few times the expectation count as
-/// "at least this many".
+/// A handful of real low-frequency indels would otherwise drive the fit:
+/// counts above a few times the expectation count as "at least this many".
+/// The limit follows the expectation, so that at high depth, where a class
+/// expects hundreds of error reads per site, the spread between sites is
+/// still seen.
 fn censor(mu: f64) -> u32 {
-    (3.0 + (2.0 * mu).ceil()).min(f64::from(SITE_COUNT_CAP)) as u32
+    (3.0 + (2.0 * mu).ceil()).min(1e9) as u32
+}
+
+/// A site count as grouped for the dispersion fit.
+fn grouped_count(k: u32) -> u32 {
+    if k <= SITE_COUNT_EXACT {
+        k
+    } else {
+        1.05f64.powf((f64::from(k).ln() / 1.05f64.ln()).round()).round() as u32
+    }
 }
 
 fn same(a: u8, b: u8) -> bool {
@@ -570,7 +582,7 @@ pub(crate) fn train(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Re
     // Counts per fold and class over the sites that do not look variant, and
     // the sites grouped by (fold, kind, class, count, ln depth in tenths).
     let mut folds = vec![[[Counts::default(); CELLS]; 2]; FOLDS];
-    let mut groups: HashMap<(u8, u8, u8, u8, i16), u64> = HashMap::new();
+    let mut groups: HashMap<(u8, u8, u8, u32, i16), u64> = HashMap::new();
     let min_raw = cfg.min_alt_count.clamp(1, 2) as u32;
     let mut candidates: Vec<Vec<Candidate>> = Vec::with_capacity(contigs);
     let mut beside: Vec<Vec<(u32, u32)>> = Vec::with_capacity(contigs);
@@ -639,7 +651,7 @@ pub(crate) fn train(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Re
                     events: u64::from(k),
                     sites: 1,
                 });
-                let key = (fold as u8, kind as u8, cell as u8, k.min(SITE_COUNT_CAP) as u8, ln_depth);
+                let key = (fold as u8, kind as u8, cell as u8, grouped_count(k), ln_depth);
                 *groups.entry(key).or_insert(0) += 1;
             });
         }
@@ -657,7 +669,7 @@ pub(crate) fn train(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Re
         let (kind, cell) = (kind as usize, cell as usize);
         let mu = (f64::from(ln_depth) / 10.0).exp() * fitted[fold as usize].0[kind][cell];
         let class = dispersion_class(cell);
-        stats[kind][class].push((u32::from(k), mu, count));
+        stats[kind][class].push((k, mu, count));
         if mu >= 1e-3 {
             sites[kind][class] += count;
         }
