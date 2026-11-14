@@ -4,10 +4,11 @@
 //! on three things: the error test (how many alternate molecules sequencing error alone could
 //! produce at this depth), `--min-alt-count`, and a `--min-af` floor. The error-test part uses
 //! the sample's mean mismatch rate from the calibration pass, split over the three possible
-//! alternate bases, as the rate of a Poisson null, and the same corrected threshold as the call
-//! (alpha over the number of SNV tests). It is an optimistic bound: it ignores the per-site
-//! variation in quality and context that the call itself uses, and it models sequencing error
-//! only, so PCR and reverse-transcription errors are not in it.
+//! alternate bases, as the mean of the null count, widened by the fitted site-to-site variation
+//! of the error rate, and the same corrected threshold as the call (alpha over the number of
+//! SNV tests). It is an approximation: it ignores the differences in quality and context that
+//! the call itself uses, and it models sequencing error only, so PCR and reverse-transcription
+//! errors are not in it.
 
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -45,6 +46,8 @@ pub struct Inputs<'a> {
     pub min_depth: usize,
     pub min_alt_count: usize,
     pub min_af: f64,
+    /// Site-to-site variance of the error rate (0 = none).
+    pub dispersion: f64,
 }
 
 /// Fewest alternate molecules whose upper-tail probability under `lambda` expected errors is
@@ -70,9 +73,29 @@ fn chance_of_at_least(n: u32, p: f64, k: u32) -> f64 {
 /// A true allele counts as detectable at a depth when it has at least this chance of enough molecules.
 const POWER: f64 = 0.8;
 
-pub(crate) fn molecules_needed(lambda: f64, threshold: f64) -> u32 {
+pub(crate) fn molecules_needed(lambda: f64, threshold: f64, dispersion: f64) -> u32 {
     if lambda <= 0.0 {
         return 1;
+    }
+    if dispersion > 0.0 {
+        // The error rate varies from site to site (gamma variance `dispersion`),
+        // so the null count is negative binomial: the first count whose tail is
+        // below the threshold, by doubling and bisection.
+        let below = |k: u32| crate::error_model::ln_count_tail(k as usize, lambda, dispersion) < threshold.ln();
+        let mut hi = 1u32;
+        while !below(hi) && hi < 1 << 24 {
+            hi *= 2;
+        }
+        let mut lo = hi / 2;
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if below(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return hi;
     }
     let top = (lambda + 12.0 * lambda.sqrt() + 60.0).ceil() as usize;
     let ln_lambda = lambda.ln();
@@ -110,7 +133,7 @@ pub fn assess(input: &Inputs<'_>) -> Option<Sensitivity> {
     }
     let needed_by_bin: BTreeMap<i32, u32> = by_bin
         .iter()
-        .map(|(&bin, &(sum, n))| (bin, molecules_needed(sum / n as f64 * per_alt, threshold)))
+        .map(|(&bin, &(sum, n))| (bin, molecules_needed(sum / n as f64 * per_alt, threshold, input.dispersion)))
         .collect();
     let needed = |depth: u32| {
         let bin = ((depth.max(1) as f64).ln() / 1.02f64.ln()).floor() as i32;
@@ -185,11 +208,11 @@ mod tests {
         // A sample with 0.119% mismatches, 89,709 tests and alpha 0.05 (a real 1,600x passage).
         let per_alt = 57_545.0 / 48_246_110.0 / 3.0;
         let threshold = 0.05 / 89_709.0;
-        assert_eq!(molecules_needed(100.0 * per_alt, threshold), 4);
-        assert_eq!(molecules_needed(1000.0 * per_alt, threshold), 7);
-        assert_eq!(molecules_needed(1622.0 * per_alt, threshold), 8);
-        assert_eq!(molecules_needed(50_000.0 * per_alt, threshold), 46);
-        assert_eq!(molecules_needed(0.0, threshold), 1);
+        assert_eq!(molecules_needed(100.0 * per_alt, threshold, 0.0), 4);
+        assert_eq!(molecules_needed(1000.0 * per_alt, threshold, 0.0), 7);
+        assert_eq!(molecules_needed(1622.0 * per_alt, threshold, 0.0), 8);
+        assert_eq!(molecules_needed(50_000.0 * per_alt, threshold, 0.0), 46);
+        assert_eq!(molecules_needed(0.0, threshold, 0.0), 1);
     }
 
     #[test]
@@ -205,6 +228,7 @@ mod tests {
             min_depth: 10,
             min_alt_count: 10,
             min_af: 0.0,
+            dispersion: 0.0,
         };
         let s = assess(&input).unwrap();
         assert_eq!(s.binding, "--min-alt-count");

@@ -1,6 +1,7 @@
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use minorcall::artifact::StrandTest;
+use minorcall::ReadKind;
 use minorcall::noise_floor;
 use minorcall::profile::{self, Profile};
 use minorcall::report::{self, Report, Style};
@@ -33,6 +34,16 @@ impl From<ProfileArg> for Profile {
             ProfileArg::UltraLow => Profile::UltraLow,
         }
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PlatformArg {
+    /// Tell from the alignments
+    Auto,
+    /// Short accurate reads
+    Illumina,
+    /// Oxford Nanopore reads
+    Ont,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -295,9 +306,9 @@ struct CallArgs {
     /// Minimum mapping quality.
     #[arg(long, default_value_t = 20, help_heading = "Read and call filters")]
     min_mapq: u8,
-    /// Minimum base quality.
-    #[arg(long, default_value_t = 10, help_heading = "Read and call filters")]
-    min_baseq: u8,
+    /// Minimum base quality [default: 10; 20 for long reads].
+    #[arg(long, help_heading = "Read and call filters")]
+    min_baseq: Option<u8>,
     /// Minimum molecule depth at a site.
     #[arg(long, default_value_t = 10, help_heading = "Read and call filters")]
     min_depth: usize,
@@ -326,6 +337,9 @@ struct CallArgs {
     /// variants for every caller; use replicates or a control.
     #[arg(long, value_enum, help_heading = "Calling goals")]
     profile: Option<ProfileArg>,
+    /// Sequencing platform, which decides the error models used.
+    #[arg(long, value_enum, default_value = "auto", help_heading = "Input and output")]
+    platform: PlatformArg,
     /// Call substitutions only. By default short indels are called too.
     #[arg(long, help_heading = "Indels")]
     no_indels: bool,
@@ -530,10 +544,19 @@ fn run_call(args: CallArgs) -> Result<()> {
             bail!("--control {} is the sample itself", control.display());
         }
     }
+    let reads = match args.platform {
+        PlatformArg::Auto => minorcall::preflight::detect_read_kind(&bam)?,
+        PlatformArg::Illumina => ReadKind::Short,
+        PlatformArg::Ont => ReadKind::Long,
+    };
     let cfg = CallerConfig {
+        reads,
         controls: args.control.clone(),
         min_mapq: args.min_mapq,
-        min_baseq: args.min_baseq,
+        min_baseq: args.min_baseq.unwrap_or(match reads {
+            ReadKind::Short => 10,
+            ReadKind::Long => 20,
+        }),
         min_depth: args.min_depth,
         min_alt_count: args.min_alt_count,
         alpha: args.alpha,
@@ -542,7 +565,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         exclude_duplicates: !args.include_duplicates,
         threads: args.threads,
         chunk_size: args.chunk_size,
-        call_indels: !args.no_indels,
+        call_indels: !args.no_indels && reads == ReadKind::Short,
         max_indel_len: args.max_indel_len,
         linkage_rescue: !args.disable_linkage_rescue,
         emit_filtered: args.no_default_filter,
@@ -649,7 +672,7 @@ fn run_call(args: CallArgs) -> Result<()> {
             "controls": args.control,
             "sample": args.sample,
             "settings": {
-                "min_mapq": cfg.min_mapq, "min_baseq": cfg.min_baseq,
+                "reads": format!("{:?}", cfg.reads).to_lowercase(), "min_mapq": cfg.min_mapq, "min_baseq": cfg.min_baseq,
                 "min_depth": cfg.min_depth, "min_alt_count": cfg.min_alt_count,
                 "alpha": cfg.alpha, "strand_alpha": cfg.strand_alpha,
                 "max_depth": cfg.max_depth, "threads": cfg.threads,
@@ -678,6 +701,8 @@ fn run_call(args: CallArgs) -> Result<()> {
             report::render(
                 &Report {
                     summary: &summary,
+                    long_reads: cfg.reads == ReadKind::Long,
+                    indels_unavailable: cfg.reads == ReadKind::Long && !args.no_indels,
                     call_indels: cfg.call_indels,
                     emit_filtered: cfg.emit_filtered,
                     max_indel_len: cfg.max_indel_len,

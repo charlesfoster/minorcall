@@ -40,7 +40,7 @@ pub mod stats;
 mod summary;
 pub(crate) mod vcf_io;
 
-pub use config::{CallerConfig, OutputFormat, ProgressEvent, Stage};
+pub use config::{CallerConfig, OutputFormat, ProgressEvent, ReadKind, Stage};
 pub use error_model::{ContextSummary, FactorSummary};
 pub use snv_model::{SnvCalibrationSummary, SnvErrorModel};
 pub use indel_model::{IndelModelSummary, FAMILIES_PER_SITE as INDEL_TESTS_PER_SITE};
@@ -425,6 +425,7 @@ pub fn call_to_vcf_with_progress(
             min_depth: cfg.min_depth,
             min_alt_count: cfg.min_alt_count,
             min_af: cfg.min_af,
+            dispersion: summary.snv_context_model.as_ref().map_or(0.0, |m| m.dispersion),
         });
     }
     Ok(summary)

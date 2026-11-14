@@ -1,9 +1,9 @@
 //! Checks made before any work, so the usual mistakes are reported in plain words rather than as
 //! the failure of whatever step happened to touch the input first.
 
-use crate::config::OutputFormat;
+use crate::config::{OutputFormat, ReadKind};
 use anyhow::{bail, Result};
-use rust_htslib::bam;
+use rust_htslib::bam::{self, Read};
 use std::path::Path;
 
 /// The reference, the BAM and its index, the output directory and the output format.
@@ -80,4 +80,40 @@ mod tests {
         assert!(!ok("calls.vcf", OutputFormat::VcfGz));
         assert!(!ok("missing_directory/calls.vcf", OutputFormat::Vcf));
     }
+}
+
+/// Primary alignments looked at to tell the kind of reads.
+const READ_KIND_SAMPLE: usize = 20_000;
+
+/// Long reads when the reads are unpaired and most alignments carry an insertion
+/// or deletion. A short accurate read rarely has one (up to four in ten for a
+/// strain far from the reference); a nanopore read nearly always does, and that
+/// (not its length) is what breaks the short-read alignment-quality model.
+pub fn detect_read_kind(bam_path: &Path) -> Result<ReadKind> {
+    let mut reader = bam::Reader::from_path(bam_path)?;
+    let (mut seen, mut with_indel) = (0usize, 0usize);
+    let mut record = bam::Record::new();
+    while seen < READ_KIND_SAMPLE {
+        match reader.read(&mut record) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(e.into()),
+            None => break,
+        }
+        if record.is_unmapped() || record.is_secondary() || record.is_supplementary() {
+            continue;
+        }
+        if record.is_paired() {
+            return Ok(ReadKind::Short);
+        }
+        seen += 1;
+        with_indel += record
+            .raw_cigar()
+            .iter()
+            .any(|op| matches!(op & 0xf, 1 | 2)) as usize;
+    }
+    Ok(if seen > 0 && with_indel * 2 > seen {
+        ReadKind::Long
+    } else {
+        ReadKind::Short
+    })
 }

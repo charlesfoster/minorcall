@@ -2,6 +2,7 @@
 
 use crate::bam_io;
 use crate::chunk::ChunkContext;
+use crate::config::ReadKind;
 use crate::error_model::{ErrorModel, SiteContext};
 use crate::read_identity::{molecule_key, read_key, KeyMap, SiteMolecules};
 use crate::reference::{base_index, is_acgt};
@@ -129,7 +130,7 @@ impl AlignmentCache {
         r: &Record,
         reference: &CString,
         reference_len: usize,
-        misaligned: impl FnOnce(u64) -> bool,
+        misaligned: Option<impl FnOnce(u64) -> bool>,
     ) -> Result<&CachedAlignment> {
         let key = read_key(&mut self.scratch, r);
         match self.by_read.entry(key) {
@@ -137,11 +138,12 @@ impl AlignmentCache {
             hash_map::Entry::Vacant(slot) => {
                 let end = r.cigar().end_pos().max(r.pos()) as u64;
                 let has_indel = r.raw_cigar().iter().any(|op| matches!(op & 0xf, 1 | 2));
-                let errors = if has_indel || misaligned(end) {
+                let errors = if misaligned.is_some_and(|beside| has_indel || beside(end)) {
                     alignment_errors(r, reference, reference_len)?
                 } else {
-                    // No sign of an indel in or around the read: its bases are where
-                    // the aligner put them.
+                    // No sign of an indel in or around the read, or long reads, where
+                    // every read has indels and the model does not apply: the bases
+                    // are taken where the aligner put them.
                     r.qual().iter().map(|&q| u16::from(q) << 8 | u16::from(q)).collect()
                 };
                 let next_id = self.molecules.len() as u32;
@@ -431,9 +433,15 @@ impl SnvCaller {
                 summary.skipped_quality_observations += 1;
                 continue;
             }
-            let alignment = self.cache.get(&rec, reference_c, chunk.seq.len(), |end| {
+            if cfg.reads == ReadKind::Long && bam_io::beside_junction(&rec, qpos) {
+                summary.junction_bases += 1;
+                summary.skipped_quality_observations += 1;
+                continue;
+            }
+            let beside = (cfg.reads == ReadKind::Short).then_some(|end| {
                 ctx.indel_model.beside_indel(chunk.tid, rec.pos().max(0) as u64, end)
-            })?;
+            });
+            let alignment = self.cache.get(&rec, reference_c, chunk.seq.len(), beside)?;
             let Some(alignment_error) = alignment.error_at(qpos) else {
                 summary.missing_alignment_qualities += 1;
                 summary.skipped_quality_observations += 1;

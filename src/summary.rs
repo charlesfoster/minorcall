@@ -23,6 +23,8 @@ pub struct CallSummary {
     pub low_base_qualities: u64,
     pub low_mapping_qualities: u64,
     pub missing_alignment_qualities: u64,
+    /// Long reads: bases beside the join of a split read, not used.
+    pub junction_bases: u64,
     pub ambiguous_read_bases: u64,
     pub usable_observations: u64,
     pub discordant_overlaps: u64,
@@ -90,6 +92,7 @@ impl CallSummary {
         self.low_base_qualities += other.low_base_qualities;
         self.low_mapping_qualities += other.low_mapping_qualities;
         self.missing_alignment_qualities += other.missing_alignment_qualities;
+        self.junction_bases += other.junction_bases;
         self.ambiguous_read_bases += other.ambiguous_read_bases;
         self.usable_observations += other.usable_observations;
         self.discordant_overlaps += other.discordant_overlaps;

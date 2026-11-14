@@ -50,8 +50,19 @@ impl<'a> ProgressEvent<'a> {
 }
 
 /// Fixed policy for one run. All tests and thresholds are written in the VCF.
+/// Kind of reads, which decides the evidence models that fit them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadKind {
+    /// Short accurate reads (Illumina and alike): indel errors are rare.
+    Short,
+    /// Long reads with frequent indel errors (Oxford Nanopore).
+    Long,
+}
+
 #[derive(Clone, Debug)]
 pub struct CallerConfig {
+    /// Short or long reads; see [`ReadKind`].
+    pub reads: ReadKind,
     pub min_mapq: u8,
     pub min_baseq: u8,
     pub min_depth: usize,
@@ -94,6 +105,7 @@ pub struct CallerConfig {
 impl Default for CallerConfig {
     fn default() -> Self {
         Self {
+            reads: ReadKind::Short,
             min_mapq: 20,
             min_baseq: 10,
             min_depth: 10,

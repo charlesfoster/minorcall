@@ -181,6 +181,10 @@ pub const CLEAR_LINE: &str = "\r\x1b[2K";
 /// Everything the final report needs besides the summary counters.
 pub struct Report<'a> {
     pub summary: &'a CallSummary,
+    /// Long reads: the long-read error models were used.
+    pub long_reads: bool,
+    /// Indels were asked for but are not called from these reads.
+    pub indels_unavailable: bool,
     pub call_indels: bool,
     pub emit_filtered: bool,
     pub max_indel_len: usize,
@@ -379,6 +383,20 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
     let mut note = |glyph: String, headline: String, detail: Vec<String>| {
         notices.push((format!("{glyph} {headline}"), detail));
     };
+    if report.long_reads {
+        let mut detail = vec![
+            "Bases beside the join of a split read are not used, and no alignment-quality".to_owned(),
+            "model is applied. --platform illumina turns this off.".to_owned(),
+        ];
+        if report.indels_unavailable {
+            detail.push("Indels are not called from long reads yet: substitutions only.".to_owned());
+        }
+        note(
+            style.info(),
+            "Long reads (Oxford Nanopore): most alignments carry an indel".to_owned(),
+            detail,
+        );
+    }
     if !s.artifact_filtered.is_empty() {
         let parts: Vec<String> = s
             .artifact_filtered
@@ -421,6 +439,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
                 "missing quality",
             ),
             (s.missing_alignment_qualities, "missing alignment quality"),
+            (s.junction_bases, "beside the join of a split read"),
         ] {
             if n > 0 {
                 causes.push(format!("{} {what}", thousands(n)));
@@ -665,6 +684,8 @@ mod tests {
     fn report<'a>(summary: &'a CallSummary, output: &'a Path) -> Report<'a> {
         Report {
             summary,
+            long_reads: false,
+            indels_unavailable: false,
             call_indels: true,
             emit_filtered: false,
             max_indel_len: 50,

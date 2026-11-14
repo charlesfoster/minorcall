@@ -22,7 +22,7 @@
 
 use crate::bam_io;
 use crate::chunk::Chunk;
-use crate::config::CallerConfig;
+use crate::config::{CallerConfig, ReadKind};
 use crate::reference::{base_index, is_acgt, Intervals};
 use crate::snv_caller::Observation;
 use crate::snv_model::{
@@ -223,6 +223,9 @@ fn scan_chunk(
             };
             let base = seq[qpos].to_ascii_uppercase();
             if !is_acgt(base) || bq == 255 || bq < cfg.min_baseq {
+                continue;
+            }
+            if cfg.reads == ReadKind::Long && bam_io::beside_junction(&rec, qpos) {
                 continue;
             }
             let reverse = rec.is_reverse();
@@ -708,7 +711,7 @@ fn ln_gamma(x: f64) -> f64 {
 
 /// `ln P(X >= k)` for a negative binomial with mean `mu` and variance
 /// `mu + phi mu^2` (`phi == 0` is Poisson), summing the pmf upward.
-fn ln_count_tail(k: usize, mu: f64, phi: f64) -> f64 {
+pub(crate) fn ln_count_tail(k: usize, mu: f64, phi: f64) -> f64 {
     let kf = k as f64;
     let (ln_start, ratio): (f64, Box<dyn Fn(f64) -> f64>) = if phi > 0.0 {
         let r = 1.0 / phi;

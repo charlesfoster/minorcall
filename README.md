@@ -34,11 +34,11 @@ A bioconda recipe is in `packaging/bioconda/` for when a release is tagged.
 
 | Group | Options |
 |---|---|
-| Input and output | `-r/--reference`, `-b/--bam`, `-o/--output` (format from the extension, or `--output-format vcf\|vcf-gz\|bcf`), `--audit`, `-s/--sample` |
+| Input and output | `-r/--reference`, `-b/--bam`, `-o/--output` (format from the extension, or `--output-format vcf\|vcf-gz\|bcf`), `--audit`, `-s/--sample`, `--platform auto\|illumina\|ont` (default: told from the alignments) |
 | Targeting | `--targets` (BED of regions to call), `--primers` (BED of primer positions to mask); both zero-based half-open, and primers are masked, not inferred |
-| Read and call filters | `--min-mapq` 20, `--min-baseq` 10, `--min-depth` 10, `--min-alt-count` 2, `--alpha` 0.05 (family-wise), `--include-duplicates` |
+| Read and call filters | `--min-mapq` 20, `--min-baseq` 10 (20 for Nanopore reads), `--min-depth` 10, `--min-alt-count` 2, `--alpha` 0.05 (family-wise), `--include-duplicates` |
 | Calling goals | `--min-af`, `--min-af-indel`, `--profile surveillance\|within-host\|ultra-low` |
-| Indels | on by default; `--no-indels` for substitutions only, `--max-indel-len` 50 |
+| Indels | on by default for short reads; `--no-indels` for substitutions only, `--max-indel-len` 50. Not called from Nanopore reads |
 | Control samples | `--control BAM` (repeatable): a control prepared like the sample that cannot contain its variants; alleles it also carries are filtered `IN_CONTROL` |
 | Genotype (advanced) | `--genotype-min-af F`: also write a haploid `GT` (1 where the alternate fraction is at least F, else 0), for `bcftools consensus`. Not what minorcall is designed to report; it warns |
 | Performance and output | `-t/--threads` 1 (output order is deterministic), `--no-default-filter` (also write filtered candidates), `-q/--quiet`, `--no-color` |
@@ -66,6 +66,16 @@ The Bonferroni factor is three times the callable A/C/G/T reference bases for SN
 **Indels** are not judged from where the aligner put a gap. Every indel the alignments show at least twice becomes a candidate allele, left-aligned. For each read near a candidate, the bases running from an aligned position on the side with more of the read behind it, across the allele and the whole stretch of reference it can slide over, are compared with the sequence the reference predicts and the sequence the allele predicts (alone, and together with up to four other candidates beside it). A read counts for the allele when that reading fits clearly better after paying a fixed cost for supposing an indel, and after allowing that the far end of a read may be sequence that does not belong there at all (an adapter, a chimera); it counts against it when the reference or another allele fits clearly better; otherwise it is left out. So equivalent gap placements, gaps the aligner wrote as mismatches or clipped off, and several alleles at one site are all counted the same way, up to `--max-indel-len`. The allele's molecule count is then tested, as for SNVs, against the probability that a molecule shows an event of that class by error: a rate per class (one base of a homopolymer run by base and run length; several bases of a run; a new-base insertion; other longer events by length and by whether they copy or remove a tandem repeat) learned from the sample's own non-variant sites, fitted on other 1 kb blocks so that no site sets its own rate, shrunk towards a parent class by the number of sites behind it, and widened by the fitted site-to-site variation of each class.
 
 The widening is capped and is not applied to indels at 10% or more of the molecules; both choices trade errors against recall and are discussed in the validation notes. Indels below 10% that fail only the error test are rescued when their molecules also carry a nearby variant of similar fraction (within 250 bp, tested with Fisher's exact test, corrected for the partners and indel tests examined; marked `LINK`). Absent linkage never removes a call.
+
+## Oxford Nanopore reads
+
+minorcall calls substitutions from Nanopore alignments (for example `minimap2 -ax map-ont`) with the same sample-learned error model. It tells the platform from the alignments: unpaired reads of which most carry an insertion or deletion are long reads, and `--platform` overrides that. Three things then differ from short reads:
+
+- no alignment-quality model is applied (the short-read model fails or marks down reads that have indels, which is every Nanopore read);
+- in a split read (one with a supplementary alignment: a chimera, or amplicons chained end to end) the 30 aligned bases beside the join are not used. They are the ends of the joined molecules (primer, adapter, the start of the next one) and appear as clusters of recurring minor alleles. A read that is only clipped, such as one whose primer was soft-clipped, loses nothing;
+- the default `--min-baseq` is 20, and indels are not called.
+
+Nanopore errors recur at particular sites, mostly on one strand and mostly as transitions, and the model's site-to-site variation is several times larger than on Illumina data. The report's detection limit includes it. Expect a single sample to support calls down to about 2 to 5% at 500 to 1,000x, not the fractions of a percent that Illumina depth allows, and use `--control` where you can: a control from the same run removes what the library and the run share. Primer sequence is not template: clip primers before calling (or mask them with `--primers`), as for Illumina amplicons. Results on spike-in mixtures are in [docs/validation.md](docs/validation.md#oxford-nanopore-spike-in-mixtures).
 
 ## Allele-fraction goals and the single-sample limit
 

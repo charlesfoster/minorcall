@@ -19,3 +19,40 @@ pub(crate) fn is_discarded(record: &Record, exclude_duplicates: bool) -> bool {
 pub(crate) fn is_unusable(record: &Record, min_mapq: u8, exclude_duplicates: bool) -> bool {
     is_discarded(record, exclude_duplicates) || record.mapq() == 255 || record.mapq() < min_mapq
 }
+
+/// Long reads: aligned bases this close to the split of a split read are not used.
+pub(crate) const JUNCTION_MARGIN: usize = 30;
+/// A clip at least this long is where the rest of a split read went.
+const JUNCTION_MIN_CLIP: u32 = 10;
+
+/// Whether read offset `qpos` lies within [`JUNCTION_MARGIN`] bases of the
+/// point where a split read (one with a supplementary alignment) leaves this
+/// alignment. The read is two or more molecules joined (a chimera, or amplicons
+/// chained end to end), and the bases beside the join are the ends of those
+/// molecules: primer, adapter, or the start of the next one that the aligner
+/// ran into. They show as clustered minor alleles in every read that is split
+/// there. A read that is merely clipped (a trimmed primer or adapter) has no
+/// supplementary alignment and loses nothing.
+pub(crate) fn beside_junction(record: &Record, qpos: usize) -> bool {
+    let cigar = record.raw_cigar();
+    let clip = |ops: &mut dyn Iterator<Item = &u32>| {
+        let (mut total, mut soft) = (0u32, 0u32);
+        for op in ops {
+            match op & 0xf {
+                4 => {
+                    total += op >> 4;
+                    soft += op >> 4;
+                }
+                5 => total += op >> 4,
+                _ => break,
+            }
+        }
+        (total, soft as usize)
+    };
+    let (lead, lead_soft) = clip(&mut cigar.iter());
+    let (trail, trail_soft) = clip(&mut cigar.iter().rev());
+    ((lead >= JUNCTION_MIN_CLIP && qpos < lead_soft + JUNCTION_MARGIN)
+        || (trail >= JUNCTION_MIN_CLIP
+            && qpos + JUNCTION_MARGIN + trail_soft >= record.seq_len()))
+        && record.aux(b"SA").is_ok()
+}
