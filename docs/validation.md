@@ -227,6 +227,25 @@ Two further changes were measured and not kept. Testing each strand on its own a
 
 Not covered: indels (not called from long reads), other chemistries and basecallers, non-amplicon libraries, and haplotypes (`minorcall haplotype` runs on these alignments, but reads this short span few allele pairs).
 
+## Oxford Nanopore ARTIC v3 spike-in with a real primer scheme
+
+A check of the long-read settings on a standard library, made after they were chosen; nothing was tuned on it. One pair of runs, clinical samples, so it is small and the truth is partial.
+
+Public data: `PRJEB40277` (one laboratory, MinION, ARTIC v3; pore chemistry not recorded). Reads of a Delta sample (`ERR6845747`) were spiked into an Alpha sample (`ERR5970351`) at 5% and 2% of reads. The ARTIC v3 scheme fits: 94% of primary alignments start within 5 bases of a left primer's outer end and 91% end at a right primer's (16% and 9% for v4). Mean depth is 1,100x and 0.1% of alignments are supplementary. Truth: the 33 SNVs that pass at 90% or more in the pure Delta run and are below 5% in the pure Alpha run; 32 (5%) and 28 (2%) are expected at 1% or more and are scored. Three ways of handling primers were compared: **A**, soft-clipped beforehand with `samtools ampliconclip`; **B**, unclipped with `--primers`; **C**, unclipped with nothing.
+
+| | Truth found, 5% | Truth found, 2% | Other minor PASS calls, 5% / 2% | Of those at 5%, in a primer | Minor PASS calls, pure Alpha run |
+|---|---|---|---|---|---|
+| A, primers soft-clipped | 28 of 32 | 14 of 28 | 28 / 24 | 3 | 22 |
+| B, `--primers` | 28 | 14 | 31 / 26 | 3 | 25 |
+| C, no primer handling | 28 | 13 | 36 / 30 | 7 | 28 |
+
+- The reads were recognised as long reads in every run, and a run took 1 to 2 seconds.
+- Soft-clipped primers cost nothing: the split-read rule set aside 3,926 observations of some 20 million in A. `--primers` gives the same true SNVs as clipping and three more other calls.
+- The four true SNVs missed at 5% are at the shallowest sites (60 to 122 usable molecules, 4 or 5 of them alternate) and fail the error test. At 2% half are found, as the reported detection limit says (1.5% at the median usable depth of 751x; a true 5% allele detectable at 92% of positions, a true 1% allele at none).
+- Observed over expected fraction of the true SNVs found has a median of 1.19.
+- The other minor calls are mostly the Alpha sample's own: 20 of the 28 in A also pass in the pure Alpha run. These are clinical samples, so they may be real within-host variants, recurring error, or both; this data cannot say.
+- `lofreq call-parallel --use-orphan` on the 5% mixture (A) took 12 seconds and reported 2 of the 32 true SNVs and 4 other minor alleles. Why it misses the rest was not examined.
+
 ## Replicate concordance (`minorcall replicates`)
 
 Applied to the CleanPlex mixtures above, two replicates per level, defaults (an allele must PASS in both), inputs called with `--no-default-filter` and no allele-fraction floor. True variants kept (of 11) and errors, with one replicate alone in parentheses:
