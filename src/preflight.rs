@@ -16,8 +16,14 @@ pub fn check_call_inputs(
     if !reference.is_file() {
         bail!("reference FASTA not found: {}", reference.display());
     }
+    check_bam(bam_path, "BAM")?;
+    check_output(output, format)
+}
+
+/// A BAM that exists, reads as one and has an index.
+pub fn check_bam(bam_path: &Path, what: &str) -> Result<()> {
     if !bam_path.is_file() {
-        bail!("BAM not found: {}", bam_path.display());
+        bail!("{what} not found: {}", bam_path.display());
     }
     if bam::IndexedReader::from_path(bam_path).is_err() {
         if bam::Reader::from_path(bam_path).is_err() {
@@ -31,7 +37,7 @@ pub fn check_call_inputs(
             bam_path.display()
         );
     }
-    check_output(output, format)
+    Ok(())
 }
 
 /// The output directory exists and the file name agrees with the requested format.

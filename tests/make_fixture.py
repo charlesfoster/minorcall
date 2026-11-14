@@ -73,7 +73,7 @@ def make(outdir: pathlib.Path, depth: int = 200, alt_reads: int = 12,
 
 
 def make_indels(outdir: pathlib.Path):
-    """Four indel contexts, with Q40 BI/BD/ai/ad tags.
+    """Four indel contexts.
 
     Each ~40 bp window has 12 reference and 8 alternate reads: an insertion, a
     two-allele insertion site, a deletion, and an insertion beside an A run (to
@@ -96,8 +96,7 @@ def make_indels(outdir: pathlib.Path):
                 seq = seq[:offset] + seq[offset + 1:]
                 cigar = f"{offset}M1D{end - pos - 1}M"
             quality = "I" * len(seq)
-            extra = "".join(f"\t{t}:Z:{quality}" for t in ("BI", "BD", "ai", "ad"))
-            records.append(f"{label}_{i:02d}\t0\tctg\t{start + 1}\t60\t{cigar}\t*\t0\t0\t{seq}\t{quality}{extra}\n")
+            records.append(f"{label}_{i:02d}\t0\tctg\t{start + 1}\t60\t{cigar}\t*\t0\t0\t{seq}\t{quality}\n")
 
     add_group("insert", 0, 40, [("ins", 20, "C")] * 8)
     add_group("multi", 42, 82, [("ins", 62, "C")] * 4 + [("ins", 62, "G")] * 4)

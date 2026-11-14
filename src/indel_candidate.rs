@@ -1,20 +1,22 @@
-//! Indel alleles found at pileup anchors, merged across anchors and written as records.
+//! Tested indel alleles: the record each one writes, the allele-fraction floor and the linkage rescue.
 
 use crate::chunk::ChunkContext;
+use crate::control::{self, Finding};
+use crate::indel::Event;
+use crate::indel_caller::control_counts;
 use crate::linkage::{linkage_eligible, linkage_evidence};
 use crate::site_test::{self, filter_fields, tally_artifact_filters};
+use crate::indel_caller::Tested;
 use crate::snv_caller::RecordLine;
 use crate::summary::CallSummary;
 use anyhow::Result;
 use rust_htslib::bam;
-use std::collections::{btree_map, BTreeMap};
 
 /// A tested indel allele with everything its record reports.
 pub(crate) struct IndelCandidate {
     pub(crate) pos: u64,
     pub(crate) reference: String,
     pub(crate) alternate: String,
-    pub(crate) raw_pos: u64,
     pub(crate) kind: &'static str,
     /// Homopolymer run after the anchor: its base and length.
     pub(crate) hrun: (u8, usize),
@@ -31,13 +33,17 @@ pub(crate) struct IndelCandidate {
     pub(crate) lperr: f64,
     pub(crate) method: &'static str,
     pub(crate) strand_p: f64,
-    pub(crate) mean_indel_q: f64,
-    /// None when no supporting molecule has an alignment quality.
-    pub(crate) mean_alignment_q: Option<f64>,
-    pub(crate) cigar_only: bool,
+    /// Phred of the sample's error rate for this class of event.
+    pub(crate) error_q: f64,
     pub(crate) mean_mapping_q: f64,
-    /// Unscored molecules that could have supported or contradicted this allele.
-    pub(crate) unscored: usize,
+    /// Supporting molecules whose alignment does not show the allele.
+    pub(crate) realigned: usize,
+    /// Molecules at the site left out of the depth: they fit the allele and its
+    /// absence about equally, or their mates disagree.
+    pub(crate) undecided: u64,
+    /// The allele, left-aligned, and what the controls say about it.
+    pub(crate) event: Event,
+    pub(crate) control: Option<control::Evidence>,
     pub(crate) filters: Vec<&'static str>,
     pub(crate) artifact_info: String,
     /// Set when the linkage rescue passed this allele.
@@ -68,20 +74,21 @@ impl IndelCandidate {
     pub(crate) fn render(&self, id: &str) -> RecordLine {
         let (filter, as_filter) = filter_fields(&self.filters);
         let af = format!("{:.8}", self.count as f64 / self.depth as f64);
-        let miaq = self
-            .mean_alignment_q
-            .map_or_else(|| ".".to_owned(), |q| format!("{q:.2}"));
         let info = format!(
-            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};LPERR={:.4};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};MIQ={:.2};MIAQ={};RAWPOS={};VARIANT_TYPE={};HRUN={};HRUNB={};UNSCORED={};{};AS_FILTER={}",
+            "DP={};AD={},{};OD={};AF={af};PERR={:.8e};PCORR={:.8e};LPERR={:.4};PMETHOD={};SBP={:.8e};SAF={};SAR={};MMQ={:.2};IEQ={:.2};REALN={};UNDECIDED={};VARIANT_TYPE={};HRUN={};HRUNB={};{};AS_FILTER={}",
             self.depth, self.ref_depth, self.count, self.other_depth,
             self.p, self.corrected, self.lperr, self.method, self.strand_p,
             self.forward, self.reverse, self.mean_mapping_q,
-            self.mean_indel_q, miaq, self.raw_pos, self.kind, self.hrun.1, self.hrun.0 as char, self.unscored,
+            self.error_q, self.realigned, self.undecided, self.kind, self.hrun.1, self.hrun.0 as char,
             self.artifact_info,
             as_filter
         );
         let info = match &self.link {
             Some(link) => format!("{info};LINK={link}"),
+            None => info,
+        };
+        let info = match &self.control {
+            Some(control) => format!("{info};{}", control.info()),
             None => info,
         };
         let (keys, lead) = site_test::format_keys(self.genotype);
@@ -104,42 +111,19 @@ impl IndelCandidate {
     }
 }
 
-/// Merge the alleles found at different raw anchors, apply the allele-fraction
-/// floor and the linkage rescue, and add a record for each reportable allele.
+/// Apply the allele-fraction floor, the linkage rescue and the controls, and
+/// add a record for each reportable allele.
 pub(crate) fn finish_indels(
     bam: &mut bam::IndexedReader,
+    controls: &mut [bam::IndexedReader],
     ctx: &ChunkContext,
-    candidates: Vec<IndelCandidate>,
+    tested: Vec<Tested>,
     summary: &mut CallSummary,
     records: &mut Vec<RecordLine>,
 ) -> Result<()> {
     let (chunk, cfg) = (ctx.chunk, ctx.cfg);
-    let mut by_allele: BTreeMap<(u64, String, String), IndelCandidate> = BTreeMap::new();
-    for candidate in candidates {
-        let key = (
-            candidate.pos,
-            candidate.reference.clone(),
-            candidate.alternate.clone(),
-        );
-        match by_allele.entry(key) {
-            btree_map::Entry::Vacant(v) => {
-                v.insert(candidate);
-            }
-            btree_map::Entry::Occupied(mut o) => {
-                let old = o.get_mut();
-                if old.raw_pos != candidate.raw_pos {
-                    if candidate.count > old.count {
-                        let mut replacement = candidate;
-                        replacement.filters.push("ALIGNMENT_AMBIGUITY");
-                        *old = replacement;
-                    } else {
-                        old.filters.push("ALIGNMENT_AMBIGUITY");
-                    }
-                }
-            }
-        }
-    }
-    for (_, mut candidate) in by_allele {
+    let mut candidates = Vec::with_capacity(tested.len());
+    for (mut candidate, carriers) in tested {
         summary.indel_candidate_alleles += 1;
         summary.af_bands.observe(
             true,
@@ -150,39 +134,43 @@ pub(crate) fn finish_indels(
         );
         candidate.filters.sort_unstable();
         candidate.filters.dedup();
-        if cfg.linkage_rescue && linkage_eligible(&candidate) {
+        if let Some(carriers) = carriers.filter(|_| linkage_eligible(&candidate)) {
             summary.linkage_tested_indels += 1;
-            if let Some(link) = linkage_evidence(
-                bam,
-                chunk.tid,
-                chunk.seq,
-                &candidate,
-                cfg,
-                (ctx.ntests / 3) * 2,
-            )? {
+            if let Some(link) =
+                linkage_evidence(bam, chunk.tid, chunk.seq, &candidate, &carriers, cfg, ctx.indel_tests)?
+            {
                 candidate.filters.clear();
                 candidate.link = Some(link);
                 summary.linkage_rescued_indels += 1;
             }
         }
-        if candidate.filters.contains(&"ALIGNMENT_AMBIGUITY") {
-            summary.ambiguous_indel_alleles += 1;
-        }
-        if candidate.cigar_only {
-            summary.cigar_only_indel_alleles += 1;
-            if !candidate.filters.is_empty()
-                && candidate
-                    .filters
-                    .iter()
-                    .all(|f| *f == "NO_ALIGNMENT_QUALITY")
-            {
-                summary.cigar_only_review_alleles += 1;
+        candidates.push(candidate);
+    }
+    if !controls.is_empty() {
+        let model = ctx.indel_model;
+        candidates.sort_by(|a, b| a.event.cmp(&b.event));
+        let passing: Vec<usize> = (0..candidates.len())
+            .filter(|&i| candidates[i].filters.is_empty())
+            .collect();
+        let events: Vec<&Event> = passing.iter().map(|&i| &candidates[i].event).collect();
+        let mut seen = vec![Vec::new(); passing.len()];
+        for control in controls.iter_mut() {
+            for (k, counts) in control_counts(control, ctx, model, &events)?.into_iter().enumerate() {
+                seen[k].push(counts);
             }
         }
-        tally_artifact_filters(summary, &candidate.filters);
-        if candidate.filters.contains(&"INDEL_QUALITY_INCOMPLETE") {
-            summary.incomplete_indel_alleles += 1;
+        for (i, seen) in passing.into_iter().zip(seen) {
+            let candidate = &mut candidates[i];
+            let evidence = control::assess(cfg, (candidate.depth, candidate.count), seen.into_iter());
+            summary.tally_control(evidence.finding);
+            if evidence.finding == Finding::Present {
+                candidate.filters.push("IN_CONTROL");
+            }
+            candidate.control = Some(evidence);
         }
+    }
+    for candidate in candidates {
+        tally_artifact_filters(summary, &candidate.filters);
         if candidate.filters.is_empty() {
             summary.indel_pass_alleles += 1;
             if candidate.looks_like_slippage() {

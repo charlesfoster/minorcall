@@ -2,7 +2,7 @@
 //! counters already kept in [`CallSummary`], so the screen cannot disagree with
 //! the audit JSON. Callers decide where to print and whether to print at all.
 
-use crate::{CallSummary, LongIndelPolicy, ProgressEvent, Stage};
+use crate::{CallSummary, ProgressEvent, Stage};
 use std::path::Path;
 use std::time::Duration;
 
@@ -89,9 +89,6 @@ impl Style {
 /// Observed/nominal base-error ratio beyond which the report comments (either way).
 const QUALITY_RATIO_WARN: f64 = 2.0;
 
-/// Share of eligible molecules above which an uncalled event is a warning.
-const ABSTAINED_NOTICE_SHARE: f64 = 0.01;
-
 /// Thousands-separated integer, e.g. `282,760`.
 pub fn thousands(value: u64) -> String {
     let digits = value.to_string();
@@ -141,13 +138,9 @@ pub fn header(version: &str, bam: &Path, threads: usize, style: &Style) -> Strin
 pub fn live_line(event: &ProgressEvent<'_>, eta: Option<Duration>, style: &Style) -> String {
     let label = |text: &str| style.dim(&format!("{text:<8}"));
     let body = match event.stage {
-        Stage::CalibratingIndelQualities => {
-            format!("{}  calibrating BI/BD indel qualities...", label("Prepare"))
+        Stage::LearningIndelErrors => {
+            format!("{}  learning indel error rates...", label("Prepare"))
         }
-        Stage::AligningReads => format!(
-            "{}  computing ai/ad alignment qualities...",
-            label("Prepare")
-        ),
         Stage::CalibratingBaseQualities => {
             format!("{}  learning substitution error rates...", label("Prepare"))
         }
@@ -191,8 +184,6 @@ pub struct Report<'a> {
     pub call_indels: bool,
     pub emit_filtered: bool,
     pub max_indel_len: usize,
-    pub max_aligned_event: usize,
-    pub long_indels: LongIndelPolicy,
     pub profile: Option<crate::profile::Profile>,
     /// Allele-fraction floors in force (0 = off).
     pub min_af: f64,
@@ -203,8 +194,8 @@ pub struct Report<'a> {
     pub elapsed: Duration,
 }
 
-fn table(rows: &[[String; 4]], style: &Style) -> String {
-    let header = ["", "candidates", "PASS", "review"];
+fn table(rows: &[[String; 3]], style: &Style) -> String {
+    let header = ["", "candidates", "PASS"];
     let mut widths = header.map(str::len);
     for row in rows {
         for (width, cell) in widths.iter_mut().zip(row) {
@@ -267,49 +258,6 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
 
     // Preparation steps actually taken, one line each.
     let mut prepare: Vec<String> = Vec::new();
-    if let Some(c) = &s.auto_indel_calibration {
-        prepare.push(format!(
-            "{} BI/BD calibrated: {} BI + {} BD tags written ({} training loci)",
-            style.ok(),
-            thousands(c.bi_added),
-            thousands(c.bd_added),
-            thousands(c.training_loci)
-        ));
-    }
-    if let Some(a) = &s.auto_alignment_preparation {
-        let mut tags = Vec::new();
-        if a.lb_added > 0 {
-            tags.push(format!("{} lb", thousands(a.lb_added)));
-        }
-        tags.push(format!("{} ai", thousands(a.ai_added)));
-        tags.push(format!("{} ad", thousands(a.ad_added)));
-        prepare.push(format!(
-            "{} alignment qualities added: {} tags across {} reads",
-            style.ok(),
-            tags.join(" + "),
-            thousands(a.records_written)
-        ));
-        if a.unsupported_indel_records > 0 {
-            prepare.push(format!(
-                "{} {} {} an indel longer than {} bp (no ai/ad){}",
-                style.warn(),
-                plural(a.unsupported_indel_records, "read", "reads"),
-                if a.unsupported_indel_records == 1 {
-                    "has"
-                } else {
-                    "have"
-                },
-                report.max_aligned_event,
-                if report.max_aligned_event >= report.max_indel_len {
-                    ": longer than --max-indel-len, so not called"
-                } else if report.long_indels == LongIndelPolicy::Off {
-                    ": those events cannot be called"
-                } else {
-                    ": scored from CIGAR evidence only"
-                }
-            ));
-        }
-    }
     if let Some(c) = &s.snv_calibration {
         prepare.push(format!(
             "{} SNV error rates learned from {} sites (observed / nominal error {:.2})",
@@ -327,14 +275,12 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             m.dispersion
         ));
     }
-    if prepare.is_empty()
-        && report.call_indels
-        && s.missing_indel_qualities == 0
-        && s.missing_indel_alignment_qualities == 0
-    {
+    if let Some(m) = s.indel_model.as_ref().filter(|_| report.call_indels) {
         prepare.push(format!(
-            "{} indel qualities (BI/BD, ai/ad) already present",
-            style.ok()
+            "{} indel error rates learned from {} sites ({} alleles to test)",
+            style.ok(),
+            thousands(m.training_sites),
+            thousands(m.candidate_alleles)
         ));
     }
     for (i, line) in prepare.iter().enumerate() {
@@ -355,20 +301,16 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
     ));
 
     // Results.
-    let dash = "-".to_owned();
-    let count = |n: u64| if n == 0 { dash.clone() } else { thousands(n) };
     let mut rows = vec![[
         "SNVs".to_owned(),
         thousands(s.candidate_alleles),
         thousands(s.pass_alleles),
-        dash.clone(),
     ]];
     if report.call_indels {
         rows.push([
             "indels".to_owned(),
             thousands(s.indel_candidate_alleles),
             thousands(s.indel_pass_alleles),
-            count(s.incomplete_indel_alleles + s.cigar_only_review_alleles),
         ]);
     }
     out.push_str(&table(&rows, style));
@@ -399,6 +341,26 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             ));
         }
     }
+    if s.control_tested_alleles > 0 {
+        let mut detail = vec![format!(
+            "{} passing alleles were counted in the controls; see CTRL, CDP and CAD in INFO.",
+            thousands(s.control_tested_alleles)
+        )];
+        if s.control_unclear_alleles > 0 {
+            detail.push(format!(
+                "{} kept although the controls are too shallow there to say (CTRL=unclear).",
+                thousands(s.control_unclear_alleles)
+            ));
+        }
+        notices.push((
+            format!(
+                "{} {} also in a control and filtered IN_CONTROL",
+                style.info(),
+                plural(s.control_filtered_alleles, "allele", "alleles")
+            ),
+            detail,
+        ));
+    }
     if report.call_indels && s.linkage_rescued_indels > 0 {
         notices.push((
             format!(
@@ -411,24 +373,6 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
                     "Their reads carry a nearby variant far more often than reads without the indel ({} tested); see LINK in INFO.",
                     s.linkage_tested_indels
                 ),
-                "Use --disable-linkage-rescue to turn this off.".to_owned(),
-            ],
-        ));
-    }
-    if report.call_indels && s.incomplete_indel_alleles > 0 {
-        notices.push((
-            format!(
-                "{} {} flagged INDEL_QUALITY_INCOMPLETE",
-                style.warn(),
-                plural(s.incomplete_indel_alleles, "indel allele", "indel alleles")
-            ),
-            vec![
-                "Excluded molecules could change whether they pass.".to_owned(),
-                if report.emit_filtered {
-                    "See UNSCORED in INFO and the audit JSON.".to_owned()
-                } else {
-                    "Not in the VCF unless --no-default-filter; see UNSCORED in INFO.".to_owned()
-                },
             ],
         ));
     }
@@ -446,122 +390,25 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             .collect();
         note(
             style.info(),
-            format!("Strand filter removed alleles: {}", parts.join(", ")),
+            format!("Artefact filters removed alleles: {}", parts.join(", ")),
             vec![if report.emit_filtered {
-                "See SOR, SBP, SAF and SAR in INFO.".to_owned()
+                "See SOR, SBP, SAF, SAR, ENDD, ENDB and ENDP in INFO.".to_owned()
             } else {
-                "Not in the VCF unless --no-default-filter; see SOR, SBP, SAF and SAR in INFO."
+                "Not in the VCF unless --no-default-filter; see SOR, SBP, SAF, SAR, ENDD, ENDB and ENDP in INFO."
                     .to_owned()
             }],
         );
     }
-    if report.call_indels
-        && (s.missing_indel_qualities > 0 || s.missing_indel_alignment_qualities > 0)
-    {
-        let mut lacking = Vec::new();
-        if s.missing_indel_qualities > 0 {
-            lacking.push(format!(
-                "{} lacked BI/BD",
-                thousands(s.missing_indel_qualities)
-            ));
-        }
-        if s.missing_indel_alignment_qualities > 0 {
-            lacking.push(format!(
-                "{} lacked ai/ad",
-                thousands(s.missing_indel_alignment_qualities)
-            ));
-        }
-        note(
-            style.warn(),
-            format!("Indel observations: {}", lacking.join(", ")),
-            vec!["Those molecules are excluded from DP/AD/AF.".to_owned()],
-        );
-    }
-    if report.call_indels && s.skipped_long_indels > 0 {
+    let skipped_long = s.indel_model.as_ref().map_or(0, |m| m.skipped_long_events);
+    if report.call_indels && skipped_long > 0 {
         note(
             style.warn(),
             format!(
                 "{} longer than --max-indel-len ({})",
-                plural(s.skipped_long_indels, "observation", "observations"),
+                plural(skipped_long, "aligned indel", "aligned indels"),
                 report.max_indel_len
             ),
-            vec!["Excluded from DP/AD/AF; raise the limit to score them.".to_owned()],
-        );
-    }
-    if report.call_indels && s.cigar_only_indel_alleles > 0 {
-        let (headline_tail, detail) = match report.long_indels {
-            LongIndelPolicy::Pass => (
-                "and may PASS (--long-indels pass)",
-                "MIAQ is missing for them; the error test ignores alignment uncertainty."
-                    .to_owned(),
-            ),
-            _ => (
-                "and filtered NO_ALIGNMENT_QUALITY",
-                format!(
-                    "{} with no other failing filter. The error test ignores alignment uncertainty.",
-                    thousands(s.cigar_only_review_alleles)
-                ),
-            ),
-        };
-        note(
-            style.warn(),
-            format!(
-                "{} longer than {} bp scored without alignment quality {headline_tail}",
-                plural(s.cigar_only_indel_alleles, "indel allele", "indel alleles"),
-                report.max_aligned_event
-            ),
-            vec![detail],
-        );
-    }
-    if report.call_indels && !s.abstained_indel_events.is_empty() {
-        let share = |e: &crate::AbstainedIndelEvent| {
-            e.molecules as f64 / e.eligible_molecules.max(1) as f64
-        };
-        let material: Vec<_> = s
-            .abstained_indel_events
-            .iter()
-            .filter(|e| e.molecules >= 3 && share(e) >= ABSTAINED_NOTICE_SHARE)
-            .collect();
-        let total = s.abstained_indel_events.len() as u64 + s.abstained_indel_events_omitted;
-        if let Some(largest) = material.iter().max_by(|a, b| share(a).total_cmp(&share(b))) {
-            note(
-                style.warn(),
-                format!(
-                    "{} uncalled because their molecules could not be scored, each >= {:.0}% of eligible depth",
-                    plural(material.len() as u64, "indel event is", "indel events are"),
-                    ABSTAINED_NOTICE_SHARE * 100.0
-                ),
-                vec![format!(
-                    "Largest: {} {} bp at {}:{} ({} of {} molecules, {}). See abstained_indel_events in the audit.",
-                    largest.kind,
-                    largest.length,
-                    largest.contig,
-                    thousands(largest.anchor),
-                    thousands(largest.molecules),
-                    thousands(largest.eligible_molecules),
-                    largest.reason
-                )],
-            );
-        } else {
-            note(
-                style.info(),
-                format!(
-                    "{} seen only in molecules that could not be scored (each < {:.0}% of depth)",
-                    plural(total, "indel event", "indel events"),
-                    ABSTAINED_NOTICE_SHARE * 100.0
-                ),
-                vec!["Listed in abstained_indel_events in the audit.".to_owned()],
-            );
-        }
-    }
-    if report.call_indels && s.ambiguous_indel_alleles > 0 {
-        note(
-            style.info(),
-            format!(
-                "{} filtered ALIGNMENT_AMBIGUITY",
-                plural(s.ambiguous_indel_alleles, "indel allele", "indel alleles")
-            ),
-            vec!["The same normalized indel appeared at several raw anchors.".to_owned()],
+            vec!["Not called; raise the limit to test them.".to_owned()],
         );
     }
     if s.skipped_quality_observations > 0 {
@@ -793,7 +640,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alignment_prep::AlignmentPrepSummary;
+    use crate::IndelModelSummary;
     use std::path::PathBuf;
 
     fn summary() -> CallSummary {
@@ -803,15 +650,12 @@ mod tests {
             pass_alleles: 21,
             indel_candidate_alleles: 1_325,
             indel_pass_alleles: 60,
-            incomplete_indel_alleles: 3,
-            missing_indel_alignment_qualities: 43,
             skipped_quality_observations: 1_791,
             low_mapping_qualities: 1_791,
-            auto_alignment_preparation: Some(AlignmentPrepSummary {
-                records_written: 282_760,
-                ai_added: 1_541,
-                ad_added: 2_315,
-                unsupported_indel_records: 45,
+            indel_model: Some(IndelModelSummary {
+                training_sites: 29_700,
+                candidate_alleles: 1_402,
+                skipped_long_events: 45,
                 ..Default::default()
             }),
             ..Default::default()
@@ -824,8 +668,6 @@ mod tests {
             call_indels: true,
             emit_filtered: false,
             max_indel_len: 50,
-            max_aligned_event: 16,
-            long_indels: LongIndelPolicy::Label,
             profile: None,
             min_af: 0.0,
             min_af_indel: 0.0,
@@ -855,13 +697,10 @@ mod tests {
         assert!(!text.contains('\x1b'), "{text}");
         assert!(text.is_ascii(), "{text}");
         for expected in [
-            "1,541 ai + 2,315 ad tags across 282,760 reads",
-            "45 reads have an indel longer than 16 bp (no ai/ad): scored from CIGAR evidence only",
+            "indel error rates learned from 29,700 sites (1,402 alleles to test)",
+            "45 aligned indels longer than --max-indel-len (50)",
             "29,808 sites visited in 9s",
-            "| indels |      1,325 |   60 |      3 |",
-            "3 indel alleles flagged INDEL_QUALITY_INCOMPLETE",
-            "Not in the VCF unless --no-default-filter",
-            "Indel observations: 43 lacked ai/ad",
+            "| indels |      1,325 |   60 |",
             "1,791 SNV observations skipped (1,791 low MAPQ)",
             "-> out.vcf   81 PASS records",
         ] {
@@ -924,12 +763,12 @@ mod tests {
         let mut s = summary();
         let output = PathBuf::from("out.vcf");
         let quiet = render(&report(&s, &output), &Style::plain());
-        assert!(!quiet.contains("Strand filter"), "{quiet}");
+        assert!(!quiet.contains("Artefact filters"), "{quiet}");
         s.artifact_filtered.insert("STRAND_BIAS".to_owned(), 5);
         s.artifact_sole_filter.insert("STRAND_BIAS".to_owned(), 3);
         let text = render(&report(&s, &output), &Style::plain());
         assert!(
-            text.contains("Strand filter removed alleles: STRAND_BIAS 5 (3 only by it)"),
+            text.contains("Artefact filters removed alleles: STRAND_BIAS 5 (3 only by it)"),
             "{text}"
         );
     }
@@ -937,20 +776,17 @@ mod tests {
     #[test]
     fn quiet_conditions_are_omitted_and_wording_agrees_with_counts() {
         let mut s = summary();
-        s.incomplete_indel_alleles = 1;
-        s.missing_indel_alignment_qualities = 0;
         s.skipped_quality_observations = 0;
-        if let Some(a) = s.auto_alignment_preparation.as_mut() {
-            a.unsupported_indel_records = 1;
+        if let Some(m) = s.indel_model.as_mut() {
+            m.skipped_long_events = 1;
         }
         let output = PathBuf::from("out.vcf");
         let mut r = report(&s, &output);
         r.emit_filtered = true;
         let text = render(&r, &Style::plain());
         let with_indels = s.clone();
-        assert!(text.contains("1 indel allele flagged"), "{text}");
         assert!(
-            text.contains("1 read has an indel longer than 16 bp (no ai/ad)"),
+            text.contains("1 aligned indel longer than --max-indel-len"),
             "{text}"
         );
         assert!(!text.contains("--no-default-filter"), "{text}");
@@ -959,31 +795,15 @@ mod tests {
 
         // With --no-indels there is no indel row, notice, or prepare line.
         let mut without = with_indels;
-        without.auto_alignment_preparation = None;
+        without.indel_model = None;
         let mut r = report(&without, &output);
         r.call_indels = false;
         let text = render(&r, &Style::plain());
         assert!(
-            !text.contains("indels") && !text.contains("INDEL_QUALITY"),
+            !text.contains("indel"),
             "{text}"
         );
         assert!(!text.contains("Prepare"), "{text}");
-    }
-
-    #[test]
-    fn events_beyond_max_indel_len_are_not_described_as_scored() {
-        let s = summary();
-        let output = PathBuf::from("out.vcf");
-        let mut r = report(&s, &output);
-        r.max_aligned_event = 50;
-        let text = render(&r, &Style::plain());
-        assert!(
-            text.contains(
-                "longer than 50 bp (no ai/ad): longer than --max-indel-len, so not called"
-            ),
-            "{text}"
-        );
-        assert!(!text.contains("scored from CIGAR evidence only"), "{text}");
     }
 
     #[test]

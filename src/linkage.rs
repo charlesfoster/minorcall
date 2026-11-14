@@ -4,6 +4,7 @@ use crate::bam_io;
 use crate::config::CallerConfig;
 use crate::indel_caller::INDEL_WIDENING_MAX_AF;
 use crate::indel_candidate::IndelCandidate;
+use crate::read_identity::{molecule_key, KeyMap};
 use crate::stats;
 use anyhow::Result;
 use rust_htslib::bam::record::Cigar;
@@ -21,13 +22,13 @@ const LINKAGE_MIN_COUNT: usize = 10;
 /// of a percent can share reads at any depth.
 const LINKAGE_MIN_AF: f64 = 0.01;
 
-/// An indel only the error test (or the incomplete-quality flag) stopped, below
-/// the allele fraction at which the widening no longer applies.
+/// An indel only the error test stopped, below the allele fraction at which
+/// the widening no longer applies.
 pub(crate) fn linkage_eligible(c: &IndelCandidate) -> bool {
     !c.filters.is_empty()
         && c.filters
             .iter()
-            .all(|f| matches!(*f, "ERROR_TEST" | "INDEL_QUALITY_INCOMPLETE"))
+            .all(|f| *f == "ERROR_TEST")
         && c.count >= LINKAGE_MIN_COUNT
         && c.count as f64 >= LINKAGE_MIN_AF * c.depth as f64
         && (c.count as f64) < INDEL_WIDENING_MAX_AF * c.depth as f64
@@ -40,19 +41,20 @@ pub(crate) fn linkage_eligible(c: &IndelCandidate) -> bool {
 /// carrying that base (one-sided Fisher exact test). The best partner counts,
 /// corrected for the partners examined and for the number of indel tests in the
 /// genome. Partners come from the reads themselves, so the result does not
-/// depend on how the genome is cut into chunks. Returns the LINK annotation
+/// depend on how the genome is cut into chunks. `carriers` says, for each
+/// molecule counted at the indel, whether it carries it. Returns the LINK annotation
 /// when the indel is rescued; absent or weak linkage never removes a call.
 pub(crate) fn linkage_evidence(
     bam: &mut bam::IndexedReader,
     tid: u32,
     seq: &[u8],
     c: &IndelCandidate,
+    carriers: &KeyMap<bool>,
     cfg: &CallerConfig,
     indel_tests: u64,
 ) -> Result<Option<String>> {
-    let anchor = c.raw_pos as i64 - 1;
+    let anchor = c.pos as i64 - 1;
     let size = c.reference.len().abs_diff(c.alternate.len()) as i64;
-    let insertion = c.kind == "INS";
     let af = c.count as f64 / c.depth as f64;
     let lo = (anchor - LINKAGE_WINDOW).max(0);
     let hi = (anchor + LINKAGE_WINDOW + size + 2).min(seq.len() as i64);
@@ -60,8 +62,7 @@ pub(crate) fn linkage_evidence(
     bam.fetch((tid, lo, hi))?;
     // Base codes per molecule and window position: 0 none, 1-4 ACGT, 5 mates disagree.
     struct Molecule {
-        carrier: Option<bool>,
-        conflict: bool,
+        carrier: bool,
         bases: Vec<u8>,
     }
     let code = |b: u8| match b.to_ascii_uppercase() {
@@ -71,24 +72,25 @@ pub(crate) fn linkage_evidence(
         b'T' => 4,
         _ => 0,
     };
-    let mut molecules: HashMap<Vec<u8>, Molecule> = HashMap::new();
+    let mut molecules: HashMap<u128, Molecule> = HashMap::new();
+    let mut scratch = Vec::new();
     for rec in bam.records() {
         let rec = rec?;
         if bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
             continue;
         }
+        let key = molecule_key(&mut scratch, &rec);
+        let Some(&carrier) = carriers.get(&key) else {
+            continue;
+        };
         let read_seq = rec.seq();
         let qualities = rec.qual();
         let (mut ref_pos, mut query_pos) = (rec.pos(), 0usize);
-        let (mut covers, mut has_event) = (false, false);
         let mut bases = vec![0u8; width];
         for op in rec.cigar().iter() {
             match *op {
                 Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
                     let n = n as i64;
-                    if ref_pos <= anchor && anchor < ref_pos + n {
-                        covers = true;
-                    }
                     for p in ref_pos.max(lo)..(ref_pos + n).min(hi) {
                         let q = query_pos + (p - ref_pos) as usize;
                         if q < read_seq.len()
@@ -101,37 +103,15 @@ pub(crate) fn linkage_evidence(
                     ref_pos += n;
                     query_pos += n as usize;
                 }
-                Cigar::Del(n) => {
-                    if !insertion && n as i64 == size && (ref_pos - 1 - anchor).abs() <= 5 {
-                        has_event = true;
-                    }
-                    ref_pos += n as i64;
-                }
-                Cigar::RefSkip(n) => ref_pos += n as i64,
-                Cigar::Ins(n) => {
-                    if insertion && n as i64 == size && (ref_pos - 1 - anchor).abs() <= 5 {
-                        has_event = true;
-                    }
-                    query_pos += n as usize;
-                }
-                Cigar::SoftClip(n) => query_pos += n as usize,
+                Cigar::Del(n) | Cigar::RefSkip(n) => ref_pos += n as i64,
+                Cigar::Ins(n) | Cigar::SoftClip(n) => query_pos += n as usize,
                 Cigar::HardClip(_) | Cigar::Pad(_) => {}
             }
         }
-        if !covers && !has_event {
-            continue;
-        }
-        let m = molecules
-            .entry(rec.qname().to_vec())
-            .or_insert_with(|| Molecule {
-                carrier: None,
-                conflict: false,
-                bases: vec![0u8; width],
-            });
-        match m.carrier {
-            None => m.carrier = Some(has_event),
-            Some(previous) => m.conflict |= previous != has_event,
-        }
+        let m = molecules.entry(key).or_insert_with(|| Molecule {
+            carrier,
+            bases: vec![0u8; width],
+        });
         for (slot, &b) in m.bases.iter_mut().zip(&bases) {
             if b == 0 {
                 continue;
@@ -143,7 +123,6 @@ pub(crate) fn linkage_evidence(
             };
         }
     }
-    molecules.retain(|_, m| !m.conflict && m.carrier.is_some());
     // One pass over the molecules tallies every window position, so finding the
     // partners costs the same however many positions the window has.
     let mut tallies = vec![[0usize; 4]; width];
@@ -182,7 +161,7 @@ pub(crate) fn linkage_evidence(
                 if base == 0 || base == 5 {
                     continue;
                 }
-                let has = m.carrier == Some(true);
+                let has = m.carrier;
                 t[usize::from(!has) * 2 + usize::from(base != alt)] += 1;
             }
             if t[0] + t[1] < LINKAGE_MIN_READS || t[2] + t[3] < LINKAGE_MIN_READS {

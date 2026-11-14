@@ -62,7 +62,7 @@ pub(crate) fn is_significant(filters: &[&str]) -> bool {
 /// Count artefact-filter hits, and those where it is the allele's only filter.
 pub(crate) fn tally_artifact_filters(summary: &mut CallSummary, filters: &[&'static str]) {
     for &f in filters {
-        if f == "STRAND_BIAS" {
+        if matches!(f, "STRAND_BIAS" | "READ_END") {
             *summary.artifact_filtered.entry(f.to_owned()).or_default() += 1;
             if filters.len() == 1 {
                 *summary

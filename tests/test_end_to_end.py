@@ -1,5 +1,6 @@
 """Real indexed-BAM-to-VCF checks; requires samtools and bcftools."""
 
+import os
 import json
 import math
 import pathlib
@@ -33,6 +34,10 @@ def summary(vcf, without=()):
 class EndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # MINORCALL_BIN names a binary that is already built (CI); otherwise build one.
+        if os.environ.get("MINORCALL_BIN"):
+            cls.binary = pathlib.Path(os.environ["MINORCALL_BIN"]).resolve()
+            return
         subprocess.run(["cargo", "build", "--quiet"], cwd=ROOT, check=True)
         cls.binary = ROOT / "target/debug/minorcall"
 
@@ -143,8 +148,8 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(validate(vcf, fasta), len(rows))
             raw = vcf.read_text()
             for bad in [raw.replace("VARIANT_TYPE=INS", "VARIANT_TYPE=DEL", 1),
-                        raw.replace("RAWPOS=20", "RAWPOS=1", 1),
-                        raw.replace("MIQ=", "UNDECLARED=", 1),
+                        raw.replace("REALN=0", "REALN=99", 1),
+                        raw.replace("IEQ=", "UNDECLARED=", 1),
                         raw.replace("\tPASS\t", "\t.\t", 1)]:
                 invalid = directory / "invalid.vcf"
                 invalid.write_text(bad)

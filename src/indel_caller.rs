@@ -1,110 +1,404 @@
-//! Indel evidence at one pileup anchor.
+//! Indel calling by comparing each read with the haplotypes an allele implies.
+//!
+//! A candidate allele is not judged from where the aligner happened to put a
+//! gap. For each read near it, the bases running from a trusted aligned
+//! position on one side, across the allele and the stretch of reference it can
+//! slide over, are compared with the sequence the reference predicts and with
+//! the sequence the allele predicts (alone, and together with other candidate
+//! alleles beside it). The read counts for whichever fits clearly better, so
+//! equivalent gap placements, gaps written as mismatches or clipped off at a
+//! read's end, and several alleles at one site are all counted the same way.
+//! The allele's molecule count is then tested against the sample's own error
+//! rate for that class of event ([`crate::indel_model`]).
 
+use crate::artifact::{self, ReadEvidence};
 use crate::bam_io;
 use crate::chunk::ChunkContext;
-use crate::config::LongIndelPolicy;
+use crate::error_model;
+use crate::indel::{self, cigar_events, haplotype, left_aligned, mapping_error, Event};
 use crate::indel_candidate::IndelCandidate;
+use crate::indel_model::{Candidate, IndelModel};
 use crate::read_identity::{molecule_key, KeyMap};
-use crate::reference::is_acgt;
+use crate::reference::{base_index, is_acgt};
 use crate::site_test::{self, artifact_info, candidate_test, lperr_from_ln, statistical_filters};
-use crate::summary::{AbstainedIndelEvent, CallSummary, MAX_ABSTAINED_EVENTS};
-use crate::unscored::{Reason, Shown, Unscored};
-use crate::{artifact, calibration, error_model, indel, stats};
-use anyhow::{bail, Context, Result};
-use rust_htslib::bam::pileup::{Indel, Pileup};
-use rust_htslib::bam::record::{Cigar, Record};
-use std::collections::BTreeMap;
+use crate::stats;
+use crate::summary::CallSummary;
+use anyhow::{Context, Result};
+use rust_htslib::bam::{self, Read, Record};
+use std::collections::hash_map::Entry;
 
-/// Molecules needed before an unscored event is worth reporting.
-const MIN_ABSTAINED_MOLECULES: u64 = 2;
-/// Aligned bases required on each side of a CIGAR-only long event.
-const LONG_EVENT_MIN_FLANK: usize = 20;
+/// Reference bases between the anchor and the allele's stretch.
+const FLANK: usize = 5;
+/// Reference bases compared beyond the allele's stretch.
+const TAIL: usize = 12;
+/// The anchor may sit this many bases further out when the nearest position is
+/// not an aligned base of the read.
+const ANCHOR_SLACK: usize = 3;
+/// Aligned bases a read needs on the anchor's side for the anchor to be trusted.
+const MIN_ANCHOR_BASES: usize = 8;
+/// Phred-scaled cost by which one reading must beat the other.
+const MARGIN: u32 = 20;
+/// Cost of one mismatch is the base quality, at most this.
+const MISMATCH_CAP: u8 = 30;
+/// A read must show this many bases past the point where the allele's sequence
+/// and the reference's first differ, whichever of the two it then fits, so
+/// that the reads able to count for the allele and against it are the same
+/// reads. The last few bases of a read (before a clipped primer, say) decide nothing.
+const MIN_DECIDING_BASES: usize = 6;
+/// Cost of each indel a reading supposes, when deciding that a read carries the
+/// allele: an indel is a rarer explanation of a read than a mismatch. Without
+/// it one real SNV near the end of a read fits a one-base insertion as well as
+/// it fits the reference.
+const INDEL_PRIOR: u32 = 45;
+/// A read's far end may also be sequence that does not belong here at all (an
+/// adapter, a chimera, what an aligner would clip): that reading costs this
+/// much, plus [`RANDOM_BASE`] for every base it leaves unexplained, since a
+/// base of such a tail fits anything one time in four. A short tail that fits
+/// the allele is therefore weak evidence for it, and a long one strong.
+const JUNK_PRIOR: u32 = 20;
+const RANDOM_BASE: u32 = 6;
+/// Other candidate alleles beside an allele considered together with it.
+const MAX_NEIGHBOURS: usize = 4;
 /// Alleles at or above this fraction are tested without the site-to-site
-/// widening of the indel error tail. The widening protects the low-frequency
-/// range, where hotspot errors look like variants; at 10% or more a real
-/// indel in a long homopolymer otherwise needs about 17 times the class's mean
-/// error rate to pass, which cost a third of the true indels at 10% or more in
-/// the HCMV strain mixtures (docs/validation.md).
+/// widening of the error tail. The widening protects the low-frequency range,
+/// where hotspot errors look like variants; at 10% or more a real indel in a
+/// long homopolymer otherwise needs about 17 times the class's mean error rate
+/// to pass, which cost a third of the true indels at 10% or more in the HCMV
+/// strain mixtures (docs/validation.md).
 pub(crate) const INDEL_WIDENING_MAX_AF: f64 = 0.10;
 
-#[derive(Clone)]
-struct IndelMolecule {
-    event: Option<indel::Event>,
-    insertion_error: f64,
-    deletion_error: f64,
-    event_observation: Option<indel::Observation>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shows {
+    Reference,
+    Allele,
+    /// Fits neither: another allele, or several.
+    Other,
+    /// The two mates of a pair show different things.
+    Discordant,
+}
+
+#[derive(Clone, Copy)]
+struct Molecule {
+    shows: Shows,
     reverse: bool,
-    /// Number of consecutively aligned reference bases after this anchor.
-    right_ref_span: usize,
-    evidence: artifact::ReadEvidence,
+    mapq: u8,
+    /// Probability that a read counted for the allele fits it only through base errors.
+    doubt: f32,
+    /// Counted for the allele although its alignment does not show it.
+    realigned: bool,
+    evidence: ReadEvidence,
 }
 
-fn right_reference_span(record: &Record, anchor: u64) -> usize {
-    let mut ref_pos = record.pos().max(0) as u64;
-    let mut found = false;
-    let mut span = 0usize;
-    for op in record.cigar().iter() {
-        match *op {
-            Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
-                let end = ref_pos + n as u64;
-                if !found && anchor >= ref_pos && anchor < end {
-                    found = true;
-                    span += (end - anchor - 1) as usize;
-                } else if found {
-                    span += n as usize;
+/// The sequence one combination of alleles predicts, read away from an anchor.
+struct Hypothesis {
+    carries: bool,
+    /// Number of indels it supposes; none for the reference.
+    indels: u32,
+    bases: Vec<u8>,
+    /// What a mismatch costs at most at each base, for each read base: less
+    /// where the sample commonly shows that base (a real SNV on the molecule).
+    caps: Vec<[u8; 4]>,
+}
+
+struct Locus<'a> {
+    candidate: &'a Candidate,
+    vcf: indel::VcfAlleles,
+    /// Preferred anchor left of the allele, when the contig has room for one,
+    /// the reference position where the forward sequences begin, and those sequences.
+    left: Option<usize>,
+    forward_from: usize,
+    forward: Vec<Hypothesis>,
+    /// Index in those sequences where the reference's and the allele's first differ.
+    forward_differs: usize,
+    /// The same to the right; the backward sequences run leftwards from `backward_to - 1`.
+    right: Option<usize>,
+    backward_to: usize,
+    backward: Vec<Hypothesis>,
+    backward_differs: usize,
+    /// A read bears on the locus only if it ends after `first` and starts at or before `last`.
+    first: i64,
+    last: i64,
+    molecules: KeyMap<Molecule>,
+    /// Reads that cover the locus but fit both readings about equally.
+    undecided: u64,
+}
+
+fn hypotheses(
+    reference: &[u8],
+    caps: &dyn Fn(&[u32]) -> Vec<[u8; 4]>,
+    (lo, hi): (usize, usize),
+    allele: &Event,
+    neighbours: &[&Event],
+    backward: bool,
+) -> Vec<Hypothesis> {
+    // Every sequence covers the same number of read bases, so their costs
+    // compare: one with a deletion takes that many more reference bases.
+    let build = |events: &[&Event], carries: bool| {
+        let deleted: usize = events.iter().map(|e| e.deleted.len()).sum();
+        let (mut bases, mut positions) = if backward {
+            let (mut bases, mut positions) =
+                haplotype(reference, lo.saturating_sub(deleted), hi, events);
+            bases.reverse();
+            positions.reverse();
+            (bases, positions)
+        } else {
+            haplotype(reference, lo, (hi + deleted).min(reference.len()), events)
+        };
+        bases.truncate(hi - lo);
+        positions.truncate(hi - lo);
+        Hypothesis {
+            carries,
+            indels: events.len() as u32,
+            bases,
+            caps: caps(&positions),
+        }
+    };
+    let mut out = vec![build(&[], false), build(&[allele], true)];
+    for &other in neighbours {
+        if other.start < lo || other.end() > hi {
+            continue;
+        }
+        out.push(build(&[other], false));
+        if allele.compatible(other) {
+            let mut pair = [allele, other];
+            pair.sort();
+            out.push(build(&pair, true));
+        }
+    }
+    out
+}
+
+impl<'a> Locus<'a> {
+    fn new(
+        reference: &[u8],
+        candidate: &'a Candidate,
+        all: &'a [Candidate],
+        caps: &dyn Fn(&[u32]) -> Vec<[u8; 4]>,
+    ) -> Option<Self> {
+        let event = &candidate.event;
+        let vcf = indel::vcf_alleles(event, reference)?;
+        let (s, e, len) = (event.start, candidate.span_end, reference.len());
+        let left = s.checked_sub(FLANK + 1);
+        let right = Some(e + FLANK).filter(|&b| b < len);
+        let reach = (s.saturating_sub(TAIL), (e + TAIL).min(len));
+        let from = all.partition_point(|c| c.event.start < reach.0);
+        let mut near: Vec<&Candidate> = all[from..]
+            .iter()
+            .take_while(|c| c.event.start <= reach.1)
+            .filter(|c| c.event != *event && c.event.end() <= reach.1)
+            .collect();
+        near.sort_by(|a, b| b.raw.cmp(&a.raw).then_with(|| a.event.cmp(&b.event)));
+        near.truncate(MAX_NEIGHBOURS);
+        let neighbours: Vec<&Event> = near.iter().map(|c| &c.event).collect();
+        // Sequences start one base inside the outermost anchor position, so
+        // every allowed anchor has the bases beyond it.
+        let forward_from = left.map_or(0, |a| a.saturating_sub(ANCHOR_SLACK) + 1);
+        let backward_to = right.map_or(len, |b| (b + ANCHOR_SLACK).min(len - 1));
+        // An allele between the allowed anchor positions would shift the anchor itself.
+        let ahead: Vec<&Event> = neighbours
+            .iter()
+            .copied()
+            .filter(|n| left.is_some_and(|a| n.start > a))
+            .collect();
+        let behind: Vec<&Event> = neighbours
+            .iter()
+            .copied()
+            .filter(|n| right.is_some_and(|b| n.end() < b))
+            .collect();
+        let forward = hypotheses(reference, caps, (forward_from, reach.1), event, &ahead, false);
+        let backward = hypotheses(reference, caps, (reach.0, backward_to), event, &behind, true);
+        // The first two sequences are the reference's and the allele's.
+        let differs = |h: &[Hypothesis]| {
+            let (r, a) = (&h[0].bases, &h[1].bases);
+            r.iter().zip(a).take_while(|(x, y)| x == y).count()
+        };
+        Some(Self {
+            candidate,
+            vcf,
+            left,
+            forward_from,
+            forward_differs: differs(&forward),
+            forward,
+            right,
+            backward_to,
+            backward_differs: differs(&backward),
+            backward,
+            first: left.map_or(-1, |a| a as i64 - ANCHOR_SLACK as i64),
+            last: right.map_or(len as i64, |b| (b + ANCHOR_SLACK) as i64),
+            molecules: KeyMap::default(),
+            undecided: 0,
+        })
+    }
+}
+
+/// One read, decoded once for all the loci it bears on.
+struct ReadView {
+    /// Aligned blocks: reference start, query start, length.
+    blocks: Vec<(usize, usize, usize)>,
+    bases: Vec<u8>,
+    qualities: Vec<u8>,
+    /// Query range of the aligned bases (inside any soft clips).
+    aligned: (usize, usize),
+    events: Option<Vec<Event>>,
+}
+
+impl ReadView {
+    fn new(record: &Record) -> Self {
+        let mut blocks = Vec::new();
+        let (mut ref_pos, mut query_pos) = (record.pos().max(0) as usize, 0usize);
+        let mut aligned = (usize::MAX, 0);
+        for &op in record.raw_cigar() {
+            let len = (op >> 4) as usize;
+            match op & 0xf {
+                0 | 7 | 8 => {
+                    blocks.push((ref_pos, query_pos, len));
+                    aligned = (aligned.0.min(query_pos), query_pos + len);
+                    ref_pos += len;
+                    query_pos += len;
                 }
-                ref_pos = end;
+                1 | 4 => query_pos += len,
+                2 | 3 => ref_pos += len,
+                _ => (),
             }
-            Cigar::Ins(_) | Cigar::Pad(_) => (),
-            Cigar::Del(n) | Cigar::RefSkip(n) => {
-                if found {
-                    break;
-                }
-                ref_pos += n as u64;
+        }
+        let mut bases = record.seq().as_bytes();
+        bases.make_ascii_uppercase();
+        Self {
+            blocks,
+            bases,
+            qualities: record.qual().to_vec(),
+            aligned,
+            events: None,
+        }
+    }
+
+    /// Query index of the base aligned to reference position `p`.
+    fn query_at(&self, p: usize) -> Option<usize> {
+        self.blocks
+            .iter()
+            .find(|&&(r, _, len)| p >= r && p < r + len)
+            .map(|&(r, q, _)| q + (p - r))
+    }
+
+    fn mismatch(&self, query: usize, expected: u8, caps: &[u8; 4]) -> u32 {
+        let base = self.bases[query];
+        if base == expected || base == b'N' || expected == b'N' {
+            0
+        } else {
+            u32::from(self.qualities[query].min(caps[base_index(base)]))
+        }
+    }
+}
+
+struct Verdict {
+    shows: Shows,
+    doubt: f32,
+    /// Query index of the anchor base.
+    anchor: usize,
+}
+
+/// What a read shows at a locus, or `None` when it has no trusted anchor or
+/// fits the allele and its absence about equally.
+fn classify(read: &ReadView, locus: &Locus, undecided: &mut u64) -> Option<Verdict> {
+    let anchor = |target: Option<usize>, outward: i64| {
+        let target = target?;
+        (0..=ANCHOR_SLACK as i64)
+            .filter_map(|step| usize::try_from(target as i64 + outward * step).ok())
+            .find_map(|p| read.query_at(p).map(|q| (p, q)))
+    };
+    let left = anchor(locus.left, -1)
+        .filter(|&(_, q)| q + 1 >= read.aligned.0 + MIN_ANCHOR_BASES);
+    let right = anchor(locus.right, 1)
+        .filter(|&(_, q)| read.aligned.1 >= q + MIN_ANCHOR_BASES);
+    // The side with more of the read behind it is the one to trust.
+    let forward = match (left, right) {
+        (Some((_, ql)), Some((_, qr))) => ql + 1 - read.aligned.0 >= read.aligned.1 - qr,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => return None,
+    };
+    let (hypotheses, differs, offset, available, anchor_q) = if forward {
+        let (p, q) = left?;
+        let available = read.bases.len() - q - 1;
+        (&locus.forward, locus.forward_differs, p + 1 - locus.forward_from, available, q)
+    } else {
+        let (p, q) = right?;
+        (&locus.backward, locus.backward_differs, locus.backward_to - p, q, q)
+    };
+    let shortest = hypotheses.iter().map(|h| h.bases.len()).min()?.checked_sub(offset)?;
+    let longest = hypotheses.iter().map(|h| h.bases.len()).max()? - offset;
+    let n = available.min(shortest);
+    if offset + n < differs + MIN_DECIDING_BASES {
+        *undecided += 1;
+        return None;
+    }
+    // Lowest cost with and without the allele: from mismatches alone, and with
+    // the cost of the indels each reading supposes.
+    let (mut with, mut without, mut without_is_reference) = (u32::MAX, u32::MAX, false);
+    let (mut with_prior, mut without_prior) = (u32::MAX, u32::MAX);
+    for h in hypotheses {
+        let (expected, caps) = (&h.bases[offset..offset + n], &h.caps[offset..offset + n]);
+        let at = |i: usize| {
+            let query = if forward { anchor_q + 1 + i } else { anchor_q - 1 - i };
+            read.mismatch(query, expected[i], &caps[i])
+        };
+        let cost: u32 = if h.indels == 0 {
+            // The reference up to some base, then junk: the cheapest such split.
+            let (mut matched, mut junk) = (0, RANDOM_BASE * n as u32);
+            for i in 0..n {
+                matched += at(i);
+                junk = junk.min(matched + RANDOM_BASE * (n - 1 - i) as u32);
             }
-            Cigar::SoftClip(_) | Cigar::HardClip(_) => {
-                if found {
-                    break;
-                }
+            without_prior = without_prior.min(JUNK_PRIOR + junk);
+            matched
+        } else {
+            (0..n).map(at).sum()
+        };
+        let supposed = cost + INDEL_PRIOR * h.indels;
+        if h.carries {
+            with = with.min(cost);
+            with_prior = with_prior.min(supposed);
+        } else {
+            without_prior = without_prior.min(supposed);
+            if cost < without {
+                without = cost;
+                without_is_reference = h.indels == 0;
             }
         }
     }
-    span
-}
-
-/// Contiguous aligned reference bases on each side of the I/D event that
-/// follows reference column `anchor`, the base before the event.
-fn event_flanks(record: &Record, anchor: u64) -> Option<(usize, usize)> {
-    let cigar: Vec<Cigar> = record.cigar().iter().copied().collect();
-    let mut ref_pos = record.pos().max(0) as u64;
-    for (i, op) in cigar.iter().enumerate() {
-        match *op {
-            Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
-                let end = ref_pos + n as u64;
-                if anchor >= ref_pos && anchor < end {
-                    let mut next = i + 1;
-                    while matches!(cigar.get(next), Some(Cigar::Ins(_) | Cigar::Del(_))) {
-                        next += 1;
-                    }
-                    if anchor + 1 != end || next == i + 1 {
-                        return None;
-                    }
-                    let right = match cigar.get(next) {
-                        Some(Cigar::Match(m) | Cigar::Equal(m) | Cigar::Diff(m)) => *m as usize,
-                        _ => 0,
-                    };
-                    return Some(((anchor - ref_pos + 1) as usize, right));
-                }
-                ref_pos = end;
-            }
-            Cigar::Del(n) | Cigar::RefSkip(n) => ref_pos += n as u64,
-            _ => (),
-        }
+    let verdict = |shows, doubt| {
+        Some(Verdict {
+            shows,
+            doubt,
+            anchor: anchor_q,
+        })
+    };
+    if with.min(without) > u32::from(MISMATCH_CAP) * (2 + n as u32 / 25) {
+        // Nothing fits. A read that reaches across the whole comparison shows something else.
+        return if available >= longest {
+            verdict(Shows::Other, 0.0)
+        } else {
+            None
+        };
     }
-    None
+    if without_prior >= with_prior + MARGIN {
+        verdict(
+            Shows::Allele,
+            10f32.powf(-((without_prior - with_prior) as f32) / 10.0),
+        )
+    } else if with >= without + MARGIN {
+        let shows = if without_is_reference {
+            Shows::Reference
+        } else {
+            Shows::Other
+        };
+        verdict(shows, 0.0)
+    } else {
+        *undecided += 1;
+        None
+    }
 }
 
-/// Base and length of the homopolymer run in `seq` that starts at `start`.
 fn homopolymer_run(seq: &[u8], start: usize) -> (u8, usize) {
     let Some(&first) = seq.get(start) else {
         return (b'N', 0);
@@ -115,327 +409,6 @@ fn homopolymer_run(seq: &[u8], start: usize) -> (u8, usize) {
         .take_while(|b| b.to_ascii_uppercase() == base)
         .count();
     (base, len)
-}
-
-/// Report events that several molecules showed but that could not be scored,
-/// so a missed allele is visible in the audit rather than silently absent.
-fn record_abstained_events(
-    unscored: &KeyMap<Unscored>,
-    molecules: &KeyMap<IndelMolecule>,
-    contig: &str,
-    pos: u64,
-    summary: &mut CallSummary,
-) {
-    let mut tally: Vec<(Shown, Reason, u64)> = Vec::new();
-    for molecule in unscored.values() {
-        let [only @ (Shown::Event(_) | Shown::Other { .. })] = molecule.shown.as_slice() else {
-            continue;
-        };
-        match tally.iter_mut().find(|(shown, _, _)| shown == only) {
-            Some(entry) => entry.2 += 1,
-            None => tally.push((only.clone(), molecule.reason, 1)),
-        }
-    }
-    for (shown, reason, count) in tally {
-        if count < MIN_ABSTAINED_MOLECULES {
-            continue;
-        }
-        let (kind, length) = match &shown {
-            Shown::Event(e) if e.deleted.is_empty() => ("INS", e.inserted.len()),
-            Shown::Event(e) => ("DEL", e.deleted.len()),
-            Shown::Other {
-                deletion: true,
-                len,
-            } => ("DEL", *len),
-            Shown::Other { len, .. } => ("INS", *len),
-            _ => continue,
-        };
-        let required = if kind == "DEL" { length } else { 1 };
-        let eligible = molecules
-            .values()
-            .filter(|m| m.event.is_some() || m.right_ref_span >= required)
-            .count() as u64;
-        if summary.abstained_indel_events.len() >= MAX_ABSTAINED_EVENTS {
-            summary.abstained_indel_events_omitted += 1;
-            continue;
-        }
-        summary.abstained_indel_events.push(AbstainedIndelEvent {
-            contig: contig.to_owned(),
-            anchor: pos + 1,
-            kind,
-            length,
-            molecules: count,
-            eligible_molecules: eligible + count,
-            reason: reason.label(),
-        });
-    }
-}
-
-/// The scored and unscored molecules at one indel anchor.
-struct AnchorMolecules {
-    molecules: KeyMap<IndelMolecule>,
-    unscored: KeyMap<Unscored>,
-}
-
-/// An alignment whose evidence cannot be scored, to be reconciled with its
-/// scored mates: molecule key, what it shows, right-flank span, strand, reason.
-type Deferred = (u128, Shown, usize, bool, Reason);
-
-/// One alignment's indel evidence at the anchor.
-struct ScoredAlignment {
-    event_observation: Option<indel::Observation>,
-    insertion_error: f64,
-    deletion_error: f64,
-}
-
-/// Score one alignment at the anchor, or say why it cannot be scored. Counters
-/// are kept only for anchors the chunk owns (`pos < chunk.end`).
-fn score_alignment(
-    rec: &Record,
-    qpos: usize,
-    signed: i32,
-    pos: u64,
-    ctx: &ChunkContext,
-    summary: &mut CallSummary,
-) -> std::result::Result<ScoredAlignment, Reason> {
-    let (chunk, cfg) = (ctx.chunk, ctx.cfg);
-    let (Some((_, insertion_error)), Some((_, deletion_error))) = (
-        indel::baseline_error(rec, qpos, indel::Kind::Insertion),
-        indel::baseline_error(rec, qpos, indel::Kind::Deletion),
-    ) else {
-        if pos < chunk.end {
-            summary.missing_indel_qualities += 1;
-        }
-        return Err(Reason::NoIndelQuality);
-    };
-    if signed.unsigned_abs() as usize > cfg.max_indel_len {
-        if pos < chunk.end {
-            summary.skipped_long_indels += 1;
-        }
-        return Err(Reason::TooLong);
-    }
-    let event_observation = if signed == 0 {
-        None
-    } else {
-        let scored = indel::observe_alignment(
-            rec,
-            chunk.seq,
-            pos as usize,
-            qpos,
-            signed,
-            cfg.max_aligned_event,
-        );
-        // Beyond the ai/ad limit, long and well-flanked events may still be
-        // scored from CIGAR, BI/BD and MAPQ; they are labelled downstream.
-        let cigar_only = scored.is_none()
-            && cfg.long_indels != LongIndelPolicy::Off
-            && signed.unsigned_abs() as usize > cfg.max_aligned_event
-            && event_flanks(rec, pos).is_some_and(|(left, right)| {
-                left >= LONG_EVENT_MIN_FLANK && right >= LONG_EVENT_MIN_FLANK
-            });
-        match scored.or_else(|| {
-            cigar_only
-                .then(|| {
-                    indel::observe_without_alignment_quality(
-                        rec,
-                        chunk.seq,
-                        pos as usize,
-                        qpos,
-                        signed,
-                    )
-                })
-                .flatten()
-        }) {
-            Some(o) => Some(o),
-            None => {
-                if pos < chunk.end {
-                    summary.missing_indel_alignment_qualities += 1;
-                }
-                return Err(Reason::NoAlignmentQuality);
-            }
-        }
-    };
-    if pos < chunk.end {
-        match &event_observation {
-            Some(o) if o.alignment_scored => summary.indel_event_quality_observations += 1,
-            Some(_) => summary.cigar_only_indel_observations += 1,
-            None => (),
-        }
-    }
-    Ok(ScoredAlignment {
-        insertion_error: if signed > 0 {
-            event_observation.as_ref().unwrap().error_probability
-        } else {
-            insertion_error
-        },
-        deletion_error: if signed < 0 {
-            event_observation.as_ref().unwrap().error_probability
-        } else {
-            deletion_error
-        },
-        event_observation,
-    })
-}
-
-/// Add a scored alignment to its molecule; mates that disagree about the allele
-/// move the molecule to `unscored`.
-fn add_scored(anchor: &mut AnchorMolecules, key: u128, candidate: IndelMolecule) {
-    let AnchorMolecules {
-        molecules,
-        unscored,
-    } = anchor;
-    if let Some(old) = molecules.get_mut(&key) {
-        if old.event != candidate.event {
-            let mut discordant = Unscored::default();
-            discordant.add(
-                Shown::of(&old.event),
-                old.right_ref_span,
-                old.reverse,
-                Reason::Discordant,
-            );
-            discordant.add(
-                Shown::of(&candidate.event),
-                candidate.right_ref_span,
-                candidate.reverse,
-                Reason::Discordant,
-            );
-            molecules.remove(&key);
-            unscored.insert(key, discordant);
-        } else {
-            // The representative mate, and so the molecule's strand, is
-            // chosen by error alone for reference and event molecules
-            // alike. Choosing reference mates by right-flank span instead
-            // favours the forward mate and skews the strand test. A
-            // reference molecule is eligible if either mate sees the flank.
-            let span = if old.event.is_none() {
-                old.right_ref_span.max(candidate.right_ref_span)
-            } else {
-                old.right_ref_span
-            };
-            if candidate.insertion_error + candidate.deletion_error
-                < old.insertion_error + old.deletion_error
-            {
-                *old = candidate;
-            }
-            old.right_ref_span = span;
-        }
-    } else {
-        molecules.insert(key, candidate);
-    }
-}
-
-/// Reconcile the unscorable alignments with the scored molecules.
-fn reconcile_deferred(anchor: &mut AnchorMolecules, deferred: Vec<Deferred>) {
-    let AnchorMolecules {
-        molecules,
-        unscored,
-    } = anchor;
-    for (key, shown, right_ref_span, reverse, reason) in deferred {
-        if let Some(entry) = unscored.get_mut(&key) {
-            entry.add(shown, right_ref_span, reverse, reason);
-        } else if let Some(scored) = molecules.get(&key) {
-            // An unscorable mate that agrees with a scored mate adds no doubt.
-            if Shown::of(&scored.event) == shown {
-                continue;
-            }
-            let scored = molecules.remove(&key).unwrap();
-            let mut discordant = Unscored::default();
-            discordant.add(
-                Shown::of(&scored.event),
-                scored.right_ref_span,
-                scored.reverse,
-                Reason::Discordant,
-            );
-            discordant.add(shown, right_ref_span, reverse, Reason::Discordant);
-            unscored.insert(key, discordant);
-        } else {
-            unscored
-                .entry(key)
-                .or_default()
-                .add(shown, right_ref_span, reverse, reason);
-        }
-    }
-}
-
-/// Classify every alignment at the anchor into scored and unscored molecules.
-fn gather_molecules(
-    pileup: &Pileup,
-    ctx: &ChunkContext,
-    pos: u64,
-    summary: &mut CallSummary,
-) -> AnchorMolecules {
-    let (chunk, cfg) = (ctx.chunk, ctx.cfg);
-    let mut anchor = AnchorMolecules {
-        molecules: KeyMap::default(),
-        unscored: KeyMap::default(),
-    };
-    let mut scratch = Vec::new();
-    let mut deferred: Vec<Deferred> = Vec::new();
-    for aln in pileup.alignments() {
-        let Some(qpos) = aln.qpos() else {
-            continue;
-        };
-        let rec = aln.record();
-        if bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
-            continue;
-        }
-        let sequence = rec.seq();
-        if qpos >= sequence.len() || !is_acgt(sequence[qpos].to_ascii_uppercase()) {
-            continue;
-        }
-        let signed = match aln.indel() {
-            Indel::None => 0,
-            Indel::Ins(n) => n as i32,
-            Indel::Del(n) => -(n as i32),
-        };
-        let molecule = molecule_key(&mut scratch, &rec);
-        let scored = match score_alignment(&rec, qpos, signed, pos, ctx, summary) {
-            Ok(scored) => scored,
-            Err(reason) => {
-                deferred.push((
-                    molecule,
-                    Shown::from_alignment(
-                        &rec,
-                        chunk.seq,
-                        pos as usize,
-                        qpos,
-                        signed,
-                        cfg.max_indel_len,
-                    ),
-                    right_reference_span(&rec, pos),
-                    rec.is_reverse(),
-                    reason,
-                ));
-                continue;
-            }
-        };
-        let event = scored
-            .event_observation
-            .as_ref()
-            .and_then(|o| o.event.clone());
-        let right_ref_span = right_reference_span(&rec, pos);
-        if let Some(conflicted) = anchor.unscored.get_mut(&molecule) {
-            conflicted.add(
-                Shown::of(&event),
-                right_ref_span,
-                rec.is_reverse(),
-                Reason::Discordant,
-            );
-            continue;
-        }
-        let candidate = IndelMolecule {
-            event,
-            insertion_error: scored.insertion_error,
-            deletion_error: scored.deletion_error,
-            event_observation: scored.event_observation,
-            reverse: rec.is_reverse(),
-            right_ref_span,
-            evidence: artifact::ReadEvidence::from_record(&rec, qpos),
-        };
-        add_scored(&mut anchor, molecule, candidate);
-    }
-    reconcile_deferred(&mut anchor, deferred);
-    anchor
 }
 
 /// Whether the whole REF allele lies on callable A/C/G/T bases of the target.
@@ -452,185 +425,85 @@ fn within_callable(ctx: &ChunkContext, start: usize, len: usize) -> bool {
         })
 }
 
-/// Unscored molecules that could support or contradict `event`, counted as
-/// (may support, may contradict, either).
-fn unscored_relevance(
-    unscored: &KeyMap<Unscored>,
-    event: &indel::Event,
-    required_span: usize,
-) -> (usize, usize, usize) {
-    let (mut may_support, mut may_contradict, mut relevant) = (0, 0, 0);
-    for molecule in unscored.values() {
-        let supports = molecule.may_support(event);
-        let contradicts = molecule.may_contradict(event, required_span);
-        may_support += supports as usize;
-        may_contradict += contradicts as usize;
-        relevant += (supports || contradicts) as usize;
-    }
-    (may_support, may_contradict, relevant)
-}
+/// A tested allele and, when the linkage rescue may want them, which molecules carry it.
+pub(crate) type Tested = (IndelCandidate, Option<KeyMap<bool>>);
 
-/// Mean indel quality, mean alignment quality (over molecules that have one) and
-/// mean mapping quality of the supporting molecules.
-fn support_means(support: &[&IndelMolecule]) -> (f64, Option<f64>, f64) {
-    let count = support.len();
-    let avg = |f: fn(&indel::Observation) -> f64| {
-        support
-            .iter()
-            .map(|o| f(o.event_observation.as_ref().unwrap()))
-            .sum::<f64>()
-            / count as f64
-    };
-    let scored: Vec<_> = support
-        .iter()
-        .filter_map(|o| o.event_observation.as_ref())
-        .filter(|o| o.alignment_scored)
-        .collect();
-    let mean_alignment_q = (!scored.is_empty()).then(|| {
-        scored
-            .iter()
-            .map(|o| o.alignment_quality as f64)
-            .sum::<f64>()
-            / scored.len() as f64
-    });
-    (
-        avg(|o| o.indel_quality as f64),
-        mean_alignment_q,
-        avg(|o| o.mapping_quality as f64),
-    )
-}
-
-/// Test one observed indel allele at the anchor `pos`. `None` when the allele
-/// cannot be reported from this chunk or lies outside the callable bases.
-fn build_candidate(
+/// Test one allele on the molecules gathered for it.
+fn judge(
     ctx: &ChunkContext,
-    pos: u64,
-    observations: &[IndelMolecule],
-    unscored: &KeyMap<Unscored>,
-    event: &indel::Event,
-    support: &[&IndelMolecule],
+    model: &IndelModel,
+    locus: &mut Locus,
     summary: &mut CallSummary,
-) -> Result<Option<IndelCandidate>> {
+) -> Result<Option<Tested>> {
     let (chunk, cfg) = (ctx.chunk, ctx.cfg);
-    let Some(vcf) = indel::normalize(event, chunk.seq) else {
-        return Ok(None);
-    };
-    let shift = event.start.saturating_sub(vcf.normalized_start);
-    if shift > cfg.max_indel_shift {
-        bail!(
-            "indel at {}:{} left-shifts {} bases, beyond --max-indel-shift {}; increase the limit",
-            chunk.id,
-            pos + 1,
-            shift,
-            cfg.max_indel_shift
-        );
-    }
-    let output_pos0 = vcf.pos as u64 - 1;
-    if output_pos0 < chunk.start || output_pos0 >= chunk.end {
-        return Ok(None);
-    }
-    if !within_callable(ctx, output_pos0 as usize, vcf.reference.len()) {
-        return Ok(None);
-    }
-    // A reference molecule must align through the event's right flank.
-    // Reads ending at the anchor (or inside a deletion) cannot refute it.
-    let required_span = event.deleted.len().max(1);
-    let eligible: Vec<_> = observations
-        .iter()
-        .filter(|o| o.event.as_ref() == Some(event) || o.right_ref_span >= required_span)
+    let candidate = locus.candidate;
+    let gathered = std::mem::take(&mut locus.molecules);
+    let discordant = gathered
+        .values()
+        .filter(|m| m.shows == Shows::Discordant)
+        .count() as u64;
+    summary.indel_discordant_molecules += discordant;
+    let molecules: Vec<&Molecule> = gathered
+        .values()
+        .filter(|m| m.shows != Shows::Discordant)
         .collect();
-    let depth = eligible.len();
-    let ref_depth = eligible.iter().filter(|o| o.event.is_none()).count();
-    let count = support.len();
-    let forward = support.iter().filter(|o| !o.reverse).count();
+    let support: Vec<&Molecule> = molecules
+        .iter()
+        .copied()
+        .filter(|m| m.shows == Shows::Allele)
+        .collect();
+    let (depth, count) = (molecules.len(), support.len());
+    if count == 0 {
+        return Ok(None);
+    }
+    summary.indel_usable_observations += depth as u64;
+    let ref_depth = molecules.iter().filter(|m| m.shows == Shows::Reference).count();
+    let forward = support.iter().filter(|m| !m.reverse).count();
     let reverse = count - forward;
-    let (other_fw, other_rv) = eligible
+    let other_reverse = molecules.iter().filter(|m| m.shows != Shows::Allele && m.reverse).count();
+    let other_forward = depth - count - other_reverse;
+    let strand_p = stats::fisher_two_sided(other_forward, other_reverse, forward, reverse);
+    let sor = artifact::strand_odds_ratio(other_forward, other_reverse, forward, reverse);
+    // Any molecule may show the allele through an indel error of its class or
+    // by being mapped here wrongly; one counted for it may also only seem to fit.
+    let rate = model.rate(chunk.tid, candidate);
+    let probs: Vec<f64> = molecules
         .iter()
-        .filter(|o| o.event.as_ref() != Some(event))
-        .fold((0, 0), |(fw, rv), o| {
-            if o.reverse {
-                (fw, rv + 1)
-            } else {
-                (fw + 1, rv)
-            }
-        });
-    let strand_p = stats::fisher_two_sided(other_fw, other_rv, forward, reverse);
-    let sor = artifact::strand_odds_ratio(other_fw, other_rv, forward, reverse);
-    let insertion = event.deleted.is_empty();
-    let probs: Vec<f64> = eligible
-        .iter()
-        .map(|o| {
-            if insertion {
-                o.insertion_error
-            } else {
-                o.deletion_error
-            }
+        .map(|m| {
+            let keep = (1.0 - rate) * (1.0 - mapping_error(m.mapq));
+            1.0 - keep * (1.0 - f64::from(m.doubt))
         })
         .collect();
-    // The event-type null bounds selection of any insertion/deletion allele
-    // at this anchor: an allele count cannot exceed the count of any event.
-    let cigar_only = support
-        .iter()
-        .any(|o| !o.event_observation.as_ref().unwrap().alignment_scored);
-    let label = cigar_only && cfg.long_indels == LongIndelPolicy::Label;
-    let phi = calibration::context_bin(chunk.seq, 0, pos as usize)
-        .map_or(0.0, |bin| ctx.indel_dispersion.phi(insertion, bin));
-    let judge = |depth: usize, count: usize, probs: &[f64]| {
-        let phi = if count as f64 >= INDEL_WIDENING_MAX_AF * depth as f64 {
-            0.0
-        } else {
-            phi
-        };
-        let (p, method, ln_p) = candidate_test(probs, count);
-        // Site-to-site variation of the error rate widens the tail, and
-        // the reported score with it.
-        let total = probs.iter().sum::<f64>();
-        let (p, ln_p) = error_model::widen_scored_tail(p, ln_p, count, total, total, phi);
-        let lperr = lperr_from_ln(ln_p, p);
-        let corrected = (p * ((ctx.ntests / 3) * 2) as f64).min(1.0);
-        let mut filters = statistical_filters(cfg, depth, count, method, corrected, strand_p, sor);
-        if label {
-            filters.push("NO_ALIGNMENT_QUALITY");
-        }
-        (p, method, corrected, lperr, filters)
+    let phi = if count as f64 >= INDEL_WIDENING_MAX_AF * depth as f64 {
+        0.0
+    } else {
+        model.phi(candidate)
     };
-    let (p, method, corrected, lperr, mut filters) = judge(depth, count, &probs);
-    // DP/AD/AF describe scored molecules only. Unscored molecules matter to
-    // this allele only if completing their evidence in the least or most
-    // favourable way would change whether it passes: contradicting
-    // molecules are assumed to be certain errors (probability 1), and
-    // supporting molecules error-free.
-    let (may_support, may_contradict, relevant) =
-        unscored_relevance(unscored, event, required_span);
-    if relevant > 0 {
-        let passes = filters.is_empty();
-        let mut worst_probs = probs.clone();
-        worst_probs.resize(probs.len() + may_contradict, 1.0);
-        let worst = judge(depth + may_contradict, count, &worst_probs).4;
-        let best = judge(depth + relevant, count + may_support, &probs).4;
-        if worst.is_empty() != passes || best.is_empty() != passes {
-            filters.push("INDEL_QUALITY_INCOMPLETE");
-        }
-    }
+    let (p, method, ln_p) = candidate_test(&probs, count);
+    // Site-to-site variation of the error rate widens the tail, and the reported score with it.
+    let total = probs.iter().sum::<f64>();
+    let (p, ln_p) = error_model::widen_scored_tail(p, ln_p, count, total, total, phi);
+    let lperr = lperr_from_ln(ln_p, p);
+    let corrected = (p * ctx.indel_tests as f64).min(1.0);
+    let filters = statistical_filters(cfg, depth, count, method, corrected, strand_p, sor);
+    let pos0 = locus.vcf.pos as u64 - 1;
     let artifact_info = artifact_info(summary, sor, &filters, || {
-        let alt_evidence: Vec<_> = support.iter().map(|o| &o.evidence).collect();
-        let pool: Vec<_> = eligible
+        let alt: Vec<_> = support.iter().map(|m| &m.evidence).collect();
+        let pool: Vec<_> = molecules
             .iter()
-            .filter(|o| o.event.as_ref() != Some(event))
-            .map(|o| &o.evidence)
+            .filter(|m| m.shows != Shows::Allele)
+            .map(|m| &m.evidence)
             .collect();
-        artifact::assess(chunk.id, output_pos0, &vcf.alternate, &alt_evidence, &pool).info()
+        artifact::assess(chunk.id, pos0, &locus.vcf.alternate, &alt, &pool).info()
     });
-    let (mean_indel_q, mean_alignment_q, mean_mapping_q) = support_means(support);
-    let reference = String::from_utf8(vcf.reference).context("non-ASCII indel REF")?;
-    let alternate = String::from_utf8(vcf.alternate).context("non-ASCII indel ALT")?;
-    Ok(Some(IndelCandidate {
-        pos: output_pos0 + 1,
-        reference,
-        alternate,
-        raw_pos: pos + 1,
-        kind: if insertion { "INS" } else { "DEL" },
-        hrun: homopolymer_run(chunk.seq, output_pos0 as usize + 1),
+    let realigned = support.iter().filter(|m| m.realigned).count();
+    summary.indel_realigned_support += realigned as u64;
+    let tested = IndelCandidate {
+        pos: locus.vcf.pos as u64,
+        reference: String::from_utf8(locus.vcf.reference.clone()).context("non-ASCII indel REF")?,
+        alternate: String::from_utf8(locus.vcf.alternate.clone()).context("non-ASCII indel ALT")?,
+        kind: if candidate.event.is_insertion() { "INS" } else { "DEL" },
+        hrun: homopolymer_run(chunk.seq, pos0 as usize + 1),
         genotype: site_test::genotype(cfg, count, depth),
         depth,
         ref_depth,
@@ -643,104 +516,265 @@ fn build_candidate(
         lperr,
         method,
         strand_p,
-        mean_indel_q,
-        mean_alignment_q,
-        cigar_only,
-        mean_mapping_q,
-        unscored: relevant,
+        error_q: -10.0 * rate.log10(),
+        mean_mapping_q: support.iter().map(|m| f64::from(m.mapq)).sum::<f64>() / count as f64,
+        realigned,
+        undecided: locus.undecided + discordant,
+        event: candidate.event.clone(),
+        control: None,
         filters,
         artifact_info,
         link: None,
-    }))
+    };
+    let carriers = (cfg.linkage_rescue && crate::linkage::linkage_eligible(&tested)).then(|| {
+        gathered
+            .iter()
+            .filter(|(_, m)| m.shows != Shows::Discordant)
+            .map(|(&key, m)| (key, m.shows == Shows::Allele))
+            .collect()
+    });
+    Ok(Some((tested, carriers)))
 }
 
-/// Candidate alleles for the indels anchored at one pileup column.
-pub(crate) fn process_indel_site(
-    pileup: &Pileup,
+/// Exclusive reference end of an alignment, from the raw CIGAR.
+fn reference_end(record: &Record) -> i64 {
+    record.pos()
+        + record
+            .raw_cigar()
+            .iter()
+            .map(|&op| match op & 0xf {
+                0 | 2 | 3 | 7 | 8 => i64::from(op >> 4),
+                _ => 0,
+            })
+            .sum::<i64>()
+}
+
+/// Read `bam` across `loci` (sorted by start) and gather, for each, what every
+/// molecule shows. `done` is given each locus once the reads have moved past it.
+fn gather(
+    bam: &mut bam::IndexedReader,
     ctx: &ChunkContext,
+    loci: &mut [Locus],
+    mut done: impl FnMut(usize, &mut Locus) -> Result<()>,
+) -> Result<()> {
+    let (chunk, cfg) = (ctx.chunk, ctx.cfg);
+    let (Some(lo), Some(hi)) = (
+        loci.iter().map(|l| l.first).min(),
+        loci.iter().map(|l| l.last).max(),
+    ) else {
+        return Ok(());
+    };
+    bam.fetch((chunk.tid, lo.max(0), (hi + 1).min(chunk.seq.len() as i64)))
+        .with_context(|| format!("fetching reads for indels of {}", chunk.id))?;
+    let (mut next, mut active): (usize, Vec<usize>) = (0, Vec::new());
+    let mut record = Record::new();
+    let mut scratch = Vec::new();
+    while let Some(result) = bam.read(&mut record) {
+        result?;
+        let pos = record.pos();
+        let mut k = 0;
+        while k < active.len() {
+            if loci[active[k]].last < pos {
+                let i = active.swap_remove(k);
+                done(i, &mut loci[i])?;
+            } else {
+                k += 1;
+            }
+        }
+        if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates) {
+            continue;
+        }
+        let end = reference_end(&record);
+        while next < loci.len() && loci[next].first < end {
+            active.push(next);
+            next += 1;
+        }
+        let mut view: Option<ReadView> = None;
+        let mut key: Option<u128> = None;
+        for &i in &active {
+            let locus = &mut loci[i];
+            if locus.first >= end || pos > locus.last {
+                continue;
+            }
+            let read = view.get_or_insert_with(|| ReadView::new(&record));
+            let mut undecided = 0;
+            let verdict = classify(read, locus, &mut undecided);
+            locus.undecided += undecided;
+            let Some(verdict) = verdict else {
+                continue;
+            };
+            let realigned = verdict.shows == Shows::Allele && {
+                let events = read.events.get_or_insert_with(|| {
+                    let mut events = Vec::new();
+                    cigar_events(&record, chunk.seq, cfg.max_indel_len, &mut 0, |e| {
+                        events.extend(left_aligned(&e, chunk.seq));
+                    });
+                    events
+                });
+                !events.contains(&locus.candidate.event)
+            };
+            let molecule = Molecule {
+                shows: verdict.shows,
+                reverse: record.is_reverse(),
+                mapq: record.mapq(),
+                doubt: verdict.doubt,
+                realigned,
+                evidence: ReadEvidence::from_record(&record, verdict.anchor),
+            };
+            let key = *key.get_or_insert_with(|| molecule_key(&mut scratch, &record));
+            match locus.molecules.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(molecule);
+                }
+                Entry::Occupied(mut slot) => {
+                    let old = slot.get_mut();
+                    let realigned = old.realigned && molecule.realigned;
+                    if old.shows != molecule.shows {
+                        old.shows = Shows::Discordant;
+                    } else if (molecule.mapq, old.doubt) > (old.mapq, molecule.doubt) {
+                        // Mates that agree count once, through the better mate.
+                        *old = molecule;
+                    }
+                    old.realigned = realigned;
+                }
+            }
+        }
+    }
+    for i in active {
+        done(i, &mut loci[i])?;
+    }
+    Ok(())
+}
+
+/// Test every candidate allele the chunk owns (by its VCF position).
+pub(crate) fn call_indels(
+    bam: &mut bam::IndexedReader,
+    ctx: &ChunkContext,
+    model: &IndelModel,
     summary: &mut CallSummary,
-) -> Result<Vec<IndelCandidate>> {
+) -> Result<Vec<Tested>> {
     let chunk = ctx.chunk;
-    let pos = pileup.pos() as u64;
-    // Nearly every anchor has no indel. Nothing can be called, abstained or
-    // audited there, so skip the per-read work entirely.
-    if !pileup.alignments().any(|a| a.indel() != Indel::None) {
-        return Ok(Vec::new());
-    }
-    let anchor = gather_molecules(pileup, ctx, pos, summary);
-    if pos < chunk.end {
-        record_abstained_events(&anchor.unscored, &anchor.molecules, chunk.id, pos, summary);
-    }
-    if anchor.molecules.is_empty() {
-        return Ok(Vec::new());
-    }
-    if pos < chunk.end {
-        summary.indel_usable_observations += anchor.molecules.len() as u64;
-    }
-    let AnchorMolecules {
-        molecules,
-        unscored,
-    } = anchor;
-    let observations: Vec<_> = molecules.into_values().collect();
-    let mut events: BTreeMap<indel::Event, Vec<&IndelMolecule>> = BTreeMap::new();
-    for observation in &observations {
-        if let Some(event) = &observation.event {
-            events.entry(event.clone()).or_default().push(observation);
-        }
-    }
-    let mut output = Vec::new();
-    for (event, support) in events {
-        if let Some(candidate) = build_candidate(
-            ctx,
-            pos,
-            &observations,
-            &unscored,
-            &event,
-            &support,
-            summary,
-        )? {
-            output.push(candidate);
-        }
-    }
-    Ok(output)
+    let all = model.candidates(chunk.tid);
+    let caps = |positions: &[u32]| model.mismatch_caps(chunk.tid, positions, MISMATCH_CAP);
+    let owned = |c: &Candidate| c.event.start.saturating_sub(1) as u64;
+    let from = all.partition_point(|c| owned(c) < chunk.start);
+    let mut loci: Vec<Locus> = all[from..]
+        .iter()
+        .take_while(|c| owned(c) < chunk.end)
+        .filter_map(|c| Locus::new(chunk.seq, c, all, &caps))
+        .filter(|l| within_callable(ctx, l.vcf.pos - 1, l.vcf.reference.len()))
+        .collect();
+    let mut tested = Vec::new();
+    // A locus is judged as soon as the reads have moved past it, which frees its molecules.
+    gather(bam, ctx, &mut loci, |_, locus| {
+        tested.extend(judge(ctx, model, locus, summary)?);
+        Ok(())
+    })?;
+    Ok(tested)
+}
+
+/// Molecules of a control at each of `events` (sorted, left-aligned candidate
+/// alleles of this contig), and those showing the allele.
+pub(crate) fn control_counts(
+    control: &mut bam::IndexedReader,
+    ctx: &ChunkContext,
+    model: &IndelModel,
+    events: &[&Event],
+) -> Result<Vec<(usize, usize)>> {
+    let all = model.candidates(ctx.chunk.tid);
+    let caps = |positions: &[u32]| model.mismatch_caps(ctx.chunk.tid, positions, MISMATCH_CAP);
+    let mut loci: Vec<Locus> = events
+        .iter()
+        .filter_map(|event| {
+            let i = all.binary_search_by(|c| c.event.cmp(event)).ok()?;
+            Locus::new(ctx.chunk.seq, &all[i], all, &caps)
+        })
+        .collect();
+    let mut counts = vec![(0, 0); loci.len()];
+    gather(control, ctx, &mut loci, |i, locus| {
+        let molecules = std::mem::take(&mut locus.molecules);
+        let shown = |what: Shows| molecules.values().filter(|m| m.shows == what).count();
+        let count = shown(Shows::Allele);
+        counts[i] = (count + shown(Shows::Reference) + shown(Shows::Other), count);
+        Ok(())
+    })?;
+    Ok(counts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_htslib::bam::record::CigarString;
+    use rust_htslib::bam::record::{Cigar, CigarString};
+
+    const REFERENCE: &[u8] = b"ACGTTGCATGCCAGTACGGATCCTTTTTGACCGTAGGCTAACGTGCATCGATTGCA";
+
+    fn read(pos: i64, cigar: Vec<Cigar>, bases: &[u8]) -> ReadView {
+        let mut record = Record::new();
+        record.set(b"r", Some(&CigarString(cigar)), bases, &vec![35; bases.len()]);
+        record.set_pos(pos);
+        ReadView::new(&record)
+    }
+
+    fn locus(candidates: &[Candidate], i: usize) -> Locus<'_> {
+        let caps = |positions: &[u32]| vec![[MISMATCH_CAP; 4]; positions.len()];
+        Locus::new(REFERENCE, &candidates[i], candidates, &caps).unwrap()
+    }
+
+    fn candidate(event: Event) -> Vec<Candidate> {
+        let model_event = left_aligned(&event, REFERENCE).unwrap();
+        vec![crate::indel_model::tests_support::candidate(model_event, REFERENCE)]
+    }
+
+    fn shows(read: &ReadView, locus: &Locus) -> Option<Shows> {
+        classify(read, locus, &mut 0).map(|v| v.shows)
+    }
+
+    /// One T fewer in the run of five at 23..28, wherever the aligner put the
+    /// gap, and also when it clipped the read or wrote mismatches instead.
+    #[test]
+    fn a_deletion_is_recognised_however_the_read_was_aligned() {
+        let candidates = candidate(Event {
+            start: 25,
+            deleted: b"T".to_vec(),
+            inserted: vec![],
+        });
+        let locus = locus(&candidates, 0);
+        assert_eq!((locus.candidate.event.start, locus.candidate.span_end), (23, 28));
+        let carrier = [&REFERENCE[4..27], &REFERENCE[28..50]].concat();
+        for gap_at in [19usize, 21, 23] {
+            let cigar = vec![
+                Cigar::Match(gap_at as u32),
+                Cigar::Del(1),
+                Cigar::Match((carrier.len() - gap_at) as u32),
+            ];
+            assert_eq!(shows(&read(4, cigar, &carrier), &locus), Some(Shows::Allele));
+        }
+        let clipped = vec![Cigar::Match(23), Cigar::SoftClip(22)];
+        assert_eq!(shows(&read(4, clipped, &carrier), &locus), Some(Shows::Allele));
+        // Anchored on the right, with the left end written as mismatches.
+        let ungapped = vec![Cigar::Match(carrier.len() as u32)];
+        assert_eq!(shows(&read(5, ungapped, &carrier), &locus), Some(Shows::Allele));
+        let plain = &REFERENCE[4..50];
+        let matched = vec![Cigar::Match(plain.len() as u32)];
+        assert_eq!(shows(&read(4, matched, plain), &locus), Some(Shows::Reference));
+    }
 
     #[test]
-    fn right_flank_requires_contiguous_reference_alignment() {
-        let mut record = Record::new();
-        let cases = [
-            (vec![Cigar::Match(3)], b"AAA".as_slice(), 0),
-            (vec![Cigar::Match(5)], b"AAAAA".as_slice(), 2),
-            (
-                vec![Cigar::Match(3), Cigar::RefSkip(2), Cigar::Match(4)],
-                b"AAAAAAA".as_slice(),
-                0,
-            ),
-            (
-                vec![Cigar::Match(3), Cigar::Del(2), Cigar::Match(4)],
-                b"AAAAAAA".as_slice(),
-                0,
-            ),
-            (
-                vec![Cigar::Match(3), Cigar::Ins(2), Cigar::Match(4)],
-                b"AAAAAAAAA".as_slice(),
-                4,
-            ),
-        ];
-        for (cigar, sequence, expected) in cases {
-            record.set(
-                b"read",
-                Some(&CigarString(cigar)),
-                sequence,
-                &vec![40; sequence.len()],
-            );
-            record.set_pos(0);
-            assert_eq!(right_reference_span(&record, 2), expected);
-        }
+    fn a_read_ending_inside_the_run_decides_nothing_and_a_third_length_is_other() {
+        let candidates = candidate(Event {
+            start: 23,
+            deleted: b"T".to_vec(),
+            inserted: vec![],
+        });
+        let locus = locus(&candidates, 0);
+        let short = &REFERENCE[4..26];
+        let mut undecided = 0;
+        let cigar = vec![Cigar::Match(short.len() as u32)];
+        assert!(classify(&read(4, cigar, short), &locus, &mut undecided).is_none());
+        assert_eq!(undecided, 1);
+        // Two more T than the reference: neither the reference nor the allele.
+        let longer = [&REFERENCE[4..28], b"TT".as_slice(), &REFERENCE[28..50]].concat();
+        let cigar = vec![Cigar::Match(24), Cigar::Ins(2), Cigar::Match(22)];
+        assert_eq!(shows(&read(4, cigar, &longer), &locus), Some(Shows::Other));
     }
 }

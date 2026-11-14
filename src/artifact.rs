@@ -101,8 +101,10 @@ pub struct ReadEvidence {
     /// Fragment (template) extent, zero-based half-open. The read's own
     /// extent when it is unpaired or its mate is unavailable.
     pub frag: (i64, i64),
-    /// Aligned bases from this base to the nearer end of the alignment,
-    /// excluding soft clips, capped at 75.
+    /// Bases from this base to the nearer end of the read as sequenced (clipped
+    /// bases included), capped at 75. Not the end of the aligned part: reads
+    /// from a divergent haplotype are clipped where they stop matching, which
+    /// would put that haplotype's own variants near an "end".
     pub end_distance: u16,
 }
 
@@ -111,20 +113,23 @@ impl ReadEvidence {
     pub fn from_record(rec: &Record, qpos: usize) -> Self {
         let start = rec.pos();
         let mut ref_pos = start;
-        let (mut lead, mut trail) = (0i64, 0i64);
-        let cigar = rec.raw_cigar();
-        for (i, &op) in cigar.iter().enumerate() {
+        // Hard-clipped bases are not in the record but were part of the read.
+        let (mut lead, mut trail, mut aligned) = (0i64, 0i64, false);
+        for &op in rec.raw_cigar() {
             let len = (op >> 4) as i64;
             match op & 0xf {
-                0 | 2 | 3 | 7 | 8 => ref_pos += len,
-                4 if i == 0 => lead = len,
-                4 => trail = len,
+                0 | 2 | 3 | 7 | 8 => {
+                    ref_pos += len;
+                    aligned = true;
+                }
+                5 if aligned => trail += len,
+                5 => lead += len,
                 _ => (),
             }
         }
         let query_len = rec.seq_len() as i64;
-        let from_start = qpos as i64 - lead;
-        let from_end = query_len - trail - 1 - qpos as i64;
+        let from_start = qpos as i64 + lead;
+        let from_end = query_len - 1 - qpos as i64 + trail;
         let end_distance = from_start.min(from_end).clamp(0, END_CAP as i64) as u16;
         let frag = if rec.is_paired() && !rec.is_mate_unmapped() && rec.mtid() == rec.tid() {
             let tlen = rec.insert_size();
@@ -276,7 +281,22 @@ pub fn assess(
     }
 }
 
+/// `READ_END` needs the alternate bases to lie nearer the read ends than the
+/// other molecules' with at most this probability, and at less than this share
+/// of their mean distance.
+const READ_END_P: f64 = 0.001;
+const READ_END_SHARE: f64 = 0.5;
+
 impl Assessment {
+    /// The alternate bases sit at read ends where the other molecules' bases
+    /// do not: what a primer or adapter remnant, or a read misaligned at its
+    /// end, looks like. A position where every read begins or ends (beside a
+    /// clipped primer) is not flagged, because the other molecules sit there too.
+    pub fn read_end_bias(&self) -> bool {
+        self.position_p <= READ_END_P
+            && self.mean_end_distance < READ_END_SHARE * self.pool_end_distance
+    }
+
     /// INFO text for the evidence.
     pub fn info(&self) -> String {
         format!(
@@ -294,9 +314,9 @@ pub const INFO_HEADER: &[(&str, &str, &str, &str)] = &[
     ("SOR", "A", "Float", "GATK strand odds ratio of the alternate against the other molecules; large values mean a strong strand imbalance regardless of depth"),
     ("NFRAG", "A", "Integer", "Distinct fragment coordinates among the alternate molecules"),
     ("FRAGP", "A", "Float", "Probability that as few distinct fragment coordinates arise when the same number of non-alternate molecules is drawn at random; small values mean duplicate-like support"),
-    ("ENDD", "A", "Float", "Mean aligned-base distance of the alternate base from the nearer alignment end, capped at 75"),
-    ("ENDB", "A", "Float", "Mean aligned-base distance from the nearer alignment end among the non-alternate molecules, capped at 75"),
-    ("ENDP", "A", "Float", "One-sided probability that random non-alternate molecules lie as near the alignment ends as the alternate molecules do"),
+    ("ENDD", "A", "Float", "Mean distance of the alternate base from the nearer end of its read as sequenced (clipped bases included), capped at 75"),
+    ("ENDB", "A", "Float", "The same mean distance among the non-alternate molecules"),
+    ("ENDP", "A", "Float", "One-sided probability that random non-alternate molecules lie as near the read ends as the alternate molecules do"),
 ];
 
 #[cfg(test)]

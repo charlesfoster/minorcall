@@ -105,7 +105,7 @@ def validate(path, reference):
                 if ("INFO", key) not in declarations:
                     raise ValueError(f"undeclared INFO {key}")
             allele_fields = ["AF", "PERR", "PCORR", "PMETHOD", "SBP", "SAF", "SAR", "MMQ", "AS_FILTER", "SOR"]
-            allele_fields += ["MIQ", "MIAQ", "UNSCORED"] if indel_record else ["MBQ", "MAQ"]
+            allele_fields += ["IEQ", "REALN"] if indel_record else ["MBQ", "MAQ"]
             if ("INFO", "LPERR") in declarations:
                 allele_fields.append("LPERR")
             for key in allele_fields:
@@ -117,11 +117,10 @@ def validate(path, reference):
             if float(info["SOR"][0]) < 0:
                 raise ValueError("negative SOR")
             if indel_record:
-                if len(info.get("RAWPOS", [])) != 1 or len(info.get("VARIANT_TYPE", [])) != 1:
+                if len(info.get("UNDECIDED", [])) != 1 or len(info.get("VARIANT_TYPE", [])) != 1:
                     raise ValueError("missing indel provenance")
-                raw_pos = int(info["RAWPOS"][0])
-                if raw_pos < pos or raw_pos > len(fasta[chrom]):
-                    raise ValueError("invalid raw indel anchor")
+                if not 0 <= int(info["REALN"][0]) <= int(info["AD"][1]):
+                    raise ValueError("more realigned than alternate molecules")
                 expected_type = "INS" if len(alts[0]) > len(ref) else "DEL"
                 if info["VARIANT_TYPE"] != [expected_type]:
                     raise ValueError("indel type conflicts with alleles")
@@ -182,11 +181,10 @@ def validate(path, reference):
             strand_test = settings.get("minorcall_strand_test", "both")
             if {"fisher": significant, "sor": large, "both": significant and large}[strand_test]:
                 expected.add("STRAND_BIAS")
-            allowed_extra = (
-                {"INDEL_QUALITY_INCOMPLETE", "ALIGNMENT_AMBIGUITY", "NO_ALIGNMENT_QUALITY"}
-                if indel_record else set()
-            )
-            if expected != site_filters - allowed_extra:
+            if (not indel_record and "ENDP" in info and float(info["ENDP"][0]) <= 0.001
+                    and float(info["ENDD"][0]) < 0.5 * float(info["ENDB"][0])):
+                expected.add("READ_END")
+            if expected != site_filters:
                 raise ValueError("FILTER conflicts with declared thresholds and evidence")
             records += 1
     if header is None or ntests is None:
@@ -206,12 +204,8 @@ def validate(path, reference):
         if not re.search(rf"Number={cardinality},Type=", declarations.get(("FORMAT", key), "")):
             raise ValueError(f"wrong FORMAT declaration for {key}")
     if seen_indel:
-        for key in ["MIQ", "MIAQ"]:
-            if "Number=A,Type=Float" not in declarations.get(("INFO", key), ""):
-                raise ValueError(f"wrong INFO declaration for {key}")
-        if "Number=A,Type=Integer" not in declarations.get(("INFO", "UNSCORED"), ""):
-            raise ValueError("wrong INFO declaration for UNSCORED")
-        for key, number, kind in [("RAWPOS", "1", "Integer"), ("VARIANT_TYPE", "1", "String")]:
+        for key, number, kind in [("IEQ", "A", "Float"), ("REALN", "A", "Integer"),
+                                  ("UNDECIDED", "1", "Integer"), ("VARIANT_TYPE", "1", "String")]:
             if f"Number={number},Type={kind}" not in declarations.get(("INFO", key), ""):
                 raise ValueError(f"wrong INFO declaration for {key}")
     return records

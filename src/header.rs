@@ -36,7 +36,7 @@ const INFOS: &[(&str, &str, &str, &str)] = &[
         "PERR",
         "A",
         "Float",
-        "SNV allele-count or indel event-type upper-tail probability or conservative bound under the error null; conservatively floored at 1e-30 for BCF Float round trips",
+        "Upper-tail probability, or a conservative bound on it, of the alternate molecule count under the error null; conservatively floored at 1e-30 for BCF Float round trips",
     ),
     (
         "PCORR",
@@ -87,21 +87,15 @@ const INFOS: &[(&str, &str, &str, &str)] = &[
         "Float",
         "Mean alternate alignment-contribution Phred quality",
     ),
-    ("MIQ", "A", "Float", "Mean alternate BI or BD indel Phred quality"),
-    ("MIAQ", "A", "Float", "Mean alternate ai or ad indel-alignment Phred quality; missing when no alternate molecule has one"),
-    ("RAWPOS", "1", "Integer", "One-based pileup anchor before indel left normalization"),
+    ("IEQ", "A", "Float", "Indels: Phred of the sample's error rate for this class of event (kind, length, and homopolymer or tandem context), fitted on other reference blocks"),
+    ("REALN", "A", "Integer", "Indels: alternate molecules whose alignment does not show the allele but whose bases fit it and not the reference"),
+    ("UNDECIDED", "1", "Integer", "Indels: molecules at the site left out of DP because they fit the allele and its absence about equally or their mates disagree"),
     ("LINK", "1", "String", "Linkage rescue: nearby SNV position, indel reads with its alternate allele / indel reads, other reads with it / other reads, corrected p"),
     ("VARIANT_TYPE", "1", "String", "Indel type INS or DEL"),
     ("HRUN", "1", "Integer", "Indels: length of the reference homopolymer run that starts at the first base after the VCF anchor, to filter slippage-prone events (for example INFO/HRUN>=3)"),
     ("HRUNB", "1", "String", "Indels: the base of that run; an insertion or deletion made of this base extends or shortens the run"),
     ("SD", "1", "Integer", "SNVs: molecules with a deletion spanning this base. They have no base here, so they are not in DP/AD/AF; present only when there are some"),
     ("AFALL", "A", "Float", "SNVs: alternate molecules over DP plus SD, the fraction of all molecules over the site; present only when SD is"),
-    (
-        "UNSCORED",
-        "A",
-        "Integer",
-        "Indel molecules excluded from DP/AD for missing or discordant evidence that could support or contradict this allele",
-    ),
     (
         "AS_FILTER",
         "A",
@@ -151,12 +145,13 @@ const FILTERS: &[(&str, &str)] = &[
         "Strand imbalance: two-sided Fisher p-value below strand alpha and, unless the strand test is fisher, SOR above sor_max",
     ),
     (
+        "READ_END",
+        "SNVs: the alternate bases lie nearer the read ends than the other molecules' bases at the site (ENDP at most 0.001 and ENDD below half of ENDB)",
+    ),
+    (
         "STAT_UNRESOLVED",
         "Conservative statistical bound cannot decide significance",
     ),
-    ("INDEL_QUALITY_INCOMPLETE", "Molecules excluded for missing indel quality or discordant mate evidence could change whether this allele passes"),
-    ("NO_ALIGNMENT_QUALITY", "Supported only by events beyond the ai/ad limit, scored from CIGAR, BI/BD and MAPQ without alignment quality"),
-    ("ALIGNMENT_AMBIGUITY", "Equivalent normalized indel appears at multiple raw alignment anchors"),
 ];
 
 fn write_fields<'a>(
@@ -199,10 +194,13 @@ pub(crate) fn write_header(
         }
     )?;
     if cfg.call_indels {
-        writeln!(out, "##minorcall_indel_bonferroni_tests={}", ntests / 3 * 2)?;
-        writeln!(out, "##minorcall_indel_quality=BI_BD_plus_ai_ad")?;
+        writeln!(
+            out,
+            "##minorcall_indel_bonferroni_tests={}",
+            ntests / 3 * crate::indel_model::FAMILIES_PER_SITE
+        )?;
+        writeln!(out, "##minorcall_indel_evidence=read_haplotype_comparison")?;
         writeln!(out, "##minorcall_max_indel_len={}", cfg.max_indel_len)?;
-        writeln!(out, "##minorcall_max_indel_shift={}", cfg.max_indel_shift)?;
     }
     writeln!(out, "##minorcall_min_mapq={}", cfg.min_mapq)?;
     writeln!(out, "##minorcall_min_baseq={}", cfg.min_baseq)?;
@@ -243,6 +241,13 @@ pub(crate) fn write_header(
             out,
             "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Haploid genotype for bcftools consensus: 1 if the alternate fraction is at least --genotype-min-af, else 0. Not a genotype call of an individual\">"
         )?;
+    }
+    if !cfg.controls.is_empty() {
+        writeln!(out, "##minorcall_controls={}", cfg.controls.len())?;
+        writeln!(out, "##INFO=<ID=CTRL,Number=1,Type=String,Description=\"Control samples, for alleles passing every other filter: absent (a control carrying the allele at half the sample's fraction would show more of it, p < 0.01), present (a control shows it and may carry it at a comparable fraction), or unclear (too shallow to say)\">")?;
+        writeln!(out, "##INFO=<ID=CDP,Number=1,Type=Integer,Description=\"Molecules at the site in the control that shows the most of the allele\">")?;
+        writeln!(out, "##INFO=<ID=CAD,Number=A,Type=Integer,Description=\"Molecules with the allele in that control\">")?;
+        writeln!(out, "##FILTER=<ID=IN_CONTROL,Description=\"A control sample also shows the allele and may carry it at a comparable fraction\">")?;
     }
     for (id, description) in FILTERS {
         writeln!(out, "##FILTER=<ID={id},Description=\"{description}\">")?;

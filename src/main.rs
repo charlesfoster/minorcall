@@ -1,31 +1,17 @@
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use minorcall::alignment_prep::{annotate_bam, AlignmentPrepConfig};
 use minorcall::artifact::StrandTest;
-use minorcall::calibration::{calibrate_bam, CalibrationConfig};
 use minorcall::noise_floor;
 use minorcall::profile::{self, Profile};
 use minorcall::report::{self, Report, Style};
 use minorcall::{
-    call_to_vcf_with_progress, CallerConfig, LongIndelPolicy, OutputFormat,
-    ProgressEvent, Stage,
+    call_to_vcf_with_progress, CallerConfig, OutputFormat, ProgressEvent, Stage,
 };
 use std::fs::File;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-
-#[derive(Clone, ValueEnum)]
-enum LongIndelArg {
-    /// Exclude indels beyond the ai/ad limit as unscored.
-    Off,
-    /// Score them from CIGAR, BI/BD and MAPQ; every such allele is filtered
-    /// NO_ALIGNMENT_QUALITY.
-    Label,
-    /// As label, but the statistical filters alone decide PASS.
-    Pass,
-}
 
 #[derive(Clone, Copy, ValueEnum)]
 enum ProfileArg {
@@ -78,12 +64,6 @@ struct Cli {
 enum Command {
     /// Call SNVs and optional indels from one indexed BAM.
     Call(Box<CallArgs>),
-    /// Estimate BI/BD indel qualities; does not create ai/ad alignment qualities.
-    #[command(hide = true)]
-    CalibrateIndels(CalibrateArgs),
-    /// Add native lb and ai/ad alignment qualities to a BAM.
-    #[command(hide = true)]
-    Alnqual(AlnqualArgs),
     /// Keep alleles that PASS in several technical replicates of one sample.
     ///
     /// For technical replicates only (the same sample prepared or sequenced more than once).
@@ -305,6 +285,13 @@ struct CallArgs {
     /// BED of primer-binding positions to mask.
     #[arg(long, help_heading = "Targeting")]
     primers: Option<PathBuf>,
+    /// BAM of a control prepared like the sample that cannot contain its variants (a
+    /// reference stock, a negative or pre-treatment sample), aligned to the same reference.
+    /// Alleles that pass in the sample and that a control also carries at a comparable
+    /// fraction are filtered IN_CONTROL. Repeat for several controls. Never use a related
+    /// sample: variants it shares with the sample would be removed.
+    #[arg(long, value_name = "BAM", help_heading = "Control samples")]
+    control: Vec<PathBuf>,
     /// Minimum mapping quality.
     #[arg(long, default_value_t = 20, help_heading = "Read and call filters")]
     min_mapq: u8,
@@ -339,19 +326,12 @@ struct CallArgs {
     /// variants for every caller; use replicates or a control.
     #[arg(long, value_enum, help_heading = "Calling goals")]
     profile: Option<ProfileArg>,
-    /// Call substitutions only. By default short indels are called too; their BI/BD and
-    /// ai/ad qualities are prepared internally.
+    /// Call substitutions only. By default short indels are called too.
     #[arg(long, help_heading = "Indels")]
     no_indels: bool,
     /// Longest indel called.
     #[arg(long, default_value_t = 50, help_heading = "Indels")]
     max_indel_len: usize,
-    /// Use the BI/BD indel qualities already in the BAM (for example from `lofreq indelqual`)
-    /// instead of recalibrating them. Advanced: supplied qualities are often
-    /// miscalibrated for this model; on test data they gave many more indel calls.
-    /// Reads without tags are still calibrated.
-    #[arg(long, help_heading = "Indels")]
-    keep_indelqual: bool,
     /// Worker threads (output order is deterministic).
     #[arg(short, long, default_value_t = 1, help_heading = "Performance and output")]
     threads: usize,
@@ -379,86 +359,13 @@ struct CallArgs {
     sor_max: f64,
     #[arg(long, default_value_t = 2_000, hide = true)]
     chunk_size: usize,
-    #[arg(long, default_value_t = 1_000, hide = true)]
-    max_indel_shift: usize,
-    #[arg(long, hide = true)]
-    max_aligned_event: Option<usize>,
-    #[arg(long, value_enum, default_value = "label", hide = true)]
-    long_indels: LongIndelArg,
-    #[arg(long, default_value_t = 60, hide = true)]
-    indel_calibration_max_phred: u8,
     #[arg(long, hide = true)]
     disable_linkage_rescue: bool,
-}
-
-#[derive(Args)]
-struct CalibrateArgs {
-    #[arg(long, help_heading = "Input and output")]
-    reference: PathBuf,
-    #[arg(long, help_heading = "Input and output")]
-    bam: PathBuf,
-    #[arg(long, help_heading = "Input and output")]
-    output: PathBuf,
-    /// Calibration JSON path; defaults to OUTPUT.calibration.json.
-    #[arg(long, help_heading = "Input and output")]
-    audit: Option<PathBuf>,
-    #[arg(long, default_value_t = 20, help_heading = "Calibration parameters")]
-    min_mapq: u8,
-    #[arg(
-        long,
-        default_value_t = 10_000,
-        help_heading = "Calibration parameters"
-    )]
-    max_depth: u32,
-    #[arg(long, default_value_t = 3, help_heading = "Calibration parameters")]
-    min_alt_count: u32,
-    #[arg(long, default_value_t = 0.05, help_heading = "Calibration parameters")]
-    min_alt_fraction: f64,
-    #[arg(long, default_value_t = 0.01, help_heading = "Calibration parameters")]
-    prior_error_rate: f64,
-    #[arg(long, default_value_t = 200.0, help_heading = "Calibration parameters")]
-    prior_observations: f64,
-    #[arg(long, default_value_t = 60, help_heading = "Calibration parameters")]
-    max_phred: u8,
-    /// Hide the completion summary.
-    #[arg(short, long, help_heading = "Output and reporting")]
-    quiet: bool,
-}
-
-#[derive(Args)]
-struct AlnqualArgs {
-    #[arg(long, help_heading = "Input and output")]
-    reference: PathBuf,
-    #[arg(long, help_heading = "Input and output")]
-    bam: PathBuf,
-    #[arg(long, help_heading = "Input and output")]
-    output: PathBuf,
-    /// Annotation JSON path; defaults to OUTPUT.alnqual.json.
-    #[arg(long, help_heading = "Output and reporting")]
-    audit: Option<PathBuf>,
-    /// Recompute existing lb/ai/ad tags.
-    #[arg(long, help_heading = "Alignment model")]
-    redo: bool,
-    /// Compute ai/ad only; omit base alignment lb.
-    #[arg(long, help_heading = "Alignment model")]
-    no_base_alignment: bool,
-    /// Longest indel scored for ai/ad (16 reproduces LoFreq). Longer events
-    /// get Q0 at their anchor.
-    #[arg(
-        long,
-        default_value_t = minorcall::alignment_quality::DEFAULT_MAX_EVENT,
-        help_heading = "Alignment model"
-    )]
-    max_aligned_event: usize,
-    #[arg(short, long, help_heading = "Output and reporting")]
-    quiet: bool,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse_from(normalize_legacy_args(std::env::args_os()));
     match cli.command {
-        Command::CalibrateIndels(args) => run_calibration(args),
-        Command::Alnqual(args) => run_alnqual(args),
         Command::Call(args) => run_call(*args),
         Command::Replicates(args) => run_replicates(args),
         Command::Haplotype(args) => run_haplotype(args),
@@ -552,85 +459,13 @@ where
     let mut args: Vec<_> = args.into_iter().collect();
     if args.len() > 1 {
         let first = args[1].to_string_lossy();
-        let is_command = matches!(first.as_ref(), "call" | "calibrate-indels" | "alnqual" | "replicates" | "haplotype" | "reconstruct" | "annotate");
+        let is_command = matches!(first.as_ref(), "call" | "replicates" | "haplotype" | "reconstruct" | "annotate");
         let is_global_help = matches!(first.as_ref(), "--help" | "-h" | "--version" | "-V");
         if !is_command && !is_global_help {
             args.insert(1, "call".into());
         }
     }
     args
-}
-
-fn run_alnqual(args: AlnqualArgs) -> Result<()> {
-    let audit_path = args
-        .audit
-        .unwrap_or_else(|| PathBuf::from(format!("{}.alnqual.json", args.output.display())));
-    if audit_path == args.output {
-        bail!("--audit must differ from --output");
-    }
-    let summary = annotate_bam(
-        &args.reference,
-        &args.bam,
-        &args.output,
-        &AlignmentPrepConfig {
-            redo: args.redo,
-            include_lb: !args.no_base_alignment,
-            max_event: args.max_aligned_event,
-        },
-    )?;
-    serde_json::to_writer_pretty(File::create(&audit_path)?, &summary)?;
-    if !args.quiet {
-        eprintln!(
-            "minorcall: annotated {} records (lb {}, ai {}, ad {} added; {} unsupported indel records) -> {}",
-            summary.records_written,
-            summary.lb_added,
-            summary.ai_added,
-            summary.ad_added,
-            summary.unsupported_indel_records,
-            args.output.display()
-        );
-        eprintln!("minorcall: alignment evidence -> {}", audit_path.display());
-    }
-    Ok(())
-}
-
-fn run_calibration(args: CalibrateArgs) -> Result<()> {
-    let config = CalibrationConfig {
-        min_mapq: args.min_mapq,
-        max_depth: args.max_depth,
-        min_alt_count: args.min_alt_count,
-        min_alt_fraction: args.min_alt_fraction,
-        prior_error_rate: args.prior_error_rate,
-        prior_observations: args.prior_observations,
-        max_phred: args.max_phred,
-        context: true,
-        overwrite: false,
-    };
-    let audit_path = args
-        .audit
-        .unwrap_or_else(|| PathBuf::from(format!("{}.calibration.json", args.output.display())));
-    if audit_path == args.output {
-        bail!("--audit must differ from --output");
-    }
-    let summary = calibrate_bam(&args.reference, &args.bam, &args.output, &config)?;
-    serde_json::to_writer_pretty(File::create(&audit_path)?, &summary)?;
-    if !args.quiet {
-        eprintln!(
-            "minorcall: calibrated {} records ({} BI, {} BD added); {} training loci, {} high-alt and {} depth loci excluded -> {}",
-            summary.records_written,
-            summary.bi_added,
-            summary.bd_added,
-            summary.training_loci,
-            summary.excluded_high_alt_loci,
-            summary.excluded_depth_loci,
-            summary.output_bam.display()
-        );
-        eprintln!(
-            "minorcall: calibration evidence -> {}",
-            audit_path.display()
-        );
-    }
-    Ok(())
 }
 
 /// Strand test settings.
@@ -642,13 +477,6 @@ fn artifact_settings(a: &minorcall::artifact::ArtifactConfig) -> serde_json::Val
 }
 
 fn run_call(args: CallArgs) -> Result<()> {
-    if args.keep_indelqual && !args.quiet {
-        eprintln!(
-            "warning: --keep-indelqual uses the BI/BD qualities in the BAM as given. They were \
-             not calibrated against this sample, and on test data they gave many more indel \
-             calls than recalibration; check the indel PASS count with and without it."
-        );
-    }
     if let Some(value) = args.genotype_min_af {
         if !(value > 0.0 && value <= 1.0) {
             bail!("--genotype-min-af must be in (0, 1]");
@@ -696,7 +524,14 @@ fn run_call(args: CallArgs) -> Result<()> {
             }
         });
     minorcall::preflight::check_call_inputs(&reference, &bam, &output, output_format)?;
+    for control in &args.control {
+        minorcall::preflight::check_bam(control, "control BAM")?;
+        if std::fs::canonicalize(control).ok() == std::fs::canonicalize(&bam).ok() {
+            bail!("--control {} is the sample itself", control.display());
+        }
+    }
     let cfg = CallerConfig {
+        controls: args.control.clone(),
         min_mapq: args.min_mapq,
         min_baseq: args.min_baseq,
         min_depth: args.min_depth,
@@ -709,18 +544,6 @@ fn run_call(args: CallArgs) -> Result<()> {
         chunk_size: args.chunk_size,
         call_indels: !args.no_indels,
         max_indel_len: args.max_indel_len,
-        max_indel_shift: args.max_indel_shift,
-        max_aligned_event: args.max_aligned_event.unwrap_or_else(|| {
-            args.max_indel_len
-                .min(minorcall::alignment_quality::DEFAULT_MAX_EVENT)
-        }),
-        long_indels: match args.long_indels {
-            LongIndelArg::Off => LongIndelPolicy::Off,
-            LongIndelArg::Label => LongIndelPolicy::Label,
-            LongIndelArg::Pass => LongIndelPolicy::Pass,
-        },
-        recalibrate_indelqual: !args.keep_indelqual,
-        indel_calibration_max_phred: args.indel_calibration_max_phred,
         linkage_rescue: !args.disable_linkage_rescue,
         emit_filtered: args.no_default_filter,
         output_format,
@@ -823,6 +646,7 @@ fn run_call(args: CallArgs) -> Result<()> {
             "output": output,
             "targets": args.targets,
             "primers": args.primers,
+            "controls": args.control,
             "sample": args.sample,
             "settings": {
                 "min_mapq": cfg.min_mapq, "min_baseq": cfg.min_baseq,
@@ -830,22 +654,15 @@ fn run_call(args: CallArgs) -> Result<()> {
                 "alpha": cfg.alpha, "strand_alpha": cfg.strand_alpha,
                 "max_depth": cfg.max_depth, "threads": cfg.threads,
                 "chunk_size": cfg.chunk_size, "call_indels": cfg.call_indels,
-                "max_indel_len": cfg.max_indel_len, "max_indel_shift": cfg.max_indel_shift,
-                "max_aligned_event": cfg.max_aligned_event,
-                "long_indels": match cfg.long_indels {
-                    LongIndelPolicy::Off => "off",
-                    LongIndelPolicy::Label => "label",
-                    LongIndelPolicy::Pass => "pass",
-                },
+                "max_indel_len": cfg.max_indel_len,
                 "linkage_rescue": cfg.linkage_rescue,
-                "recalibrate_indelqual": cfg.recalibrate_indelqual,
                 "emit_filtered": cfg.emit_filtered,
                 "min_af": cfg.min_af, "min_af_indel": cfg.min_af_indel,
                 "genotype_min_af": cfg.genotype_min_af,
                 "profile": cfg.profile,
                 "exclude_duplicates": cfg.exclude_duplicates,
                 "bonferroni_tests": summary.callable_reference_bases * 3,
-                "indel_bonferroni_tests": if cfg.call_indels { Some(summary.callable_reference_bases * 2) } else { None },
+                "indel_bonferroni_tests": if cfg.call_indels { Some(summary.callable_reference_bases * minorcall::INDEL_TESTS_PER_SITE) } else { None },
                 "p_value_floor": 1e-30,
                 "artifact_evidence": artifact_settings(&cfg.artifact),
             },
@@ -864,8 +681,6 @@ fn run_call(args: CallArgs) -> Result<()> {
                     call_indels: cfg.call_indels,
                     emit_filtered: cfg.emit_filtered,
                     max_indel_len: cfg.max_indel_len,
-                    max_aligned_event: cfg.max_aligned_event,
-                    long_indels: cfg.long_indels,
                     profile: chosen_profile,
                     min_af: cfg.min_af,
                     min_af_indel: cfg.min_af_indel,

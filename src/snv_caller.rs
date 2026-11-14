@@ -11,7 +11,7 @@ use crate::site_test::{
 };
 use crate::stats::{self, phred_error};
 use crate::summary::CallSummary;
-use crate::{alignment_quality, artifact};
+use crate::artifact;
 use anyhow::{bail, Result};
 use rust_htslib::bam::pileup::Pileup;
 use rust_htslib::bam::record::{Aux, Record};
@@ -122,19 +122,28 @@ impl AlignmentCache {
             }
         }
     }
-    /// The cached alignment of `r`, estimated on first sight.
+    /// The cached alignment of `r`, estimated on first sight. `misaligned` says
+    /// whether the read may be misaligned (see [`alignment_errors`]).
     pub(crate) fn get(
         &mut self,
         r: &Record,
         reference: &CString,
         reference_len: usize,
+        misaligned: impl FnOnce(u64) -> bool,
     ) -> Result<&CachedAlignment> {
         let key = read_key(&mut self.scratch, r);
         match self.by_read.entry(key) {
             hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             hash_map::Entry::Vacant(slot) => {
-                let errors = alignment_errors(r, reference, reference_len)?;
                 let end = r.cigar().end_pos().max(r.pos()) as u64;
+                let has_indel = r.raw_cigar().iter().any(|op| matches!(op & 0xf, 1 | 2));
+                let errors = if has_indel || misaligned(end) {
+                    alignment_errors(r, reference, reference_len)?
+                } else {
+                    // No sign of an indel in or around the read: its bases are where
+                    // the aligner put them.
+                    r.qual().iter().map(|&q| u16::from(q) << 8 | u16::from(q)).collect()
+                };
                 let next_id = self.molecules.len() as u32;
                 let molecule = *self
                     .molecules
@@ -152,6 +161,69 @@ impl AlignmentCache {
     }
 }
 
+/// A copy of `record` without the soft-clipped query bases that hang off either
+/// end of the contig, with the number of bases removed from each end.
+///
+/// The extended BAQ model aligns soft-clipped ends too. A clip that overhangs
+/// the contig (a read running into a UTR the reference record lacks) has no
+/// reference to align to, so the model cannot place the read and gives every
+/// aligned base a quality of zero. Returns `None` when nothing overhangs.
+fn trim_overhang(record: &Record, reference_len: usize) -> Option<(Record, usize, usize)> {
+    use rust_htslib::bam::record::{Cigar, CigarString};
+    let cigar = record.cigar();
+    let ops: Vec<Cigar> = cigar
+        .iter()
+        .copied()
+        .filter(|op| !matches!(op, Cigar::HardClip(_)))
+        .collect();
+    if ops.len() < 2 || record.pos() < 0 {
+        return None;
+    }
+    let clip = |op: &Cigar| match *op {
+        Cigar::SoftClip(n) => n as usize,
+        _ => 0,
+    };
+    let (lead, trail) = (clip(&ops[0]), clip(&ops[ops.len() - 1]));
+    let room_before = record.pos() as usize;
+    let room_after = reference_len.saturating_sub(cigar.end_pos() as usize);
+    let lead_trim = lead - lead.min(room_before);
+    let trail_trim = trail - trail.min(room_after);
+    if lead_trim == 0 && trail_trim == 0 {
+        return None;
+    }
+    let mut trimmed_ops = ops.clone();
+    let last = trimmed_ops.len() - 1;
+    if lead_trim > 0 {
+        trimmed_ops[0] = Cigar::SoftClip((lead - lead_trim) as u32);
+    }
+    if trail_trim > 0 {
+        trimmed_ops[last] = Cigar::SoftClip((trail - trail_trim) as u32);
+    }
+    trimmed_ops.retain(|op| !matches!(op, Cigar::SoftClip(0)));
+    let sequence = record.seq().as_bytes();
+    let qualities = record.qual();
+    let keep = lead_trim..sequence.len().checked_sub(trail_trim)?;
+    let mut trimmed = Record::new();
+    trimmed.set(
+        record.qname(),
+        Some(&CigarString(trimmed_ops)),
+        &sequence[keep.clone()],
+        &qualities[keep],
+    );
+    trimmed.set_tid(record.tid());
+    trimmed.set_pos(record.pos());
+    trimmed.set_flags(record.flags());
+    trimmed.set_mapq(record.mapq());
+    Some((trimmed, lead_trim, trail_trim))
+}
+
+/// Per-base alignment error from htslib's extended base-alignment quality. It
+/// is asked for only where reads may be misaligned: a read whose own alignment
+/// has an indel, or one that lies beside an indel other reads show at some
+/// frequency. Applied to every read, the model also marks the first and last
+/// few bases of each read as doubtful, and in amplicon data, where every read
+/// over a position can begin or end within a few bases of it, that hid real
+/// variants beside primer sites (docs/validation.md).
 pub(crate) fn alignment_errors(
     r: &Record,
     reference: &CString,
@@ -160,7 +232,7 @@ pub(crate) fn alignment_errors(
     let missing = || Ok(vec![NO_ALIGNMENT_ERROR; r.seq_len()].into_boxed_slice());
     // Clipped bases beyond the contig ends cannot be aligned and would
     // zero the quality of the whole read, so leave them out.
-    let trimmed = alignment_quality::trim_overhang(r, reference_len);
+    let trimmed = trim_overhang(r, reference_len);
     let (mut copy, lead, trail) = match trimmed {
         Some(x) => x,
         None => (r.clone(), 0, 0),
@@ -359,7 +431,9 @@ impl SnvCaller {
                 summary.skipped_quality_observations += 1;
                 continue;
             }
-            let alignment = self.cache.get(&rec, reference_c, chunk.seq.len())?;
+            let alignment = self.cache.get(&rec, reference_c, chunk.seq.len(), |end| {
+                ctx.indel_model.beside_indel(chunk.tid, rec.pos().max(0) as u64, end)
+            })?;
             let Some(alignment_error) = alignment.error_at(qpos) else {
                 summary.missing_alignment_qualities += 1;
                 summary.skipped_quality_observations += 1;
@@ -427,6 +501,7 @@ impl SnvCaller {
         let strand_p = stats::fisher_two_sided(s.ref_fw, s.ref_rv, forward, reverse);
         let sor = artifact::strand_odds_ratio(s.ref_fw, s.ref_rv, forward, reverse);
         let mut filters = statistical_filters(cfg, depth, count, method, corrected, strand_p, sor);
+        let mut read_end = false;
         let artifact_info = artifact_info(summary, sor, &filters, || {
             let alt_evidence: Vec<_> = observations
                 .iter()
@@ -438,8 +513,13 @@ impl SnvCaller {
                 .filter(|o| o.base != alt)
                 .map(|o| &o.evidence)
                 .collect();
-            artifact::assess(id, pos, &[alt], &alt_evidence, &pool).info()
+            let assessment = artifact::assess(id, pos, &[alt], &alt_evidence, &pool);
+            read_end = assessment.read_end_bias();
+            assessment.info()
         });
+        if read_end {
+            filters.push("READ_END");
+        }
         summary
             .af_bands
             .observe(false, &mut filters, count, depth, cfg.min_af);

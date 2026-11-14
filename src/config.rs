@@ -1,6 +1,6 @@
 //! Run configuration and the progress events reported while it runs.
 
-use crate::{alignment_quality, artifact, calibration};
+use crate::artifact;
 
 /// Serialization format for variant output. VCF can also be streamed to stdout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14,8 +14,7 @@ pub enum OutputFormat {
 /// the first chunk completes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stage {
-    CalibratingIndelQualities,
-    AligningReads,
+    LearningIndelErrors,
     CalibratingBaseQualities,
     Calling,
 }
@@ -50,21 +49,6 @@ impl<'a> ProgressEvent<'a> {
     }
 }
 
-/// Optional ordered-chunk progress callback.
-pub(crate) type Progress<'a> = Option<&'a (dyn Fn(ProgressEvent) + Send + Sync)>;
-
-/// How indels longer than `max_aligned_event`, which have no ai/ad, are handled.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LongIndelPolicy {
-    /// Exclude them as unscored molecules.
-    Off,
-    /// Score them from CIGAR, BI/BD and MAPQ alone and mark every such allele
-    /// `NO_ALIGNMENT_QUALITY`, so it is reported but cannot PASS.
-    Label,
-    /// As `Label`, but the statistical filters alone decide PASS.
-    Pass,
-}
-
 /// Fixed policy for one run. All tests and thresholds are written in the VCF.
 #[derive(Clone, Debug)]
 pub struct CallerConfig {
@@ -81,26 +65,14 @@ pub struct CallerConfig {
     pub threads: usize,
     /// Maximum number of reference positions assigned to one worker task.
     pub chunk_size: usize,
-    /// Call short indels as well as substitutions (BI/BD and ai/ad qualities are prepared as needed).
+    /// Call short indels as well as substitutions.
     pub call_indels: bool,
     /// Largest called insertion or deletion; longer events are counted and skipped.
     pub max_indel_len: usize,
-    /// Maximum left shift searched across worker-chunk boundaries.
-    pub max_indel_shift: usize,
-    /// Longest indel for which ai/ad are generated or trusted. Longer events
-    /// follow `long_indels`.
-    pub max_aligned_event: usize,
-    pub long_indels: LongIndelPolicy,
     /// Candidate records failing filters remain in audit counters but are
     /// omitted from output when false.
     pub emit_filtered: bool,
     pub output_format: OutputFormat,
-    /// Replace BI/BD tags already on the reads (for
-    /// example LoFreq Dindel qualities) rather than keeping them.
-    pub recalibrate_indelqual: bool,
-    /// Highest Phred value automatic BI/BD calibration may assign. The
-    /// empirical estimate is otherwise unbounded above.
-    pub indel_calibration_max_phred: u8,
     /// Rescue indels the error test rejects when their reads also carry the
     /// alleles of nearby confident SNVs (variants on the same haplotype).
     pub linkage_rescue: bool,
@@ -115,6 +87,8 @@ pub struct CallerConfig {
     pub profile: Option<&'static str>,
     /// Strand test settings.
     pub artifact: artifact::ArtifactConfig,
+    /// Control BAMs (same reference): alleles a control also carries are filtered `IN_CONTROL`.
+    pub controls: Vec<std::path::PathBuf>,
 }
 
 impl Default for CallerConfig {
@@ -132,19 +106,15 @@ impl Default for CallerConfig {
             chunk_size: 2_000,
             call_indels: true,
             max_indel_len: 50,
-            max_indel_shift: 1_000,
-            max_aligned_event: alignment_quality::DEFAULT_MAX_EVENT,
-            long_indels: LongIndelPolicy::Label,
             emit_filtered: false,
             output_format: OutputFormat::Vcf,
-            recalibrate_indelqual: true,
-            indel_calibration_max_phred: calibration::CalibrationConfig::default().max_phred,
             linkage_rescue: true,
             min_af: 0.0,
             min_af_indel: 0.0,
             genotype_min_af: None,
             profile: None,
             artifact: artifact::ArtifactConfig::default(),
+            controls: Vec::new(),
         }
     }
 }

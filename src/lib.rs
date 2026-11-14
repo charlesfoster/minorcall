@@ -5,29 +5,27 @@
 //! LoFreq 2.1.5 SNV construction: every usable observation contributes its own
 //! base-call, mapping, and alignment error terms to an allele-count
 //! Poisson-binomial tail. This is a source-informed reimplementation, not a
-//! claim of LoFreq parity. Optional short indels use BI/BD sequencing-error
-//! qualities and ai/ad alignment-error qualities. Missing values can be
-//! generated internally; the conservative event-type test differs from LoFreq.
-//! See README for methods, validation, and remaining limits.
+//! claim of LoFreq parity. Short indels are called differently from LoFreq:
+//! each read is compared with the haplotypes a candidate allele implies, and
+//! the molecule count is tested against the sample's own error rate for that
+//! class of event. See README for methods, validation, and remaining limits.
 
-pub mod alignment_prep;
-pub mod alignment_quality;
 pub mod annotate;
 pub mod artifact;
-pub mod bam_io;
-pub mod calibration;
+mod bam_io;
 mod chunk;
 mod config;
+mod control;
 mod error_model;
 pub mod haplotype;
 mod header;
 pub mod indel;
 mod indel_caller;
 mod indel_candidate;
+mod indel_model;
 mod linkage;
 pub mod noise_floor;
 pub mod preflight;
-mod prepare;
 pub mod profile;
 pub mod reconstruct;
 mod read_identity;
@@ -40,20 +38,19 @@ mod snv_caller;
 mod snv_model;
 pub mod stats;
 mod summary;
-mod unscored;
 pub(crate) mod vcf_io;
 
-pub use config::{CallerConfig, LongIndelPolicy, OutputFormat, ProgressEvent, Stage};
+pub use config::{CallerConfig, OutputFormat, ProgressEvent, Stage};
 pub use error_model::{ContextSummary, FactorSummary};
 pub use snv_model::{SnvCalibrationSummary, SnvErrorModel};
-pub use summary::{AbstainedIndelEvent, CallSummary};
+pub use indel_model::{IndelModelSummary, FAMILIES_PER_SITE as INDEL_TESTS_PER_SITE};
+pub use summary::CallSummary;
 
 use anyhow::{anyhow, bail, Context, Result};
-use calibration::IndelDispersion;
 use chunk::{process_chunk, Chunk, ChunkContext};
 use error_model::ErrorModel;
 use header::write_header;
-use prepare::prepare_inputs;
+use indel_model::IndelModel;
 use reference::{is_acgt, read_fasta, Intervals, Reference};
 use rust_htslib::{bam, bam::Read};
 use std::collections::BTreeMap;
@@ -72,7 +69,7 @@ struct Run<'a> {
     cfg: &'a CallerConfig,
     ntests: u64,
     snv_model: &'a ErrorModel,
-    indel_dispersion: IndelDispersion,
+    indel_model: &'a IndelModel,
 }
 
 fn validate_config(sample: &str, cfg: &CallerConfig) -> Result<()> {
@@ -86,16 +83,8 @@ fn validate_config(sample: &str, cfg: &CallerConfig) -> Result<()> {
         || cfg.chunk_size == 0
         || cfg.max_indel_len == 0
         || cfg.max_indel_len > 1_000
-        || cfg.max_indel_shift > 1_000_000
     {
         bail!("invalid alpha, strand-alpha, depth or alternate-count setting");
-    }
-    if cfg.max_aligned_event == 0 || cfg.max_aligned_event > cfg.max_indel_len {
-        bail!(
-            "max_aligned_event ({}) must be between 1 and max_indel_len ({})",
-            cfg.max_aligned_event,
-            cfg.max_indel_len
-        );
     }
     if sample.is_empty()
         || !sample
@@ -241,8 +230,18 @@ fn run_workers(
             let rx = Arc::clone(&job_rx);
             let tx = result_tx.clone();
             scope.spawn(move || {
-                let mut reader = match bam::IndexedReader::from_path(run.bam_path) {
-                    Ok(reader) => reader,
+                let open = || -> Result<_> {
+                    let reader = bam::IndexedReader::from_path(run.bam_path)?;
+                    let controls = run
+                        .cfg
+                        .controls
+                        .iter()
+                        .map(bam::IndexedReader::from_path)
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    Ok((reader, controls))
+                };
+                let (mut reader, mut controls) = match open() {
+                    Ok(readers) => readers,
                     Err(e) => {
                         let _ = tx.send((0, Err(anyhow!("opening worker BAM: {e}"))));
                         return;
@@ -259,9 +258,10 @@ fn run_workers(
                         primers: run.primers,
                         cfg: run.cfg,
                         ntests: run.ntests,
-                        indel_dispersion: run.indel_dispersion,
+                        indel_model: run.indel_model,
+                        indel_tests: run.ntests / 3 * indel_model::FAMILIES_PER_SITE,
                     };
-                    let result = process_chunk(&mut reader, &ctx, run.snv_model);
+                    let result = process_chunk(&mut reader, &mut controls, &ctx, run.snv_model);
                     let failed = result.is_err();
                     if tx.send((index, result)).is_err() || failed {
                         break;
@@ -312,23 +312,6 @@ fn run_workers(
     })
 }
 
-/// The run fails if no usable indel quality made it through to the calls.
-fn check_indel_evidence(cfg: &CallerConfig, summary: &CallSummary) -> Result<()> {
-    if cfg.call_indels
-        && summary.indel_usable_observations == 0
-        && summary.missing_indel_qualities > 0
-    {
-        bail!("no usable BI/BD indel qualities found; run indel calibration or use --no-indels");
-    }
-    if cfg.call_indels
-        && summary.indel_event_quality_observations == 0
-        && summary.missing_indel_alignment_qualities > 0
-    {
-        bail!("no usable ai/ad indel alignment qualities found; native generation supports CIGAR events up to 16 bp and requires valid read/reference sequence; omit --call-indels or inspect annotation audit");
-    }
-    Ok(())
-}
-
 /// Call SNVs and optional short indels and write VCFv4.5 or BCF. `targets_path`
 /// and `primers_path` are BED3 files with zero-based half-open coordinates;
 /// primers mask all listed positions. The BAM must be coordinate sorted and
@@ -368,19 +351,15 @@ pub fn call_to_vcf_with_progress(
     let ntests = callable
         .checked_mul(3)
         .ok_or_else(|| anyhow!("too many tests"))?;
-    let prepared = prepare_inputs(
-        reference_path,
-        bam_path,
-        &order,
-        &reference,
-        cfg,
-        progress,
-        &mut summary,
-    )?;
-    let bam_path = prepared.bam_path.as_path();
     let bam = bam::IndexedReader::from_path(bam_path)
         .with_context(|| format!("opening indexed BAM {}", bam_path.display()))?;
     let header = checked_bam_header(&bam, &reference)?;
+    for control in &cfg.controls {
+        let reader = bam::IndexedReader::from_path(control)
+            .with_context(|| format!("opening indexed control BAM {}", control.display()))?;
+        checked_bam_header(&reader, &reference)
+            .with_context(|| format!("control BAM {}", control.display()))?;
+    }
     let stdout = output_path == Path::new("-");
     let (mut out, temporary_bcf) = open_output(output_path, cfg)?;
     write_header(&mut out, &order, &reference, ntests, sample, cfg)?;
@@ -392,11 +371,15 @@ pub fn call_to_vcf_with_progress(
         error_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg)?;
     summary.snv_calibration = Some(calibration);
     summary.snv_context_model = Some(context);
-    let indel_dispersion = summary
-        .auto_indel_calibration
-        .as_ref()
-        .and_then(|c| c.dispersion)
-        .unwrap_or_default();
+    // The indels the alignments show are needed even when none is called: they
+    // say where reads may be misaligned.
+    if let Some(report) = progress {
+        report(ProgressEvent::stage(Stage::LearningIndelErrors));
+    }
+    let indel_model = indel_model::train(bam_path, &chunks, cfg)?;
+    if cfg.call_indels {
+        summary.indel_model = Some(indel_model.summary.clone());
+    }
     let run = Run {
         bam_path,
         chunks: &chunks,
@@ -405,7 +388,7 @@ pub fn call_to_vcf_with_progress(
         cfg,
         ntests,
         snv_model: &snv_model,
-        indel_dispersion,
+        indel_model: &indel_model,
     };
     let processing = run_workers(&run, &mut out, &mut summary, progress);
     if let Err(error) = processing {
@@ -415,10 +398,7 @@ pub fn call_to_vcf_with_progress(
         }
         return Err(error);
     }
-    let validation = out
-        .flush()
-        .map_err(Into::into)
-        .and_then(|()| check_indel_evidence(cfg, &summary));
+    let validation: Result<()> = out.flush().map_err(Into::into);
     drop(out);
     if let Err(error) = validation {
         if !stdout && cfg.output_format != OutputFormat::Bcf {
@@ -434,7 +414,6 @@ pub fn call_to_vcf_with_progress(
             return Err(error);
         }
     }
-    drop(prepared);
     if let Some(c) = &summary.snv_calibration {
         summary.sensitivity = sensitivity::assess(&sensitivity::Inputs {
             depth_counts: &summary.depth_counts,
