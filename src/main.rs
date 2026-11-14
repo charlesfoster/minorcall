@@ -1,13 +1,11 @@
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use minorcall::artifact::StrandTest;
-use minorcall::ReadKind;
 use minorcall::noise_floor;
 use minorcall::profile::{self, Profile};
 use minorcall::report::{self, Report, Style};
-use minorcall::{
-    call_to_vcf_with_progress, CallerConfig, OutputFormat, ProgressEvent, Stage,
-};
+use minorcall::ReadKind;
+use minorcall::{call_to_vcf_with_progress, CallerConfig, OutputFormat, ProgressEvent, Stage};
 use std::fs::File;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -288,7 +286,12 @@ struct CallArgs {
     #[arg(long, help_heading = "Input and output")]
     audit: Option<PathBuf>,
     /// Sample name in the VCF.
-    #[arg(short, long, default_value = "SAMPLE", help_heading = "Input and output")]
+    #[arg(
+        short,
+        long,
+        default_value = "SAMPLE",
+        help_heading = "Input and output"
+    )]
     sample: String,
     /// BED of regions to call; other positions are not examined.
     #[arg(long, help_heading = "Targeting")]
@@ -340,7 +343,12 @@ struct CallArgs {
     #[arg(long, value_enum, help_heading = "Calling goals")]
     profile: Option<ProfileArg>,
     /// Sequencing platform, which decides the error models used.
-    #[arg(long, value_enum, default_value = "auto", help_heading = "Input and output")]
+    #[arg(
+        long,
+        value_enum,
+        default_value = "auto",
+        help_heading = "Input and output"
+    )]
     platform: PlatformArg,
     /// Call substitutions only. By default short indels are called too.
     #[arg(long, help_heading = "Indels")]
@@ -349,7 +357,12 @@ struct CallArgs {
     #[arg(long, default_value_t = 50, help_heading = "Indels")]
     max_indel_len: usize,
     /// Worker threads (output order is deterministic).
-    #[arg(short, long, default_value_t = 1, help_heading = "Performance and output")]
+    #[arg(
+        short,
+        long,
+        default_value_t = 1,
+        help_heading = "Performance and output"
+    )]
     threads: usize,
     /// Also write a haploid GT: 1 where the alternate fraction is at least F (0.5 for a majority
     /// consensus), else 0. For `bcftools consensus`; not what minorcall is designed to report,
@@ -362,6 +375,10 @@ struct CallArgs {
     /// Print nothing to the terminal on success; errors are still reported.
     #[arg(short, long, help_heading = "Performance and output")]
     quiet: bool,
+    /// Print the explanation under each note of the report. By default the terminal shows the
+    /// headlines and the full report is written to OUTPUT.log.
+    #[arg(short, long, help_heading = "Performance and output")]
+    verbose: bool,
     /// Plain terminal output without colour. Also honoured: NO_COLOR.
     #[arg(long, help_heading = "Performance and output")]
     no_color: bool,
@@ -475,7 +492,10 @@ where
     let mut args: Vec<_> = args.into_iter().collect();
     if args.len() > 1 {
         let first = args[1].to_string_lossy();
-        let is_command = matches!(first.as_ref(), "call" | "replicates" | "haplotype" | "reconstruct" | "annotate");
+        let is_command = matches!(
+            first.as_ref(),
+            "call" | "replicates" | "haplotype" | "reconstruct" | "annotate"
+        );
         let is_global_help = matches!(first.as_ref(), "--help" | "-h" | "--version" | "-V");
         if !is_command && !is_global_help {
             args.insert(1, "call".into());
@@ -704,30 +724,37 @@ fn run_call(args: CallArgs) -> Result<()> {
         });
         serde_json::to_writer_pretty(File::create(path)?, &audit)?;
     }
+    // The full report goes beside the output; the terminal shows the headlines.
+    let log_path = (!stdout_output).then(|| PathBuf::from(format!("{}.log", output.display())));
+    let render = |detail: bool, style: &Style| {
+        report::render(
+            &Report {
+                summary: &summary,
+                long_reads: cfg.reads == ReadKind::Long,
+                indels_unavailable: cfg.reads == ReadKind::Long && !args.no_indels,
+                primers_in_reads: primer_signs
+                    .filter(|s| s.primers_in_reads())
+                    .map(|s| s.piled),
+                call_indels: cfg.call_indels,
+                emit_filtered: cfg.emit_filtered,
+                max_indel_len: cfg.max_indel_len,
+                profile: chosen_profile,
+                min_af: cfg.min_af,
+                min_af_indel: cfg.min_af_indel,
+                output: (!stdout_output).then_some(output.as_path()),
+                audit: audit_path.as_deref(),
+                log: log_path.as_deref(),
+                detail,
+                elapsed: started.elapsed(),
+            },
+            style,
+        )
+    };
+    if let Some(path) = &log_path {
+        std::fs::write(path, render(true, &Style::plain()))?;
+    }
     if !args.quiet {
-        eprint!(
-            "{}",
-            report::render(
-                &Report {
-                    summary: &summary,
-                    long_reads: cfg.reads == ReadKind::Long,
-                    indels_unavailable: cfg.reads == ReadKind::Long && !args.no_indels,
-                    primers_in_reads: primer_signs
-                        .filter(|s| s.primers_in_reads())
-                        .map(|s| s.piled),
-                    call_indels: cfg.call_indels,
-                    emit_filtered: cfg.emit_filtered,
-                    max_indel_len: cfg.max_indel_len,
-                    profile: chosen_profile,
-                    min_af: cfg.min_af,
-                    min_af_indel: cfg.min_af_indel,
-                    output: (!stdout_output).then_some(output.as_path()),
-                    audit: audit_path.as_deref(),
-                    elapsed: started.elapsed(),
-                },
-                &style,
-            )
-        );
+        eprint!("{}", render(args.verbose || log_path.is_none(), &style));
     }
     Ok(())
 }

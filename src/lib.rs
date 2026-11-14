@@ -27,12 +27,12 @@ mod linkage;
 pub mod noise_floor;
 pub mod preflight;
 pub mod profile;
-pub mod reconstruct;
 mod read_identity;
+pub mod reconstruct;
 mod reference;
 pub mod replicates;
-pub mod sensitivity;
 pub mod report;
+pub mod sensitivity;
 mod site_test;
 mod snv_caller;
 mod snv_model;
@@ -42,8 +42,8 @@ pub(crate) mod vcf_io;
 
 pub use config::{CallerConfig, OutputFormat, ProgressEvent, ReadKind, Stage};
 pub use error_model::{ContextSummary, FactorSummary};
-pub use snv_model::{SnvCalibrationSummary, SnvErrorModel};
 pub use indel_model::{IndelModelSummary, FAMILIES_PER_SITE as INDEL_TESTS_PER_SITE};
+pub use snv_model::{SnvCalibrationSummary, SnvErrorModel};
 pub use summary::CallSummary;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -97,7 +97,11 @@ fn validate_config(sample: &str, cfg: &CallerConfig) -> Result<()> {
 }
 
 /// A/C/G/T reference bases inside the targets.
-fn count_callable_bases(order: &[String], reference: &Reference, targets: Option<&Intervals>) -> u64 {
+fn count_callable_bases(
+    order: &[String],
+    reference: &Reference,
+    targets: Option<&Intervals>,
+) -> u64 {
     let mut callable = 0;
     for id in order {
         for (pos, &base) in reference[id].iter().enumerate() {
@@ -418,7 +422,10 @@ pub fn call_to_vcf_with_progress(
             min_depth: cfg.min_depth,
             min_alt_count: cfg.min_alt_count,
             min_af: cfg.min_af,
-            dispersion: summary.snv_context_model.as_ref().map_or(0.0, |m| m.dispersion),
+            dispersion: summary
+                .snv_context_model
+                .as_ref()
+                .map_or(0.0, |m| m.dispersion),
         });
     }
     Ok(summary)

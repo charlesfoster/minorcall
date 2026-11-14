@@ -198,6 +198,10 @@ pub struct Report<'a> {
     /// `None` when the VCF streams to standard output.
     pub output: Option<&'a Path>,
     pub audit: Option<&'a Path>,
+    /// Where the full report is written, when the terminal shows the short one.
+    pub log: Option<&'a Path>,
+    /// Print the explanation under each note, not only its headline.
+    pub detail: bool,
     pub elapsed: Duration,
 }
 
@@ -386,32 +390,40 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
     let mut note = |glyph: String, headline: String, detail: Vec<String>| {
         notices.push((format!("{glyph} {headline}"), detail));
     };
-    if let Some(share) = report.primers_in_reads {
+    if report.long_reads {
         note(
             style.info(),
-            format!(
-                "These look like amplicons: {:.0}% of alignment ends pile up at a few positions",
-                100.0 * share
-            ),
+            if report.indels_unavailable {
+                "Nanopore reads: substitutions only, indels are not called".to_owned()
+            } else {
+                "Nanopore reads".to_owned()
+            },
             vec![
-                "If the primers have not been clipped, their sequence can show as recurring minor variants at".to_owned(),
-                "primer sites: give the scheme with --primers, or clip first (samtools ampliconclip).".to_owned(),
-                "Whether they were clipped cannot be told from these reads; ignore this if they were.".to_owned(),
+                "Told from the alignments: unpaired, and most carry an indel. --platform illumina overrides.".to_owned(),
+                "Bases beside the join of a split read are not used, no alignment-quality model is applied,".to_owned(),
+                "and the default --min-baseq is 20.".to_owned(),
             ],
         );
     }
-    if report.long_reads {
-        let mut detail = vec![
-            "Bases beside the join of a split read are not used, and no alignment-quality".to_owned(),
-            "model is applied. --platform illumina turns this off.".to_owned(),
-        ];
-        if report.indels_unavailable {
-            detail.push("Indels are not called from long reads yet: substitutions only.".to_owned());
-        }
+    if let Some(share) = report.primers_in_reads {
+        let headline = if report.long_reads {
+            "Amplicon reads: with Nanopore data, residual primers cannot be told from platform errors; clip primers or use --primers"
+        } else {
+            "Amplicon reads whose primers look unclipped: clip primers or use --primers"
+        };
         note(
             style.info(),
-            "Long reads (Oxford Nanopore): most alignments carry an indel".to_owned(),
-            detail,
+            headline.to_owned(),
+            vec![
+                format!(
+                    "{:.0}% of alignment ends pile up at a few positions, as amplicon ends do.",
+                    100.0 * share
+                ),
+                "Primer sequence is not the sample's and can show as recurring minor variants at primer sites.".to_owned(),
+                "Give the scheme with --primers, or clip first (samtools ampliconclip). On short reads a clipped".to_owned(),
+                "primer leaves a clip of its length and this note is withheld; Nanopore reads carry a longer".to_owned(),
+                "adapter clip either way, so ignore this if the primers were clipped.".to_owned(),
+            ],
         );
     }
     if !s.artifact_filtered.is_empty() {
@@ -586,7 +598,8 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
         // Warn when depth or a filter, not the error test, is what stops low-fraction alleles.
         let user_filter_binds = sens.binding == "--min-alt-count"
             && sens.min_alt_count_limit > 1.2 * sens.error_test_limit;
-        let limiting = sens.effective_limit > 0.05 || sens.detectable_5pct < 0.8 || user_filter_binds;
+        let limiting =
+            sens.effective_limit > 0.05 || sens.detectable_5pct < 0.8 || user_filter_binds;
         let mut detail = vec![format!(
             "At the median depth the error test needs {} alternate molecules ({}); --min-alt-count {} needs {}{}.",
             sens.error_test_molecules,
@@ -635,7 +648,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
     }
     for (headline, detail) in &notices {
         out.push_str(&format!("  {headline}\n"));
-        for line in detail {
+        for line in detail.iter().filter(|_| report.detail) {
             out.push_str(&format!("    {}\n", style.dim(line)));
         }
     }
@@ -669,6 +682,16 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
         out.push_str(&format!(
             "{indent}{}\n",
             style.dim(&format!("audit: {}", audit.display()))
+        ));
+    }
+    if let Some(log) = report.log.filter(|_| !report.detail) {
+        let indent = " ".repeat(3 + style.glyph("→", "->").chars().count());
+        out.push_str(&format!(
+            "{indent}{}\n",
+            style.dim(&format!(
+                "notes explained in: {} (or --verbose)",
+                log.display()
+            ))
         ));
     }
     out
@@ -705,6 +728,8 @@ mod tests {
             long_reads: false,
             indels_unavailable: false,
             primers_in_reads: None,
+            log: None,
+            detail: true,
             call_indels: true,
             emit_filtered: false,
             max_indel_len: 50,
@@ -839,10 +864,7 @@ mod tests {
         let mut r = report(&without, &output);
         r.call_indels = false;
         let text = render(&r, &Style::plain());
-        assert!(
-            !text.contains("indel"),
-            "{text}"
-        );
+        assert!(!text.contains("indel"), "{text}");
         assert!(!text.contains("Prepare"), "{text}");
     }
 

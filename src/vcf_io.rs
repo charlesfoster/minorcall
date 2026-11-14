@@ -114,18 +114,27 @@ pub(crate) fn convert_vcf_to_bcf(plain: &Path, output: &Path) -> Result<()> {
 /// htslib (numbers then follow htslib's formatting, which is exact for what a BCF stores).
 pub(crate) fn text_lines(path: &Path) -> Result<Vec<String>> {
     let is_bcf = path.extension().is_some_and(|e| e == "bcf");
-    let converted = if is_bcf { Some(bcf_as_vcf(path)?) } else { None };
-    let source = converted.as_ref().map_or(path, |(temp, _)| temp.0.as_path());
+    let converted = if is_bcf {
+        Some(bcf_as_vcf(path)?)
+    } else {
+        None
+    };
+    let source = converted
+        .as_ref()
+        .map_or(path, |(temp, _)| temp.0.as_path());
     let reader = rust_htslib::bgzf::Reader::from_path(source)
         .with_context(|| format!("opening {}", source.display()))?;
-    BufReader::new(reader).lines().map(|l| l.map_err(Into::into)).collect()
+    BufReader::new(reader)
+        .lines()
+        .map(|l| l.map_err(Into::into))
+        .collect()
 }
 
 /// Writes a BCF to a temporary plain VCF.
 fn bcf_as_vcf(path: &Path) -> Result<(TemporaryVcf, File)> {
     let (temp, file) = TemporaryVcf::create()?;
-    let mut reader = bcf::Reader::from_path(path)
-        .with_context(|| format!("opening {}", path.display()))?;
+    let mut reader =
+        bcf::Reader::from_path(path).with_context(|| format!("opening {}", path.display()))?;
     let header = bcf::Header::from_template(reader.header());
     {
         let mut writer = bcf::Writer::from_path(&temp.0, &header, true, bcf::Format::Vcf)

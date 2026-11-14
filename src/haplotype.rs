@@ -115,7 +115,9 @@ fn conflicts(a: &Site, b: &Site) -> bool {
     let ((a0, a1), (b0, b1)) = (span(a), span(b));
     if a.kind == Kind::Ins || b.kind == Kind::Ins {
         let (ins, other) = if a.kind == Kind::Ins { (a, b) } else { (b, a) };
-        return other.kind == Kind::Del && ins.event.0 > span(other).0 && ins.event.0 <= span(other).1;
+        return other.kind == Kind::Del
+            && ins.event.0 > span(other).0
+            && ins.event.0 <= span(other).1;
     }
     a0 <= b1 && b0 <= a1
 }
@@ -131,7 +133,10 @@ pub(crate) fn load_sites(
     let mut record = reader.empty_record();
     while let Some(result) = reader.read(&mut record) {
         result?;
-        if record.filters().any(|id| record.header().id_to_name(id) != b"PASS") {
+        if record
+            .filters()
+            .any(|id| record.header().id_to_name(id) != b"PASS")
+        {
             continue;
         }
         let Some(contig) = vcf_io::contig_of(&record)? else {
@@ -153,10 +158,18 @@ pub(crate) fn load_sites(
                 (None, (0, Vec::new()))
             } else if reference_allele.len() == 1 && alt.len() == 1 {
                 (Some(Kind::Snv), (0, Vec::new()))
-            } else if reference_allele.len() == 1 && alt.len() > 1 && alt[0] == reference_allele[0] {
-                (Some(Kind::Ins), normalize_event(seq, pos0 + 1, alt[1..].to_vec()))
-            } else if alt.len() == 1 && reference_allele.len() > 1 && alt[0] == reference_allele[0] {
-                (Some(Kind::Del), normalize_event(seq, pos0 + 1, reference_allele[1..].to_vec()))
+            } else if reference_allele.len() == 1 && alt.len() > 1 && alt[0] == reference_allele[0]
+            {
+                (
+                    Some(Kind::Ins),
+                    normalize_event(seq, pos0 + 1, alt[1..].to_vec()),
+                )
+            } else if alt.len() == 1 && reference_allele.len() > 1 && alt[0] == reference_allele[0]
+            {
+                (
+                    Some(Kind::Del),
+                    normalize_event(seq, pos0 + 1, reference_allele[1..].to_vec()),
+                )
             } else {
                 (None, (0, Vec::new()))
             };
@@ -180,7 +193,9 @@ pub(crate) fn load_sites(
     let mut drop = vec![false; sites.len()];
     for i in 0..sites.len() {
         for j in (i + 1)..sites.len() {
-            if sites[j].contig != sites[i].contig || sites[j].pos0 > sites[i].pos0 + 1 + sites[i].reference.len() as i64 + 1 {
+            if sites[j].contig != sites[i].contig
+                || sites[j].pos0 > sites[i].pos0 + 1 + sites[i].reference.len() as i64 + 1
+            {
                 break;
             }
             let shared_snv = keep_multiallelic_snvs
@@ -204,7 +219,10 @@ pub(crate) fn load_sites(
         let mut start = 0;
         while start < kept.len() {
             let mut end = start + 1;
-            while end < kept.len() && kept[end].contig == kept[start].contig && kept[end].pos0 == kept[start].pos0 {
+            while end < kept.len()
+                && kept[end].contig == kept[start].contig
+                && kept[end].pos0 == kept[start].pos0
+            {
                 end += 1;
             }
             for i in start..end {
@@ -379,18 +397,25 @@ impl ReadCache {
         bam.fetch((tid, sites[from].pos0.max(0), probe_hi))?;
         let density = bam.records().filter_map(Result::ok).count() as f64 / PROBE_BP as f64;
         let span = if density > 0.0 {
-            ((CACHE_READS as f64 / density) as i64).clamp((2 * cfg.max_span).max(1_000), 5_000.max(2 * cfg.max_span))
+            ((CACHE_READS as f64 / density) as i64)
+                .clamp((2 * cfg.max_span).max(1_000), 5_000.max(2 * cfg.max_span))
         } else {
             5_000.max(2 * cfg.max_span)
         };
         let mut to = from;
-        while to < sites.len() && sites[to].contig == contig && sites[to].pos0 - sites[from].pos0 <= span {
+        while to < sites.len()
+            && sites[to].contig == contig
+            && sites[to].pos0 - sites[from].pos0 <= span
+        {
             to += 1;
         }
         // The last allele a window starting before `to` can reach.
         let reach = sites[to - 1].pos0 + cfg.max_span;
         let mut last = to - 1;
-        while last + 1 < sites.len() && sites[last + 1].contig == contig && sites[last + 1].pos0 <= reach {
+        while last + 1 < sites.len()
+            && sites[last + 1].contig == contig
+            && sites[last + 1].pos0 <= reach
+        {
             last += 1;
         }
         // A read bears on alleles from this far left of its start (a window reaches back to its first
@@ -446,14 +471,24 @@ impl ReadCache {
         }
         reads.sort_by_key(|r| r.start);
         let max_len = reads.iter().map(|r| r.end - r.start).max().unwrap_or(0);
-        Ok(Self { contig, to, reads, arena, max_len })
+        Ok(Self {
+            contig,
+            to,
+            reads,
+            arena,
+            max_len,
+        })
     }
 
     /// Reads overlapping the half-open reference interval `[lo, hi)`.
     fn overlapping(&self, lo: i64, hi: i64) -> impl Iterator<Item = &CachedRead> {
-        let begin = self.reads.partition_point(|r| i64::from(r.start) <= lo - i64::from(self.max_len));
+        let begin = self
+            .reads
+            .partition_point(|r| i64::from(r.start) <= lo - i64::from(self.max_len));
         let stop = self.reads.partition_point(|r| i64::from(r.start) < hi);
-        self.reads[begin..stop].iter().filter(move |r| i64::from(r.end) > lo)
+        self.reads[begin..stop]
+            .iter()
+            .filter(move |r| i64::from(r.end) > lo)
     }
 
     fn states(&self, read: &CachedRead) -> &[u8] {
@@ -537,23 +572,33 @@ pub fn run(
     // ends no later than that is contained in it and adds nothing.
     let mut covered_to = 0usize;
     let mut linked = vec![false; sites.len()];
-    let max_ref = sites.iter().map(|s| s.reference.len() as i64).max().unwrap_or(1);
+    let max_ref = sites
+        .iter()
+        .map(|s| s.reference.len() as i64)
+        .max()
+        .unwrap_or(1);
     let mut cache: Option<ReadCache> = None;
     let mut i = 0usize;
     while i < sites.len() {
         let contig = sites[i].contig.clone();
-        if cache.as_ref().is_none_or(|c| i >= c.to || c.contig != contig) {
+        if cache
+            .as_ref()
+            .is_none_or(|c| i >= c.to || c.contig != contig)
+        {
             let Some(tid) = header.tid(contig.as_bytes()) else {
                 bail!("VCF contig {contig} is absent from the BAM");
             };
-            cache = Some(ReadCache::build(&mut bam, tid, &reference, &sites, i, cfg, max_ref)?);
+            cache = Some(ReadCache::build(
+                &mut bam, tid, &reference, &sites, i, cfg, max_ref,
+            )?);
         }
         let cache_ref = cache.as_ref().expect("cache built above");
         let (j, lo, hi) = window_bounds(&sites, i, cfg.max_span);
         let window = &sites[i..=j];
         let molecules = window_molecules(cache_ref, i, j, lo, hi);
         // Longest run of sites that at least min_molecules molecules all inform.
-        let informative = |m: &Vec<u8>, upto: usize| m[..=upto].iter().all(|&s| s == REF || s == ALT);
+        let informative =
+            |m: &Vec<u8>, upto: usize| m[..=upto].iter().all(|&s| s == REF || s == ALT);
         let mut k = 0usize;
         for upto in 1..window.len() {
             if molecules.values().filter(|m| informative(m, upto)).count() >= cfg.min_molecules {
@@ -591,7 +636,10 @@ pub fn run(
                 continue;
             }
             shown += 1;
-            let text: String = pattern.iter().map(|&s| if s == ALT { '1' } else { '0' }).collect();
+            let text: String = pattern
+                .iter()
+                .map(|&s| if s == ALT { '1' } else { '0' })
+                .collect();
             let (lo_ci, hi_ci) = stats::wilson(*count, total);
             writeln!(
                 out,

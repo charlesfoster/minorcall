@@ -94,7 +94,13 @@ pub(crate) fn process_chunk(
             if line.split('\t').nth(6) == Some("PASS") {
                 let mut seen = Vec::with_capacity(controls.len());
                 for control in controls.iter_mut() {
-                    seen.push(control::snv_counts(control, tid, pos - 1, alternate.as_bytes()[0], cfg)?);
+                    seen.push(control::snv_counts(
+                        control,
+                        tid,
+                        pos - 1,
+                        alternate.as_bytes()[0],
+                        cfg,
+                    )?);
                 }
                 let field = |name: &str| -> usize {
                     line.split('\t')
@@ -103,8 +109,7 @@ pub(crate) fn process_chunk(
                         .and_then(|v| v.rsplit(',').next()?.parse().ok())
                         .unwrap_or(0)
                 };
-                let evidence =
-                    control::assess(cfg, (field("DP="), field("AD=")), seen.into_iter());
+                let evidence = control::assess(cfg, (field("DP="), field("AD=")), seen.into_iter());
                 summary.tally_control(evidence.finding);
                 control::annotate(&mut line, &evidence);
                 if evidence.finding == Finding::Present {

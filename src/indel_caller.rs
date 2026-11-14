@@ -212,8 +212,22 @@ impl<'a> Locus<'a> {
             .copied()
             .filter(|n| right.is_some_and(|b| n.end() < b))
             .collect();
-        let forward = hypotheses(reference, caps, (forward_from, reach.1), event, &ahead, false);
-        let backward = hypotheses(reference, caps, (reach.0, backward_to), event, &behind, true);
+        let forward = hypotheses(
+            reference,
+            caps,
+            (forward_from, reach.1),
+            event,
+            &ahead,
+            false,
+        );
+        let backward = hypotheses(
+            reference,
+            caps,
+            (reach.0, backward_to),
+            event,
+            &behind,
+            true,
+        );
         // The first two sequences are the reference's and the allele's.
         let differs = |h: &[Hypothesis]| {
             let (r, a) = (&h[0].bases, &h[1].bases);
@@ -313,10 +327,8 @@ fn classify(read: &ReadView, locus: &Locus, undecided: &mut u64) -> Option<Verdi
             .filter_map(|step| usize::try_from(target as i64 + outward * step).ok())
             .find_map(|p| read.query_at(p).map(|q| (p, q)))
     };
-    let left = anchor(locus.left, -1)
-        .filter(|&(_, q)| q + 1 >= read.aligned.0 + MIN_ANCHOR_BASES);
-    let right = anchor(locus.right, 1)
-        .filter(|&(_, q)| read.aligned.1 >= q + MIN_ANCHOR_BASES);
+    let left = anchor(locus.left, -1).filter(|&(_, q)| q + 1 >= read.aligned.0 + MIN_ANCHOR_BASES);
+    let right = anchor(locus.right, 1).filter(|&(_, q)| read.aligned.1 >= q + MIN_ANCHOR_BASES);
     // The side with more of the read behind it is the one to trust.
     let forward = match (left, right) {
         (Some((_, ql)), Some((_, qr))) => ql + 1 - read.aligned.0 >= read.aligned.1 - qr,
@@ -327,12 +339,28 @@ fn classify(read: &ReadView, locus: &Locus, undecided: &mut u64) -> Option<Verdi
     let (hypotheses, differs, offset, available, anchor_q) = if forward {
         let (p, q) = left?;
         let available = read.bases.len() - q - 1;
-        (&locus.forward, locus.forward_differs, p + 1 - locus.forward_from, available, q)
+        (
+            &locus.forward,
+            locus.forward_differs,
+            p + 1 - locus.forward_from,
+            available,
+            q,
+        )
     } else {
         let (p, q) = right?;
-        (&locus.backward, locus.backward_differs, locus.backward_to - p, q, q)
+        (
+            &locus.backward,
+            locus.backward_differs,
+            locus.backward_to - p,
+            q,
+            q,
+        )
     };
-    let shortest = hypotheses.iter().map(|h| h.bases.len()).min()?.checked_sub(offset)?;
+    let shortest = hypotheses
+        .iter()
+        .map(|h| h.bases.len())
+        .min()?
+        .checked_sub(offset)?;
     let longest = hypotheses.iter().map(|h| h.bases.len()).max()? - offset;
     let n = available.min(shortest);
     if offset + n < differs + MIN_DECIDING_BASES {
@@ -346,7 +374,11 @@ fn classify(read: &ReadView, locus: &Locus, undecided: &mut u64) -> Option<Verdi
     for h in hypotheses {
         let (expected, caps) = (&h.bases[offset..offset + n], &h.caps[offset..offset + n]);
         let at = |i: usize| {
-            let query = if forward { anchor_q + 1 + i } else { anchor_q - 1 - i };
+            let query = if forward {
+                anchor_q + 1 + i
+            } else {
+                anchor_q - 1 - i
+            };
             read.mismatch(query, expected[i], &caps[i])
         };
         let cost: u32 = if h.indels == 0 {
@@ -464,10 +496,16 @@ fn judge(
         return Ok(None);
     }
     summary.indel_usable_observations += depth as u64;
-    let ref_depth = molecules.iter().filter(|m| m.shows == Shows::Reference).count();
+    let ref_depth = molecules
+        .iter()
+        .filter(|m| m.shows == Shows::Reference)
+        .count();
     let forward = support.iter().filter(|m| !m.reverse).count();
     let reverse = count - forward;
-    let other_reverse = molecules.iter().filter(|m| m.shows != Shows::Allele && m.reverse).count();
+    let other_reverse = molecules
+        .iter()
+        .filter(|m| m.shows != Shows::Allele && m.reverse)
+        .count();
     let other_forward = depth - count - other_reverse;
     let strand_p = stats::fisher_two_sided(other_forward, other_reverse, forward, reverse);
     let sor = artifact::strand_odds_ratio(other_forward, other_reverse, forward, reverse);
@@ -509,7 +547,11 @@ fn judge(
         pos: locus.vcf.pos as u64,
         reference: String::from_utf8(locus.vcf.reference.clone()).context("non-ASCII indel REF")?,
         alternate: String::from_utf8(locus.vcf.alternate.clone()).context("non-ASCII indel ALT")?,
-        kind: if candidate.event.is_insertion() { "INS" } else { "DEL" },
+        kind: if candidate.event.is_insertion() {
+            "INS"
+        } else {
+            "DEL"
+        },
         hrun: homopolymer_run(chunk.seq, pos0 as usize + 1),
         genotype: site_test::genotype(cfg, count, depth),
         depth,
@@ -717,7 +759,12 @@ mod tests {
 
     fn read(pos: i64, cigar: Vec<Cigar>, bases: &[u8]) -> ReadView {
         let mut record = Record::new();
-        record.set(b"r", Some(&CigarString(cigar)), bases, &vec![35; bases.len()]);
+        record.set(
+            b"r",
+            Some(&CigarString(cigar)),
+            bases,
+            &vec![35; bases.len()],
+        );
         record.set_pos(pos);
         ReadView::new(&record)
     }
@@ -729,7 +776,10 @@ mod tests {
 
     fn candidate(event: Event) -> Vec<Candidate> {
         let model_event = left_aligned(&event, REFERENCE).unwrap();
-        vec![crate::indel_model::tests_support::candidate(model_event, REFERENCE)]
+        vec![crate::indel_model::tests_support::candidate(
+            model_event,
+            REFERENCE,
+        )]
     }
 
     fn shows(read: &ReadView, locus: &Locus) -> Option<Shows> {
@@ -746,7 +796,10 @@ mod tests {
             inserted: vec![],
         });
         let locus = locus(&candidates, 0);
-        assert_eq!((locus.candidate.event.start, locus.candidate.span_end), (23, 28));
+        assert_eq!(
+            (locus.candidate.event.start, locus.candidate.span_end),
+            (23, 28)
+        );
         let carrier = [&REFERENCE[4..27], &REFERENCE[28..50]].concat();
         for gap_at in [19usize, 21, 23] {
             let cigar = vec![
@@ -754,16 +807,28 @@ mod tests {
                 Cigar::Del(1),
                 Cigar::Match((carrier.len() - gap_at) as u32),
             ];
-            assert_eq!(shows(&read(4, cigar, &carrier), &locus), Some(Shows::Allele));
+            assert_eq!(
+                shows(&read(4, cigar, &carrier), &locus),
+                Some(Shows::Allele)
+            );
         }
         let clipped = vec![Cigar::Match(23), Cigar::SoftClip(22)];
-        assert_eq!(shows(&read(4, clipped, &carrier), &locus), Some(Shows::Allele));
+        assert_eq!(
+            shows(&read(4, clipped, &carrier), &locus),
+            Some(Shows::Allele)
+        );
         // Anchored on the right, with the left end written as mismatches.
         let ungapped = vec![Cigar::Match(carrier.len() as u32)];
-        assert_eq!(shows(&read(5, ungapped, &carrier), &locus), Some(Shows::Allele));
+        assert_eq!(
+            shows(&read(5, ungapped, &carrier), &locus),
+            Some(Shows::Allele)
+        );
         let plain = &REFERENCE[4..50];
         let matched = vec![Cigar::Match(plain.len() as u32)];
-        assert_eq!(shows(&read(4, matched, plain), &locus), Some(Shows::Reference));
+        assert_eq!(
+            shows(&read(4, matched, plain), &locus),
+            Some(Shows::Reference)
+        );
     }
 
     #[test]

@@ -4,9 +4,9 @@ use crate::chunk::ChunkContext;
 use crate::control::{self, Finding};
 use crate::indel::Event;
 use crate::indel_caller::control_counts;
+use crate::indel_caller::Tested;
 use crate::linkage::{linkage_eligible, linkage_evidence};
 use crate::site_test::{self, filter_fields, tally_artifact_filters};
-use crate::indel_caller::Tested;
 use crate::snv_caller::RecordLine;
 use crate::summary::CallSummary;
 use anyhow::Result;
@@ -136,9 +136,15 @@ pub(crate) fn finish_indels(
         candidate.filters.dedup();
         if let Some(carriers) = carriers.filter(|_| linkage_eligible(&candidate)) {
             summary.linkage_tested_indels += 1;
-            if let Some(link) =
-                linkage_evidence(bam, chunk.tid, chunk.seq, &candidate, &carriers, cfg, ctx.indel_tests)?
-            {
+            if let Some(link) = linkage_evidence(
+                bam,
+                chunk.tid,
+                chunk.seq,
+                &candidate,
+                &carriers,
+                cfg,
+                ctx.indel_tests,
+            )? {
                 candidate.filters.clear();
                 candidate.link = Some(link);
                 summary.linkage_rescued_indels += 1;
@@ -155,13 +161,17 @@ pub(crate) fn finish_indels(
         let events: Vec<&Event> = passing.iter().map(|&i| &candidates[i].event).collect();
         let mut seen = vec![Vec::new(); passing.len()];
         for control in controls.iter_mut() {
-            for (k, counts) in control_counts(control, ctx, model, &events)?.into_iter().enumerate() {
+            for (k, counts) in control_counts(control, ctx, model, &events)?
+                .into_iter()
+                .enumerate()
+            {
                 seen[k].push(counts);
             }
         }
         for (i, seen) in passing.into_iter().zip(seen) {
             let candidate = &mut candidates[i];
-            let evidence = control::assess(cfg, (candidate.depth, candidate.count), seen.into_iter());
+            let evidence =
+                control::assess(cfg, (candidate.depth, candidate.count), seen.into_iter());
             summary.tally_control(evidence.finding);
             if evidence.finding == Finding::Present {
                 candidate.filters.push("IN_CONTROL");

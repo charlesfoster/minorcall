@@ -81,7 +81,9 @@ pub(crate) fn molecules_needed(lambda: f64, threshold: f64, dispersion: f64) -> 
         // The error rate varies from site to site (gamma variance `dispersion`),
         // so the null count is negative binomial: the first count whose tail is
         // below the threshold, by doubling and bisection.
-        let below = |k: u32| crate::error_model::ln_count_tail(k as usize, lambda, dispersion) < threshold.ln();
+        let below = |k: u32| {
+            crate::error_model::ln_count_tail(k as usize, lambda, dispersion) < threshold.ln()
+        };
         let mut hi = 1u32;
         while !below(hi) && hi < 1 << 24 {
             hi *= 2;
@@ -133,7 +135,12 @@ pub fn assess(input: &Inputs<'_>) -> Option<Sensitivity> {
     }
     let needed_by_bin: BTreeMap<i32, u32> = by_bin
         .iter()
-        .map(|(&bin, &(sum, n))| (bin, molecules_needed(sum / n as f64 * per_alt, threshold, input.dispersion)))
+        .map(|(&bin, &(sum, n))| {
+            (
+                bin,
+                molecules_needed(sum / n as f64 * per_alt, threshold, input.dispersion),
+            )
+        })
         .collect();
     let needed = |depth: u32| {
         let bin = ((depth.max(1) as f64).ln() / 1.02f64.ln()).floor() as i32;

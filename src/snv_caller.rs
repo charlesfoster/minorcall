@@ -1,5 +1,6 @@
 //! Per-read observations and alignment-error cache for SNV calling.
 
+use crate::artifact;
 use crate::bam_io;
 use crate::chunk::ChunkContext;
 use crate::config::ReadKind;
@@ -12,7 +13,6 @@ use crate::site_test::{
 };
 use crate::stats::{self, phred_error};
 use crate::summary::CallSummary;
-use crate::artifact;
 use anyhow::{bail, Result};
 use rust_htslib::bam::pileup::Pileup;
 use rust_htslib::bam::record::{Aux, Record};
@@ -144,7 +144,10 @@ impl AlignmentCache {
                     // No sign of an indel in or around the read, or long reads, where
                     // every read has indels and the model does not apply: the bases
                     // are taken where the aligner put them.
-                    r.qual().iter().map(|&q| u16::from(q) << 8 | u16::from(q)).collect()
+                    r.qual()
+                        .iter()
+                        .map(|&q| u16::from(q) << 8 | u16::from(q))
+                        .collect()
                 };
                 let next_id = self.molecules.len() as u32;
                 let molecule = *self
@@ -448,7 +451,8 @@ impl SnvCaller {
                 continue;
             }
             let beside = (cfg.reads == ReadKind::Short).then_some(|end| {
-                ctx.indel_model.beside_indel(chunk.tid, rec.pos().max(0) as u64, end)
+                ctx.indel_model
+                    .beside_indel(chunk.tid, rec.pos().max(0) as u64, end)
             });
             let alignment = self.cache.get(&rec, reference_c, chunk.seq.len(), beside)?;
             let Some(alignment_error) = alignment.error_at(qpos) else {

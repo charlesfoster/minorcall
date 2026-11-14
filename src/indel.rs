@@ -268,21 +268,36 @@ mod tests {
     #[test]
     fn left_normalizes_repeat_and_vcf_pads_at_contig_start() {
         let v = normalize(&insertion(2, b"A"), b"AAAA").unwrap();
-        assert_eq!((v.pos, v.reference, v.alternate), (1, b"A".to_vec(), b"AA".to_vec()));
+        assert_eq!(
+            (v.pos, v.reference, v.alternate),
+            (1, b"A".to_vec(), b"AA".to_vec())
+        );
         let v = normalize(&insertion(0, b"C"), b"ACGT").unwrap();
-        assert_eq!((v.pos, v.reference, v.alternate), (1, b"A".to_vec(), b"CA".to_vec()));
+        assert_eq!(
+            (v.pos, v.reference, v.alternate),
+            (1, b"A".to_vec(), b"CA".to_vec())
+        );
     }
 
     #[test]
     fn deletion_normalization_and_reference_validation() {
         let e = deletion(2, b"A");
         let v = normalize(&e, b"AAAA").unwrap();
-        assert_eq!((v.pos, v.reference, v.alternate), (1, b"AA".to_vec(), b"A".to_vec()));
+        assert_eq!(
+            (v.pos, v.reference, v.alternate),
+            (1, b"AA".to_vec(), b"A".to_vec())
+        );
         assert!(normalize(&e, b"CCCC").is_none());
         let v = normalize(&deletion(0, b"A"), b"ACGT").unwrap();
-        assert_eq!((v.pos, v.reference, v.alternate), (1, b"AC".to_vec(), b"C".to_vec()));
+        assert_eq!(
+            (v.pos, v.reference, v.alternate),
+            (1, b"AC".to_vec(), b"C".to_vec())
+        );
         let v = normalize(&insertion(4, b"AT"), b"ATATG").unwrap();
-        assert_eq!((v.pos, v.reference, v.alternate), (1, b"A".to_vec(), b"ATA".to_vec()));
+        assert_eq!(
+            (v.pos, v.reference, v.alternate),
+            (1, b"A".to_vec(), b"ATA".to_vec())
+        );
     }
 
     #[test]

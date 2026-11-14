@@ -58,7 +58,11 @@ fn translate(cds: &[u8], phase: usize) -> Vec<u8> {
     let mut protein = Vec::with_capacity(cds.len() / 3);
     let mut i = phase;
     while i + 3 <= cds.len() {
-        let aa = match (base_index(cds[i]), base_index(cds[i + 1]), base_index(cds[i + 2])) {
+        let aa = match (
+            base_index(cds[i]),
+            base_index(cds[i + 1]),
+            base_index(cds[i + 2]),
+        ) {
             (Some(a), Some(b), Some(c)) => CODE[a * 16 + b * 4 + c],
             _ => b'X',
         };
@@ -97,7 +101,14 @@ impl Transcript {
         let mut found = Vec::new();
         for &(s, e) in &self.segments {
             if s <= pos0 && pos0 < e {
-                found.push(offset + if self.strand == b'-' { (e - 1 - pos0) as usize } else { (pos0 - s) as usize });
+                found.push(
+                    offset
+                        + if self.strand == b'-' {
+                            (e - 1 - pos0) as usize
+                        } else {
+                            (pos0 - s) as usize
+                        },
+                );
             }
             offset += (e - s) as usize;
         }
@@ -149,7 +160,11 @@ fn parse_gff(path: &Path) -> Result<Vec<Feature>> {
         }
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() < 9 {
-            bail!("{}:{}: GFF3 line has fewer than 9 columns", path.display(), n + 1);
+            bail!(
+                "{}:{}: GFF3 line has fewer than 9 columns",
+                path.display(),
+                n + 1
+            );
         }
         let (Ok(start), Ok(end)) = (f[3].parse::<i64>(), f[4].parse::<i64>()) else {
             bail!("{}:{}: bad GFF3 coordinates", path.display(), n + 1);
@@ -176,7 +191,11 @@ fn parse_gff(path: &Path) -> Result<Vec<Feature>> {
 fn is_peptide(kind: &str) -> bool {
     matches!(
         kind,
-        "mature_protein_region_of_CDS" | "mature_protein_region" | "mat_peptide" | "mature_peptide" | "peptide"
+        "mature_protein_region_of_CDS"
+            | "mature_protein_region"
+            | "mat_peptide"
+            | "mature_peptide"
+            | "peptide"
     )
 }
 
@@ -184,15 +203,28 @@ fn is_peptide(kind: &str) -> bool {
 fn clean(s: &str) -> String {
     let c: String = s
         .chars()
-        .map(|ch| if ch == ',' || ch == ';' || ch == '=' || ch == '|' || ch.is_whitespace() { '_' } else { ch })
+        .map(|ch| {
+            if ch == ',' || ch == ';' || ch == '=' || ch == '|' || ch.is_whitespace() {
+                '_'
+            } else {
+                ch
+            }
+        })
         .collect();
     let c = c.trim_matches('_').to_owned();
-    if c.is_empty() { ".".to_owned() } else { c }
+    if c.is_empty() {
+        ".".to_owned()
+    } else {
+        c
+    }
 }
 
 fn peptide_label(f: &Feature) -> String {
     if let Some(note) = f.attrs.get("Note") {
-        let first = note.split(|c: char| c == ';' || c.is_whitespace()).next().unwrap_or("");
+        let first = note
+            .split(|c: char| c == ';' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
         if first.to_ascii_lowercase().starts_with("nsp") && first.len() > 3 {
             return clean(first);
         }
@@ -227,7 +259,12 @@ fn load_transcripts(
     // shared ID (NCBI: Parent is the gene, segments repeat the CDS ID).
     let transcript_ids: std::collections::HashSet<&str> = features
         .iter()
-        .filter(|f| matches!(f.kind.as_str(), "mRNA" | "transcript" | "ncRNA" | "lnc_RNA" | "rRNA" | "tRNA"))
+        .filter(|f| {
+            matches!(
+                f.kind.as_str(),
+                "mRNA" | "transcript" | "ncRNA" | "lnc_RNA" | "rRNA" | "tRNA"
+            )
+        })
         .filter_map(|f| f.attrs.get("ID").map(String::as_str))
         .collect();
     let cds_key = |f: &Feature| -> String {
@@ -240,12 +277,17 @@ fn load_transcripts(
     };
     let mut groups: BTreeMap<(String, String), Vec<&Feature>> = BTreeMap::new();
     for f in features.iter().filter(|f| f.kind == "CDS") {
-        groups.entry((f.contig.clone(), cds_key(f))).or_default().push(f);
+        groups
+            .entry((f.contig.clone(), cds_key(f)))
+            .or_default()
+            .push(f);
     }
     let mut transcripts = Vec::new();
     for ((contig, key), mut segs) in groups {
         let Some(seq) = reference.get(&contig) else {
-            warnings.push(format!("GFF contig {contig} is absent from the reference; its CDS were skipped"));
+            warnings.push(format!(
+                "GFF contig {contig} is absent from the reference; its CDS were skipped"
+            ));
             continue;
         };
         let strand = segs[0].strand;
@@ -262,7 +304,9 @@ fn load_transcripts(
         for f in &segs {
             let (s, e) = (f.start - 1, f.end);
             if s < 0 || e as usize > seq.len() || s >= e {
-                warnings.push(format!("CDS {key} has coordinates outside {contig}; skipped"));
+                warnings.push(format!(
+                    "CDS {key} has coordinates outside {contig}; skipped"
+                ));
                 segments.clear();
                 break;
             }
@@ -295,7 +339,9 @@ fn load_transcripts(
             .unwrap_or_else(|| clean(&key));
         let protein_seq = translate(&cds, phase);
         if cds.len().saturating_sub(phase) % 3 != 0 {
-            warnings.push(format!("CDS {key} ({gene}) is not a multiple of 3; the last partial codon is ignored"));
+            warnings.push(format!(
+                "CDS {key} ({gene}) is not a multiple of 3; the last partial codon is ignored"
+            ));
         }
         transcripts.push(Transcript {
             contig,
@@ -311,7 +357,9 @@ fn load_transcripts(
     }
     // Mature peptides hang off a CDS by Parent = its ID.
     for f in features.iter().filter(|f| is_peptide(&f.kind)) {
-        let Some(parent) = f.attrs.get("Parent") else { continue };
+        let Some(parent) = f.attrs.get("Parent") else {
+            continue;
+        };
         for t in transcripts.iter_mut().filter(|t| t.contig == f.contig) {
             let owns = features.iter().any(|c| {
                 c.kind == "CDS"
@@ -382,8 +430,16 @@ fn edits_of(t: &Transcript, a: &Allele, group: usize) -> Option<Vec<Edit>> {
         if touched.is_empty() {
             return None;
         }
-        let strand_ref = if t.strand == b'-' { complement(a.reference[0]) } else { a.reference[0].to_ascii_uppercase() };
-        let strand_alt = if t.strand == b'-' { complement(a.alt[0]) } else { a.alt[0].to_ascii_uppercase() };
+        let strand_ref = if t.strand == b'-' {
+            complement(a.reference[0])
+        } else {
+            a.reference[0].to_ascii_uppercase()
+        };
+        let strand_alt = if t.strand == b'-' {
+            complement(a.alt[0])
+        } else {
+            a.alt[0].to_ascii_uppercase()
+        };
         if t.cds[touched[0]] != strand_ref {
             return None; // the VCF REF disagrees with the reference
         }
@@ -395,7 +451,12 @@ fn edits_of(t: &Transcript, a: &Allele, group: usize) -> Option<Vec<Edit>> {
                     end: i + 1,
                     replacement: vec![strand_alt],
                     group,
-                    text: format!("c.{}{}>{}", i + 1 - t.phase.min(i), strand_ref as char, strand_alt as char),
+                    text: format!(
+                        "c.{}{}>{}",
+                        i + 1 - t.phase.min(i),
+                        strand_ref as char,
+                        strand_alt as char
+                    ),
                 })
                 .collect(),
         );
@@ -421,7 +482,11 @@ fn edits_of(t: &Transcript, a: &Allele, group: usize) -> Option<Vec<Edit>> {
             end: last + 1,
             replacement: Vec::new(),
             group,
-            text: format!("c.{}_{}del", first + 1 - t.phase.min(first), last + 1 - t.phase.min(last)),
+            text: format!(
+                "c.{}_{}del",
+                first + 1 - t.phase.min(first),
+                last + 1 - t.phase.min(last)
+            ),
         }]);
     }
     if ins {
@@ -438,11 +503,24 @@ fn edits_of(t: &Transcript, a: &Allele, group: usize) -> Option<Vec<Edit>> {
         } else {
             (right[0], ins_seq.to_ascii_uppercase())
         };
-        if (t.strand == b'-' && right[0] + 1 != left[0]) || (t.strand == b'+' && right[0] != left[0] + 1) {
+        if (t.strand == b'-' && right[0] + 1 != left[0])
+            || (t.strand == b'+' && right[0] != left[0] + 1)
+        {
             return None; // insertion at a segment join
         }
-        let text = format!("c.{}_{}ins{}", at - t.phase.min(at), at + 1 - t.phase.min(at), String::from_utf8_lossy(&seq));
-        return Some(vec![Edit { start: at, end: at, replacement: seq, group, text }]);
+        let text = format!(
+            "c.{}_{}ins{}",
+            at - t.phase.min(at),
+            at + 1 - t.phase.min(at),
+            String::from_utf8_lossy(&seq)
+        );
+        return Some(vec![Edit {
+            start: at,
+            end: at,
+            replacement: seq,
+            group,
+            text,
+        }]);
     }
     None
 }
@@ -491,7 +569,9 @@ fn effect_alleles(t: &Transcript, alleles: &[&Allele]) -> Option<Effect> {
         .collect::<Vec<_>>()
         .join("+");
     let mut codon_change = ".".to_owned();
-    if edits.iter().all(|e| e.end == e.start + 1 && e.replacement.len() == 1)
+    if edits
+        .iter()
+        .all(|e| e.end == e.start + 1 && e.replacement.len() == 1)
         && first_idx >= t.phase
     {
         let c0 = t.phase + (first_idx - t.phase) / 3 * 3;
@@ -509,14 +589,26 @@ fn effect_alleles(t: &Transcript, alleles: &[&Allele]) -> Option<Effect> {
     let mut codons = Vec::new();
     let (consequence, aa_change, peptide);
     if length_change % 3 != 0 {
-        let first = (0..refp.len().min(alt_protein.len())).find(|&i| refp[i] != alt_protein[i]).unwrap_or(refp.len().min(alt_protein.len()));
-        let pos = if first < refp.len() { first } else { refp.len().saturating_sub(1) };
+        let first = (0..refp.len().min(alt_protein.len()))
+            .find(|&i| refp[i] != alt_protein[i])
+            .unwrap_or(refp.len().min(alt_protein.len()));
+        let pos = if first < refp.len() {
+            first
+        } else {
+            refp.len().saturating_sub(1)
+        };
         consequence = "frameshift_variant";
-        aa_change = format!("{}{}fs", aa(refp.get(pos).copied().unwrap_or(b'X')), pos + 1);
+        aa_change = format!(
+            "{}{}fs",
+            aa(refp.get(pos).copied().unwrap_or(b'X')),
+            pos + 1
+        );
         peptide = peptide_of(t, pos, None);
         codons.push(pos);
     } else if length_change == 0 {
-        let diffs: Vec<usize> = (0..refp.len().min(alt_protein.len())).filter(|&i| refp[i] != alt_protein[i]).collect();
+        let diffs: Vec<usize> = (0..refp.len().min(alt_protein.len()))
+            .filter(|&i| refp[i] != alt_protein[i])
+            .collect();
         if diffs.is_empty() {
             let c = (first_idx.saturating_sub(t.phase)) / 3;
             consequence = "synonymous_variant";
@@ -528,9 +620,15 @@ fn effect_alleles(t: &Transcript, alleles: &[&Allele]) -> Option<Effect> {
             let (r, v) = (refp[i], alt_protein[i]);
             // Several residues can change (alleles carried together, or a base read twice at a
             // ribosomal slip), so the class looks at all of them.
-            consequence = if diffs.iter().any(|&d| alt_protein[d] == b'*' && refp[d] != b'*') {
+            consequence = if diffs
+                .iter()
+                .any(|&d| alt_protein[d] == b'*' && refp[d] != b'*')
+            {
                 "stop_gained"
-            } else if diffs.iter().any(|&d| refp[d] == b'*' && alt_protein[d] != b'*') {
+            } else if diffs
+                .iter()
+                .any(|&d| refp[d] == b'*' && alt_protein[d] != b'*')
+            {
                 "stop_lost"
             } else if i == 0 && r == b'M' {
                 "start_lost"
@@ -549,17 +647,27 @@ fn effect_alleles(t: &Transcript, alleles: &[&Allele]) -> Option<Effect> {
         let n = refp.len().min(alt_protein.len());
         let mut p = (0..n).find(|&i| refp[i] != alt_protein[i]).unwrap_or(n);
         let mut s = 0usize;
-        while s < refp.len() - p.min(refp.len()) && s < alt_protein.len() - p.min(alt_protein.len()) && refp[refp.len() - 1 - s] == alt_protein[alt_protein.len() - 1 - s] {
+        while s < refp.len() - p.min(refp.len())
+            && s < alt_protein.len() - p.min(alt_protein.len())
+            && refp[refp.len() - 1 - s] == alt_protein[alt_protein.len() - 1 - s]
+        {
             s += 1;
         }
         p = p.min(refp.len());
         let ref_mid = &refp[p..refp.len() - s.min(refp.len() - p)];
-        let alt_mid = &alt_protein[p.min(alt_protein.len())..alt_protein.len() - s.min(alt_protein.len() - p.min(alt_protein.len()))];
+        let alt_mid = &alt_protein[p.min(alt_protein.len())
+            ..alt_protein.len() - s.min(alt_protein.len() - p.min(alt_protein.len()))];
         let range = |mid: &[u8]| -> String {
             if mid.len() == 1 {
                 format!("{}{}", aa(mid[0]), p + 1)
             } else {
-                format!("{}{}_{}{}", aa(mid[0]), p + 1, aa(*mid.last().unwrap()), p + mid.len())
+                format!(
+                    "{}{}_{}{}",
+                    aa(mid[0]),
+                    p + 1,
+                    aa(*mid.last().unwrap()),
+                    p + mid.len()
+                )
             }
         };
         if alt_mid.contains(&b'*') && !ref_mid.contains(&b'*') {
@@ -573,7 +681,13 @@ fn effect_alleles(t: &Transcript, alleles: &[&Allele]) -> Option<Effect> {
         }
         let alt_text = String::from_utf8_lossy(alt_mid).into_owned();
         aa_change = if ref_mid.is_empty() && p >= 1 && p < refp.len() {
-            format!("{}{}_{}{}ins{alt_text}", aa(refp[p - 1]), p, aa(refp[p]), p + 1)
+            format!(
+                "{}{}_{}{}ins{alt_text}",
+                aa(refp[p - 1]),
+                p,
+                aa(refp[p]),
+                p + 1
+            )
         } else if alt_mid.is_empty() {
             format!("{}del", range(ref_mid))
         } else {
@@ -737,12 +851,17 @@ fn observe_codons(
     let mut key_spot: Vec<((usize, usize), usize)> = Vec::new();
     for &(ti, codon) in keys {
         let t = &transcripts[ti];
-        let Some(tid) = header.tid(t.contig.as_bytes()) else { continue };
+        let Some(tid) = header.tid(t.contig.as_bytes()) else {
+            continue;
+        };
         let c0 = t.phase + 3 * codon;
         if c0 + 3 > t.cds.len() {
             continue;
         }
-        let Some(p) = (0..3).map(|k| genome_pos(t, c0 + k)).collect::<Option<Vec<i64>>>() else {
+        let Some(p) = (0..3)
+            .map(|k| genome_pos(t, c0 + k))
+            .collect::<Option<Vec<i64>>>()
+        else {
             continue;
         };
         let positions = [p[0], p[1], p[2]];
@@ -775,7 +894,11 @@ fn observe_codons(
             stop += 1;
         }
         let chunk = &order[start..stop];
-        let widest = chunk.iter().map(|&i| spots[i].hi - spots[i].lo).max().unwrap_or(3);
+        let widest = chunk
+            .iter()
+            .map(|&i| spots[i].hi - spots[i].lo)
+            .max()
+            .unwrap_or(3);
         let mut molecules: Vec<HashMap<u128, [u8; 3]>> = vec![HashMap::new(); chunk.len()];
         bam.fetch((tid, lo, hi))?;
         for rec in bam.records() {
@@ -821,14 +944,20 @@ fn observe_codons(
     let mut observed = HashMap::new();
     for ((ti, codon), index) in key_spot {
         let t = &transcripts[ti];
-        let mut obs = CodonObs { informative: 0, codons: BTreeMap::new(), residues: BTreeMap::new() };
+        let mut obs = CodonObs {
+            informative: 0,
+            codons: BTreeMap::new(),
+            residues: BTreeMap::new(),
+        };
         for (bases, &n) in &counts[index] {
             let coding: Vec<u8> = bases
                 .iter()
                 .map(|&b| if t.strand == b'-' { complement(b) } else { b })
                 .collect();
             obs.informative += n;
-            *obs.codons.entry(String::from_utf8_lossy(&coding).into_owned()).or_default() += n;
+            *obs.codons
+                .entry(String::from_utf8_lossy(&coding).into_owned())
+                .or_default() += n;
             *obs.residues.entry(translate(&coding, 0)[0]).or_default() += n;
         }
         observed.insert((ti, codon), obs);
@@ -839,7 +968,11 @@ fn observe_codons(
 fn parse_site(s: &str) -> Option<Allele> {
     let (pos, rest) = s.split_once(':')?;
     let (r, a) = rest.split_once('>')?;
-    Some(Allele { pos0: pos.parse::<i64>().ok()? - 1, reference: r.as_bytes().to_vec(), alt: a.as_bytes().to_vec() })
+    Some(Allele {
+        pos0: pos.parse::<i64>().ok()? - 1,
+        reference: r.as_bytes().to_vec(),
+        alt: a.as_bytes().to_vec(),
+    })
 }
 
 /// Combined protein effect of each haplotype from `minorcall haplotype`, set against
@@ -855,11 +988,30 @@ fn write_haplotype_effects(
     let mut lines = text.lines();
     let header: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
     let col = |name: &str| header.iter().position(|h| *h == name);
-    let (Some(c_block), Some(c_contig), Some(c_sites), Some(c_hap), Some(c_pat), Some(c_mol), Some(c_inf), Some(c_freq)) = (
-        col("block"), col("contig"), col("sites"), col("haplotype"), col("pattern"),
-        col("molecules"), col("informative_molecules"), col("frequency"),
-    ) else {
-        bail!("{} is not `minorcall haplotype` output", haplotypes.display());
+    let (
+        Some(c_block),
+        Some(c_contig),
+        Some(c_sites),
+        Some(c_hap),
+        Some(c_pat),
+        Some(c_mol),
+        Some(c_inf),
+        Some(c_freq),
+    ) = (
+        col("block"),
+        col("contig"),
+        col("sites"),
+        col("haplotype"),
+        col("pattern"),
+        col("molecules"),
+        col("informative_molecules"),
+        col("frequency"),
+    )
+    else {
+        bail!(
+            "{} is not `minorcall haplotype` output",
+            haplotypes.display()
+        );
     };
     let mut out = std::io::BufWriter::new(
         std::fs::File::create(output).with_context(|| format!("creating {}", output.display()))?,
@@ -867,30 +1019,71 @@ fn write_haplotype_effects(
     writeln!(out, "block\thaplotype\tpattern\tfrequency\tmolecules\tinformative_molecules\talleles\tgene\tprotein\tconsequence\taa_change\tcds_change\talone\tdiffers")?;
     for line in lines {
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() <= c_freq.max(c_inf).max(c_mol).max(c_pat).max(c_hap).max(c_sites) || f[c_hap] == "other" {
+        if f.len()
+            <= c_freq
+                .max(c_inf)
+                .max(c_mol)
+                .max(c_pat)
+                .max(c_hap)
+                .max(c_sites)
+            || f[c_hap] == "other"
+        {
             continue;
         }
         let sites: Vec<Allele> = f[c_sites].split(',').filter_map(parse_site).collect();
-        let chosen: Vec<&Allele> = f[c_pat].chars().zip(&sites).filter(|(c, _)| *c == '1').map(|(_, a)| a).collect();
+        let chosen: Vec<&Allele> = f[c_pat]
+            .chars()
+            .zip(&sites)
+            .filter(|(c, _)| *c == '1')
+            .map(|(_, a)| a)
+            .collect();
         if chosen.is_empty() {
             continue;
         }
         for t in transcripts.iter().filter(|t| t.contig == f[c_contig]) {
-            let touching: Vec<&Allele> = chosen.iter().copied().filter(|a| edits_of(t, a, 0).is_some()).collect();
+            let touching: Vec<&Allele> = chosen
+                .iter()
+                .copied()
+                .filter(|a| edits_of(t, a, 0).is_some())
+                .collect();
             if touching.is_empty() {
                 continue;
             }
-            let Some(joint) = effect_alleles(t, &touching) else { continue };
+            let Some(joint) = effect_alleles(t, &touching) else {
+                continue;
+            };
             let singles: Vec<(String, Effect)> = touching
                 .iter()
-                .filter_map(|a| effect_alleles(t, &[*a]).map(|e| (format!("{}:{}>{}", a.pos0 + 1, String::from_utf8_lossy(&a.reference), String::from_utf8_lossy(&a.alt)), e)))
+                .filter_map(|a| {
+                    effect_alleles(t, &[*a]).map(|e| {
+                        (
+                            format!(
+                                "{}:{}>{}",
+                                a.pos0 + 1,
+                                String::from_utf8_lossy(&a.reference),
+                                String::from_utf8_lossy(&a.alt)
+                            ),
+                            e,
+                        )
+                    })
+                })
                 .collect();
             // Carrying the alleles together matters when it changes the outcome: the combined
             // consequence is not that of the most severe allele alone (compensating frameshifts,
             // a new stop), or substitutions that each change a residue encode a different one.
-            let worst = singles.iter().map(|(_, e)| e.consequence).max_by_key(|c| severity(c));
+            let worst = singles
+                .iter()
+                .map(|(_, e)| e.consequence)
+                .max_by_key(|c| severity(c));
             let all_substitutions = singles.iter().all(|(_, e)| {
-                matches!(e.consequence, "missense_variant" | "synonymous_variant" | "stop_gained" | "stop_lost" | "start_lost")
+                matches!(
+                    e.consequence,
+                    "missense_variant"
+                        | "synonymous_variant"
+                        | "stop_gained"
+                        | "stop_lost"
+                        | "start_lost"
+                )
             });
             let alone_changes = singles
                 .iter()
@@ -898,19 +1091,47 @@ fn write_haplotype_effects(
                 .map(|(_, e)| e.aa_change.as_str())
                 .collect::<Vec<_>>()
                 .join("+");
-            let joint_changes = if joint.consequence == "synonymous_variant" { String::new() } else { joint.aa_change.clone() };
+            let joint_changes = if joint.consequence == "synonymous_variant" {
+                String::new()
+            } else {
+                joint.aa_change.clone()
+            };
             let differs = touching.len() > 1
-                && (worst != Some(joint.consequence) || (all_substitutions && alone_changes != joint_changes));
-            let alone: Vec<(String, String)> = singles.into_iter().map(|(k, e)| (k, e.aa_change)).collect();
+                && (worst != Some(joint.consequence)
+                    || (all_substitutions && alone_changes != joint_changes));
+            let alone: Vec<(String, String)> =
+                singles.into_iter().map(|(k, e)| (k, e.aa_change)).collect();
             summary.haplotype_effects += 1;
             summary.haplotype_effects_differ += u64::from(differs);
             writeln!(
                 out,
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                f[c_block], f[c_hap], f[c_pat], f[c_freq], f[c_mol], f[c_inf],
-                touching.iter().map(|a| format!("{}:{}>{}", a.pos0 + 1, String::from_utf8_lossy(&a.reference), String::from_utf8_lossy(&a.alt))).collect::<Vec<_>>().join(","),
-                t.gene, t.protein, joint.consequence, joint.aa_change, joint.cds_change,
-                alone.iter().map(|(k, c)| format!("{k}={c}")).collect::<Vec<_>>().join(";"),
+                f[c_block],
+                f[c_hap],
+                f[c_pat],
+                f[c_freq],
+                f[c_mol],
+                f[c_inf],
+                touching
+                    .iter()
+                    .map(|a| format!(
+                        "{}:{}>{}",
+                        a.pos0 + 1,
+                        String::from_utf8_lossy(&a.reference),
+                        String::from_utf8_lossy(&a.alt)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                t.gene,
+                t.protein,
+                joint.consequence,
+                joint.aa_change,
+                joint.cds_change,
+                alone
+                    .iter()
+                    .map(|(k, c)| format!("{k}={c}"))
+                    .collect::<Vec<_>>()
+                    .join(";"),
                 if differs { "yes" } else { "no" }
             )?;
         }
@@ -927,7 +1148,12 @@ fn collapse_entries(entries: Vec<String>) -> Vec<String> {
     for entry in entries {
         let columns: Vec<&str> = entry.split('|').collect();
         let protein = columns[3].to_owned();
-        let rest: Vec<String> = columns.iter().enumerate().filter(|(i, _)| *i != 3).map(|(_, c)| (*c).to_owned()).collect();
+        let rest: Vec<String> = columns
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 3)
+            .map(|(_, c)| (*c).to_owned())
+            .collect();
         match merged.iter_mut().find(|(r, _)| *r == rest) {
             Some((_, proteins)) => {
                 if !proteins.contains(&protein) {
@@ -957,7 +1183,10 @@ pub fn annotate(
     let mut summary = AnnotateSummary::default();
     let transcripts = load_transcripts(gff, &reference, &mut summary.warnings)?;
     if transcripts.is_empty() {
-        bail!("no CDS features on a contig of the reference were found in {}", gff.display());
+        bail!(
+            "no CDS features on a contig of the reference were found in {}",
+            gff.display()
+        );
     }
     summary.transcripts = transcripts.len();
     let lines: Vec<String> = vcf_io::text_lines(vcf)?;
@@ -972,15 +1201,28 @@ pub fn annotate(
         if f.len() < 8 || !(f[6] == "PASS" || f[6] == ".") {
             continue;
         }
-        let Ok(pos) = f[1].parse::<i64>() else { continue };
+        let Ok(pos) = f[1].parse::<i64>() else {
+            continue;
+        };
         for alt in f[4].split(',') {
             pass_positions.entry(f[0].to_owned()).or_default().push(pos);
-            let allele = Allele { pos0: pos - 1, reference: f[3].as_bytes().to_vec(), alt: alt.as_bytes().to_vec() };
+            let allele = Allele {
+                pos0: pos - 1,
+                reference: f[3].as_bytes().to_vec(),
+                alt: alt.as_bytes().to_vec(),
+            };
             let substitution = f[3].len() == 1 && alt.len() == 1;
-            for (ti, t) in transcripts.iter().enumerate().filter(|(_, t)| t.contig == f[0]) {
+            for (ti, t) in transcripts
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.contig == f[0])
+            {
                 if let Some(e) = effect_of(t, &allele, &reference[&t.contig]) {
                     for &c in &e.codons {
-                        codon_hits.entry((ti, c)).or_default().push(format!("{}:{}>{}", pos, f[3], alt));
+                        codon_hits
+                            .entry((ti, c))
+                            .or_default()
+                            .push(format!("{}:{}>{}", pos, f[3], alt));
                     }
                     if substitution && e.codons.len() == 1 {
                         substitution_codons.insert((ti, e.codons[0]), ());
@@ -990,7 +1232,10 @@ pub fn annotate(
                             } else {
                                 last
                             };
-                            predicted.entry((ti, e.codons[0])).or_default().insert(residue);
+                            predicted
+                                .entry((ti, e.codons[0]))
+                                .or_default()
+                                .insert(residue);
                         }
                     }
                 }
@@ -1009,7 +1254,11 @@ pub fn annotate(
         observed = observe_codons(&mut bam, &transcripts, &keys, opts)?;
         summary.codons_observed = observed.len() as u64;
         for (key, obs) in &observed {
-            let ref_residue = transcripts[key.0].protein_seq.get(key.1).copied().unwrap_or(b'X');
+            let ref_residue = transcripts[key.0]
+                .protein_seq
+                .get(key.1)
+                .copied()
+                .unwrap_or(b'X');
             let singles = predicted.get(key);
             let joint = obs.residues.iter().any(|(r, n)| {
                 *n >= JOINT_MIN_MOLECULES
@@ -1021,7 +1270,8 @@ pub fn annotate(
         }
         if let Some(path) = &opts.codon_table {
             let mut table = std::io::BufWriter::new(
-                std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?,
+                std::fs::File::create(path)
+                    .with_context(|| format!("creating {}", path.display()))?,
             );
             writeln!(table, "gene\tprotein\tstrand\taa_position\tref_codon\tref_residue\tobserved_codon\tobserved_residue\tmolecules\tinformative_molecules\tfraction\tpass_alleles_in_codon")?;
             let mut keys: Vec<_> = observed.keys().copied().collect();
@@ -1044,8 +1294,14 @@ pub fn annotate(
                     let sig = format!("{}|{}|{}|{}", t.gene, t.strand as char, key.1 + 1, codon);
                     let text = format!(
                         "{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}",
-                        ref_codon, ref_residue, codon, residue, n, obs.informative,
-                        *n as f64 / obs.informative as f64, alleles.join("&")
+                        ref_codon,
+                        ref_residue,
+                        codon,
+                        residue,
+                        n,
+                        obs.informative,
+                        *n as f64 / obs.informative as f64,
+                        alleles.join("&")
                     );
                     match rows.iter_mut().find(|(s, _, x)| *s == sig && *x == text) {
                         Some((_, proteins, _)) => {
@@ -1059,9 +1315,17 @@ pub fn annotate(
             }
             for (sig, proteins, text) in rows {
                 let mut parts = sig.split('|');
-                let (gene, strand, position) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                let (gene, strand, position) = (
+                    parts.next().unwrap_or(""),
+                    parts.next().unwrap_or(""),
+                    parts.next().unwrap_or(""),
+                );
                 // columns: gene protein strand aa_position, then ref_codon ref_residue observed_codon ... alleles
-                writeln!(table, "{gene}\t{}\t{strand}\t{position}\t{text}", proteins.join("/"))?;
+                writeln!(
+                    table,
+                    "{gene}\t{}\t{strand}\t{position}\t{text}",
+                    proteins.join("/")
+                )?;
             }
             table.flush()?;
         }
@@ -1098,7 +1362,12 @@ pub fn annotate(
             if opts.cluster_min > 0 {
                 writeln!(out, "##INFO=<ID=MCCLUSTER,Number=0,Type=Flag,Description=\"At least {} other PASS alleles within {} bases\">", opts.cluster_min, opts.cluster_window)?;
             }
-            writeln!(out, "##minorcall_annotation={}", gff.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()))?;
+            writeln!(
+                out,
+                "##minorcall_annotation={}",
+                gff.file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+            )?;
             writeln!(out, "#CHROM{rest}")?;
             continue;
         }
@@ -1118,7 +1387,11 @@ pub fn annotate(
         let nearby = pass_positions.get(&f[0]).map_or(0, |v| {
             let lo = v.partition_point(|&p| p < pos - opts.cluster_window);
             let hi = v.partition_point(|&p| p <= pos + opts.cluster_window);
-            let own = if f[6] == "PASS" || f[6] == "." { f[4].split(',').count() } else { 0 };
+            let own = if f[6] == "PASS" || f[6] == "." {
+                f[4].split(',').count()
+            } else {
+                0
+            };
             (hi - lo).saturating_sub(own)
         });
         additions.push(format!("MCDENS={nearby}"));
@@ -1128,10 +1401,20 @@ pub fn annotate(
         }
         let mut entries: Vec<String> = Vec::new();
         for (ai, alt) in f[4].clone().split(',').enumerate() {
-            let allele = Allele { pos0: pos - 1, reference: f[3].as_bytes().to_vec(), alt: alt.as_bytes().to_vec() };
+            let allele = Allele {
+                pos0: pos - 1,
+                reference: f[3].as_bytes().to_vec(),
+                alt: alt.as_bytes().to_vec(),
+            };
             let mut any = false;
-            for (ti, t) in transcripts.iter().enumerate().filter(|(_, t)| t.contig == f[0]) {
-                let Some(e) = effect_of(t, &allele, &reference[&t.contig]) else { continue };
+            for (ti, t) in transcripts
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.contig == f[0])
+            {
+                let Some(e) = effect_of(t, &allele, &reference[&t.contig]) else {
+                    continue;
+                };
                 any = true;
                 let me = format!("{pos}:{}>{alt}", f[3]);
                 let mut partners: Vec<String> = e
@@ -1147,13 +1430,20 @@ pub fn annotate(
                     summary.shared_codon_alleles += 1;
                 }
                 let substitution = f[3].len() == 1 && alt.len() == 1 && e.codons.len() == 1;
-                let (obs_n, obs_res) = match (substitution, observed.get(&(ti, e.codons.first().copied().unwrap_or(usize::MAX)))) {
+                let (obs_n, obs_res) = match (
+                    substitution,
+                    observed.get(&(ti, e.codons.first().copied().unwrap_or(usize::MAX))),
+                ) {
                     (true, Some(obs)) => {
-                        let mut r: Vec<(&u8, &usize)> = obs.residues.iter().filter(|(_, n)| **n >= 2).collect();
+                        let mut r: Vec<(&u8, &usize)> =
+                            obs.residues.iter().filter(|(_, n)| **n >= 2).collect();
                         r.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
                         (
                             obs.informative.to_string(),
-                            r.iter().map(|(a, n)| format!("{}:{n}", **a as char)).collect::<Vec<_>>().join("&"),
+                            r.iter()
+                                .map(|(a, n)| format!("{}:{n}", **a as char))
+                                .collect::<Vec<_>>()
+                                .join("&"),
                         )
                     }
                     _ => (".".to_owned(), ".".to_owned()),
@@ -1169,9 +1459,17 @@ pub fn annotate(
                     e.cds_change,
                     e.codon_change,
                     e.peptide,
-                    if partners.is_empty() { ".".to_owned() } else { partners.join("&") },
+                    if partners.is_empty() {
+                        ".".to_owned()
+                    } else {
+                        partners.join("&")
+                    },
                     obs_n,
-                    if obs_res.is_empty() { ".".to_owned() } else { obs_res }
+                    if obs_res.is_empty() {
+                        ".".to_owned()
+                    } else {
+                        obs_res
+                    }
                 ));
             }
             if !any && transcripts.iter().any(|t| t.contig == f[0]) {
@@ -1186,7 +1484,10 @@ pub fn annotate(
         let entries = collapse_entries(entries);
         for e in &entries {
             if let Some(consequence) = e.split('|').nth(1) {
-                *summary.by_consequence.entry(consequence.to_owned()).or_default() += 1;
+                *summary
+                    .by_consequence
+                    .entry(consequence.to_owned())
+                    .or_default() += 1;
             }
         }
         if !entries.is_empty() {
@@ -1194,7 +1495,11 @@ pub fn annotate(
             summary.entries += entries.len() as u64;
             additions.push(format!("MCSQ={}", entries.join(",")));
         }
-        f[7] = if f[7] == "." { additions.join(";") } else { format!("{};{}", f[7], additions.join(";")) };
+        f[7] = if f[7] == "." {
+            additions.join(";")
+        } else {
+            format!("{};{}", f[7], additions.join(";"))
+        };
         writeln!(out, "{}", f.join("\t"))?;
     }
     out.finish()?;
@@ -1235,7 +1540,11 @@ pub fn render_summary(s: &AnnotateSummary) -> String {
         s.transcripts, s.records, s.annotated_records, s.entries
     );
     if !s.by_consequence.is_empty() {
-        let parts: Vec<String> = s.by_consequence.iter().map(|(k, v)| format!("{k} {v}")).collect();
+        let parts: Vec<String> = s
+            .by_consequence
+            .iter()
+            .map(|(k, v)| format!("{k} {v}"))
+            .collect();
         out.push_str(&format!("    {}\n", parts.join(", ")));
     }
     if s.codons_observed > 0 {
@@ -1251,7 +1560,10 @@ pub fn render_summary(s: &AnnotateSummary) -> String {
         ));
     }
     if s.dense_alleles > 0 {
-        out.push_str(&format!("  {} records flagged MCCLUSTER\n", s.dense_alleles));
+        out.push_str(&format!(
+            "  {} records flagged MCCLUSTER\n",
+            s.dense_alleles
+        ));
     }
     if s.shared_codon_alleles > 0 {
         out.push_str(&format!(

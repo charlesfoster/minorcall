@@ -107,7 +107,10 @@ fn read_file(path: &Path, name: String) -> Result<RepFile> {
             }
             HeaderRecord::Contig { values, .. } => {
                 let id = values.get("ID").cloned().unwrap_or_default();
-                let length = values.get("length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let length = values
+                    .get("length")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
                 contigs.push((id, length));
             }
             _ => {}
@@ -144,12 +147,12 @@ fn read_file(path: &Path, name: String) -> Result<RepFile> {
             .map(|id| String::from_utf8_lossy(&record.header().id_to_name(id)).into_owned())
             .filter(|n| n != "PASS")
             .collect();
-        let allele_filters: Option<Vec<String>> = record
-            .info(b"AS_FILTER")
-            .string()
-            .ok()
-            .flatten()
-            .map(|v| v.iter().map(|s| String::from_utf8_lossy(s).into_owned()).collect());
+        let allele_filters: Option<Vec<String>> =
+            record.info(b"AS_FILTER").string().ok().flatten().map(|v| {
+                v.iter()
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect()
+            });
         let ad: Vec<i32> = record
             .format(b"AD")
             .integer()
@@ -173,7 +176,11 @@ fn read_file(path: &Path, name: String) -> Result<RepFile> {
             let filter = match &allele_filters {
                 Some(f) if f.len() == all.len() - 1 => {
                     let one = f[i - 1].replace('&', ";");
-                    if one == "PASS" || one == "." { String::new() } else { one }
+                    if one == "PASS" || one == "." {
+                        String::new()
+                    } else {
+                        one
+                    }
                 }
                 _ => record_filter.join(";"),
             };
@@ -184,7 +191,11 @@ fn read_file(path: &Path, name: String) -> Result<RepFile> {
                 (contig.clone(), pos, all[0].clone(), alt.clone()),
                 RepAllele {
                     pass: filter.is_empty(),
-                    filter: if filter.is_empty() { "PASS".to_owned() } else { filter },
+                    filter: if filter.is_empty() {
+                        "PASS".to_owned()
+                    } else {
+                        filter
+                    },
                     ref_count: ref_count.max(0) as u64,
                     alt_count: alt_count.max(0) as u64,
                     depth: dp.max(0) as u64,
@@ -353,7 +364,10 @@ pub fn combine(
     for f in &files {
         for (key, allele) in &f.alleles {
             if allele.pass {
-                let order = contig_order.get(key.0.as_str()).copied().unwrap_or(usize::MAX);
+                let order = contig_order
+                    .get(key.0.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX);
                 union.insert((order, key.1, key.2.clone(), key.3.clone(), key.0.clone()));
             }
         }
@@ -364,8 +378,7 @@ pub fn combine(
     write_header(&mut out, &files, &names, min_replicates)?;
     for (_, pos, reference, alt, contig) in &union {
         let key: Key = (contig.clone(), *pos, reference.clone(), alt.clone());
-        let present: Vec<Option<&RepAllele>> =
-            files.iter().map(|f| f.alleles.get(&key)).collect();
+        let present: Vec<Option<&RepAllele>> = files.iter().map(|f| f.alleles.get(&key)).collect();
         let nrep = present.iter().flatten().filter(|a| a.pass).count();
         if nrep == 1 {
             summary.single_replicate += 1;
@@ -447,7 +460,12 @@ fn write_header(
     writeln!(out, "##minorcall_replicate_names={}", names.join(","))?;
     writeln!(out, "##minorcall_replicate_type=technical_assumed")?;
     let first = &files[0];
-    for key in ["minorcall_alpha", "minorcall_min_af", "minorcall_min_depth", "minorcall_min_alt_count"] {
+    for key in [
+        "minorcall_alpha",
+        "minorcall_min_af",
+        "minorcall_min_depth",
+        "minorcall_min_alt_count",
+    ] {
         if let Some(v) = first.settings.get(key) {
             writeln!(out, "##{key}={v}")?;
         }
@@ -464,12 +482,30 @@ fn write_header(
         writeln!(out, "##INFO=<ID={id},Number={number},Type={typ},Description=\"{description}\">")?;
     }
     for (id, number, typ, description) in [
-        ("DP", "1", "Integer", "Usable molecule depth in this replicate"),
-        ("AD", "R", "Integer", "Reference then alternate molecule depths in this replicate"),
+        (
+            "DP",
+            "1",
+            "Integer",
+            "Usable molecule depth in this replicate",
+        ),
+        (
+            "AD",
+            "R",
+            "Integer",
+            "Reference then alternate molecule depths in this replicate",
+        ),
         ("AF", "A", "Float", "Alternate fraction in this replicate"),
-        ("FT", "1", "String", "Filter of this replicate's call; . means no record"),
+        (
+            "FT",
+            "1",
+            "String",
+            "Filter of this replicate's call; . means no record",
+        ),
     ] {
-        writeln!(out, "##FORMAT=<ID={id},Number={number},Type={typ},Description=\"{description}\">")?;
+        writeln!(
+            out,
+            "##FORMAT=<ID={id},Number={number},Type={typ},Description=\"{description}\">"
+        )?;
     }
     writeln!(
         out,
@@ -502,9 +538,15 @@ pub fn render_summary(s: &ReplicateSummary) -> String {
         "  Kept {} of {} alleles that PASS in any replicate ({} in one replicate only)\n",
         s.kept, s.union_pass, s.single_replicate
     ));
-    out.push_str("  ! For technical replicates only (same sample, independent preparations or runs).\n");
-    out.push_str("    Biological replicates differ in their real variants; concordance would delete them.\n");
-    out.push_str("  ! This removes errors that differ between replicates. Systematic errors (homopolymer\n");
+    out.push_str(
+        "  ! For technical replicates only (same sample, independent preparations or runs).\n",
+    );
+    out.push_str(
+        "    Biological replicates differ in their real variants; concordance would delete them.\n",
+    );
+    out.push_str(
+        "  ! This removes errors that differ between replicates. Systematic errors (homopolymer\n",
+    );
     out.push_str("    stutter, primer-site artefacts) reproduce in every replicate and remain.\n");
     if s.min_replicates == s.names.len() && s.names.len() >= 3 {
         out.push_str(&format!(

@@ -100,7 +100,9 @@ fn grouped_count(k: u32) -> u32 {
     if k <= SITE_COUNT_EXACT {
         k
     } else {
-        1.05f64.powf((f64::from(k).ln() / 1.05f64.ln()).round()).round() as u32
+        1.05f64
+            .powf((f64::from(k).ln() / 1.05f64.ln()).round())
+            .round() as u32
     }
 }
 
@@ -144,7 +146,10 @@ pub(crate) fn classify(event: &Event, reference: &[u8]) -> (usize, usize) {
         if run == 0 {
             return (kind, NOVEL);
         }
-        return (kind, base_index(bases[0].to_ascii_uppercase()) * RUN_BINS + run - 1);
+        return (
+            kind,
+            base_index(bases[0].to_ascii_uppercase()) * RUN_BINS + run - 1,
+        );
     }
     if bases.iter().all(|&b| same(b, bases[0])) {
         let run = run_length(reference, s, bases[0]);
@@ -183,7 +188,9 @@ fn tandem_deletion_site(reference: &[u8], p: usize, bin: usize, max_len: usize) 
     lengths.into_iter().any(|len| {
         p + 2 * len <= reference.len()
             && (p == 0 || !same(reference[p - 1], reference[p + len - 1]))
-            && reference[p..p + len].iter().any(|&b| !same(b, reference[p]))
+            && reference[p..p + len]
+                .iter()
+                .any(|&b| !same(b, reference[p]))
             && reference[p..p + len].eq_ignore_ascii_case(&reference[p + len..p + 2 * len])
     })
 }
@@ -407,7 +414,8 @@ fn scan_chunk(reader: &mut bam::IndexedReader, chunk: &Chunk, cfg: &CallerConfig
                             // A, C, G, T are 1, 2, 4, 8 in BAM's encoding.
                             if base.count_ones() == 1
                                 && qualities[q] >= cfg.min_baseq
-                                && b"=ACMGRSVTWYHKDBN"[base as usize] != chunk.seq[p].to_ascii_uppercase()
+                                && b"=ACMGRSVTWYHKDBN"[base as usize]
+                                    != chunk.seq[p].to_ascii_uppercase()
                             {
                                 scan.other[p - start][base.trailing_zeros() as usize] += 1;
                             }
@@ -427,13 +435,19 @@ fn scan_chunk(reader: &mut bam::IndexedReader, chunk: &Chunk, cfg: &CallerConfig
         }
         if has_indel {
             let events = &mut scan.events;
-            cigar_events(&record, chunk.seq, cfg.max_indel_len, &mut scan.too_long, |e| {
-                if e.start >= start && e.start < end {
-                    if let Some(aligned) = left_aligned(&e, chunk.seq) {
-                        *events.entry(aligned).or_insert(0) += 1;
+            cigar_events(
+                &record,
+                chunk.seq,
+                cfg.max_indel_len,
+                &mut scan.too_long,
+                |e| {
+                    if e.start >= start && e.start < end {
+                        if let Some(aligned) = left_aligned(&e, chunk.seq) {
+                            *events.entry(aligned).or_insert(0) += 1;
+                        }
                     }
-                }
-            });
+                },
+            );
         }
     }
     let mut depth = 0i32;
@@ -506,7 +520,8 @@ fn rates(counts: &Table<Counts>) -> (Table<f64>, Table<f64>) {
         let slip = sum(&mut table[..SLIP_CELLS].iter().copied()).mean(PRIOR_RATE);
         let rest = sum(&mut table[MULTI..].iter().copied().chain([table[NOVEL]])).mean(PRIOR_RATE);
         let run_rate = |runs: std::ops::Range<usize>| {
-            let cells = &mut runs.flat_map(|run| (0..4).map(move |base| table[base * RUN_BINS + run]));
+            let cells =
+                &mut runs.flat_map(|run| (0..4).map(move |base| table[base * RUN_BINS + run]));
             sum(cells).mean(slip)
         };
         for cell in 0..CELLS {
@@ -614,7 +629,8 @@ pub(crate) fn train(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Re
         let mut stretches: Vec<(u32, u32)> = Vec::new();
         for c in &list {
             let reads = depth.get(c.event.start).copied().unwrap_or(0).max(1);
-            if c.raw < BESIDE_MIN_READS || f64::from(c.raw) < BESIDE_MIN_FRACTION * f64::from(reads) {
+            if c.raw < BESIDE_MIN_READS || f64::from(c.raw) < BESIDE_MIN_FRACTION * f64::from(reads)
+            {
                 continue;
             }
             let lo = c.event.start.saturating_sub(BESIDE_REACH) as u32;
@@ -632,8 +648,14 @@ pub(crate) fn train(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Re
                 continue;
             }
             let seen = at_site.get(&p).map_or(&[][..], Vec::as_slice);
-            let largest = seen.iter().filter(|e| e.0 == 2).map(|e| e.2).max().unwrap_or(0);
-            if largest >= VARIANT_MIN_READS && f64::from(largest) >= VARIANT_MIN_FRACTION * f64::from(n)
+            let largest = seen
+                .iter()
+                .filter(|e| e.0 == 2)
+                .map(|e| e.2)
+                .max()
+                .unwrap_or(0);
+            if largest >= VARIANT_MIN_READS
+                && f64::from(largest) >= VARIANT_MIN_FRACTION * f64::from(n)
             {
                 summary.excluded_variant_sites += 1;
                 continue;
@@ -651,7 +673,13 @@ pub(crate) fn train(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Re
                     events: u64::from(k),
                     sites: 1,
                 });
-                let key = (fold as u8, kind as u8, cell as u8, grouped_count(k), ln_depth);
+                let key = (
+                    fold as u8,
+                    kind as u8,
+                    cell as u8,
+                    grouped_count(k),
+                    ln_depth,
+                );
                 *groups.entry(key).or_insert(0) += 1;
             });
         }
@@ -685,7 +713,11 @@ pub(crate) fn train(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Re
                         contamination: CONTAMINATION,
                     },
                 )
-                .min(if matches!(class, 4 | 6) { f64::INFINITY } else { RUN_DISPERSION_MAX })
+                .min(if matches!(class, 4 | 6) {
+                    f64::INFINITY
+                } else {
+                    RUN_DISPERSION_MAX
+                })
             } else if (1..4).contains(&class) {
                 phi[kind][class - 1]
             } else {
@@ -698,7 +730,10 @@ pub(crate) fn train(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Re
     let (_, upper_all) = rates(&all);
     summary.insertion = kind_summary(&all[0], &upper_all[0]);
     summary.deletion = kind_summary(&all[1], &upper_all[1]);
-    for (kind, target) in [&mut summary.insertion, &mut summary.deletion].into_iter().enumerate() {
+    for (kind, target) in [&mut summary.insertion, &mut summary.deletion]
+        .into_iter()
+        .enumerate()
+    {
         target.dispersion = phi[kind];
         target.dispersion_sites = sites[kind];
     }
@@ -768,12 +803,24 @@ mod tests {
         }
         assert!(checked > 300);
         // One T of the run of four, a new base, a copied dinucleotide, a long deletion.
-        assert_eq!(classify(&event(2, b"T", b""), reference), (1, 3 * RUN_BINS + 3));
+        assert_eq!(
+            classify(&event(2, b"T", b""), reference),
+            (1, 3 * RUN_BINS + 3)
+        );
         assert_eq!(classify(&event(2, b"", b"C"), reference), (0, NOVEL));
         assert_eq!(classify(&event(6, b"", b"AC"), reference), (0, MULTI + 1));
-        assert_eq!(classify(&event(13, b"GCATGCAT", b""), reference), (1, MULTI + 4));
-        assert_eq!(classify(&event(2, b"TT", b""), reference), (1, RUN_MULTI + 2));
-        assert_eq!(classify(&event(22, b"", b"CCCC"), reference), (0, RUN_MULTI + 7));
+        assert_eq!(
+            classify(&event(13, b"GCATGCAT", b""), reference),
+            (1, MULTI + 4)
+        );
+        assert_eq!(
+            classify(&event(2, b"TT", b""), reference),
+            (1, RUN_MULTI + 2)
+        );
+        assert_eq!(
+            classify(&event(22, b"", b"CCCC"), reference),
+            (0, RUN_MULTI + 7)
+        );
         assert_eq!(classify(&event(1, b"", b"CC"), reference), (0, MULTI));
     }
 

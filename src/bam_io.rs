@@ -52,8 +52,7 @@ pub(crate) fn beside_junction(record: &Record, qpos: usize) -> bool {
     let (lead, lead_soft) = clip(&mut cigar.iter());
     let (trail, trail_soft) = clip(&mut cigar.iter().rev());
     ((lead >= JUNCTION_MIN_CLIP && qpos < lead_soft + JUNCTION_MARGIN)
-        || (trail >= JUNCTION_MIN_CLIP
-            && qpos + JUNCTION_MARGIN + trail_soft >= record.seq_len()))
+        || (trail >= JUNCTION_MIN_CLIP && qpos + JUNCTION_MARGIN + trail_soft >= record.seq_len()))
         && record.aux(b"SA").is_ok()
 }
 

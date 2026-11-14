@@ -64,7 +64,11 @@ fn ln_binomial_lower(n: usize, p: f64, k: usize) -> f64 {
     let mut total = ln_term;
     for i in 0..k {
         ln_term += ((n - i) as f64 / (i + 1) as f64).ln() + ln_p - ln_q;
-        let (hi, lo) = if total > ln_term { (total, ln_term) } else { (ln_term, total) };
+        let (hi, lo) = if total > ln_term {
+            (total, ln_term)
+        } else {
+            (ln_term, total)
+        };
         total = hi + (lo - hi).exp().ln_1p();
     }
     total.min(0.0)
@@ -201,7 +205,12 @@ mod tests {
             }
             total
         };
-        for (n, p, k) in [(200, 0.01, 1), (1_000, 0.005, 3), (50, 0.2, 0), (30, 0.5, 29)] {
+        for (n, p, k) in [
+            (200, 0.01, 1),
+            (1_000, 0.005, 3),
+            (50, 0.2, 0),
+            (30, 0.5, 29),
+        ] {
             assert!((ln_binomial_lower(n, p, k).exp() - direct(n, p, k)).abs() < 1e-12);
         }
         assert_eq!(ln_binomial_lower(10, 0.3, 10), 0.0);
@@ -218,7 +227,10 @@ mod tests {
         assert_eq!(finding(&cfg, sample, (1_000, 3)), Finding::Present);
         assert_eq!(finding(&cfg, sample, (200, 0)), Finding::Unclear);
         let both = assess(&cfg, sample, [(5_000, 2), (1_000, 3)].into_iter());
-        assert_eq!((both.finding, both.depth, both.count), (Finding::Present, 1_000, 3));
+        assert_eq!(
+            (both.finding, both.depth, both.count),
+            (Finding::Present, 1_000, 3)
+        );
         let cleared = assess(&cfg, sample, [(200, 0), (5_000, 2)].into_iter());
         assert_eq!((cleared.finding, cleared.count), (Finding::Absent, 2));
         let mut line = "c\t5\t.\tA\tG\t.\tPASS\tDP=9;AS_FILTER=PASS\tDP\t9".to_owned();

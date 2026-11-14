@@ -26,9 +26,7 @@ const LINKAGE_MIN_AF: f64 = 0.01;
 /// the widening no longer applies.
 pub(crate) fn linkage_eligible(c: &IndelCandidate) -> bool {
     !c.filters.is_empty()
-        && c.filters
-            .iter()
-            .all(|f| *f == "ERROR_TEST")
+        && c.filters.iter().all(|f| *f == "ERROR_TEST")
         && c.count >= LINKAGE_MIN_COUNT
         && c.count as f64 >= LINKAGE_MIN_AF * c.depth as f64
         && (c.count as f64) < INDEL_WIDENING_MAX_AF * c.depth as f64

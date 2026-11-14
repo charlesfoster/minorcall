@@ -52,9 +52,18 @@ pub fn check_output(output: &Path, format: OutputFormat) -> Result<()> {
     }
     let name = output.to_string_lossy();
     let (written, ok) = match format {
-        OutputFormat::Vcf => ("plain VCF", !(name.ends_with(".gz") || name.ends_with(".bgz") || name.ends_with(".bcf"))),
-        OutputFormat::VcfGz => ("BGZF VCF", !(name.ends_with(".bcf") || name.ends_with(".vcf"))),
-        OutputFormat::Bcf => ("BCF", !(name.ends_with(".vcf") || name.ends_with(".gz") || name.ends_with(".bgz"))),
+        OutputFormat::Vcf => (
+            "plain VCF",
+            !(name.ends_with(".gz") || name.ends_with(".bgz") || name.ends_with(".bcf")),
+        ),
+        OutputFormat::VcfGz => (
+            "BGZF VCF",
+            !(name.ends_with(".bcf") || name.ends_with(".vcf")),
+        ),
+        OutputFormat::Bcf => (
+            "BCF",
+            !(name.ends_with(".vcf") || name.ends_with(".gz") || name.ends_with(".bgz")),
+        ),
     };
     if !ok {
         bail!(
@@ -209,7 +218,8 @@ pub fn primer_signs(bam_path: &Path) -> Result<Option<PrimerSigns>> {
                 }
                 let need = SIGN_PILE_SHARE * side.len() as f64;
                 for &(p, has_clip) in side {
-                    let near: usize = at[p.saturating_sub(SIGN_REACH)..(p + SIGN_REACH + 1).min(at.len())]
+                    let near: usize = at
+                        [p.saturating_sub(SIGN_REACH)..(p + SIGN_REACH + 1).min(at.len())]
                         .iter()
                         .sum();
                     ends += 1;

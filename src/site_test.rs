@@ -7,7 +7,11 @@ use crate::summary::CallSummary;
 /// The haploid genotype to write for an allele, if genotypes were asked for.
 pub(crate) fn genotype(cfg: &CallerConfig, count: usize, depth: usize) -> Option<&'static str> {
     let min_af = cfg.genotype_min_af?;
-    Some(if count as f64 / depth as f64 >= min_af { "1" } else { "0" })
+    Some(if count as f64 / depth as f64 >= min_af {
+        "1"
+    } else {
+        "0"
+    })
 }
 
 /// FORMAT keys and the leading sample text for a record: a haploid `GT` comes first when present.

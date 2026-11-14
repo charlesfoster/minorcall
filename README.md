@@ -41,7 +41,7 @@ A bioconda recipe is in `packaging/bioconda/` for when a release is tagged.
 | Indels | on by default for short reads; `--no-indels` for substitutions only, `--max-indel-len` 50. Not called from Nanopore reads |
 | Control samples | `--control BAM` (repeatable): a control prepared like the sample that cannot contain its variants; alleles it also carries are filtered `IN_CONTROL` |
 | Genotype (advanced) | `--genotype-min-af F`: also write a haploid `GT` (1 where the alternate fraction is at least F, else 0), for `bcftools consensus`. Not what minorcall is designed to report; it warns |
-| Performance and output | `-t/--threads` 1 (output order is deterministic), `--no-default-filter` (also write filtered candidates), `-q/--quiet`, `--no-color` |
+| Performance and output | `-t/--threads` 1 (output order is deterministic), `--no-default-filter` (also write filtered candidates), `-q/--quiet`, `-v/--verbose`, `--no-color`. The terminal shows one line per note; the full report, with the explanation under each, is written to `OUTPUT.log` (and to the terminal with `--verbose`) |
 
 Short indels are called by default, because a substitutions-only default would silently miss events such as the spike furin-site deletion in cell-culture passages. They are the less validated half of the tool and a main source of low-fraction noise: one-base insertions and deletions beside homopolymer runs (polymerase or reverse-transcriptase slippage) recur at the same sites at 1 to 3% in amplicon and RT-PCR data. Indel records carry `HRUN`/`HRUNB`, the report counts the PASS indels that look like slippage, and you can drop them with `bcftools view -e 'INFO/HRUN>=3 && INFO/AF<0.03'`, or skip indels with `--no-indels`.
 
