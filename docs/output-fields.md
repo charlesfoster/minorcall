@@ -23,7 +23,7 @@ Every field `minorcall` writes, with its meaning. The INFO, FORMAT and FILTER ta
 
 | ID | Number | Type | Meaning |
 |---|---|---|---|
-| `PERR` | A | Float | SNV allele-count or indel event-type upper-tail probability or conservative bound under the error null; conservatively floored at 1e-30 for BCF Float round trips |
+| `PERR` | A | Float | Upper-tail probability, or a conservative bound on it, of the alternate molecule count under the error null; conservatively floored at 1e-30 for BCF Float round trips |
 | `PCORR` | A | Float | Bonferroni-corrected PERR capped at one |
 | `LPERR` | A | Float | Unfloored -log10 of the PERR null tail for ranking, finite far below 1e-30; the log of the conservative bound for CHERNOFF_UPPER; with the context model's site-level variation it is the exact tail times the negative-binomial to Poisson tail ratio, so it can exceed -log10(PERR) where PERR is floored |
 | `PMETHOD` | A | String | EXACT Poisson-binomial tail or CHERNOFF_UPPER bound |
@@ -44,8 +44,8 @@ Every field `minorcall` writes, with its meaning. The INFO, FORMAT and FILTER ta
 | `MBQ` | A | Float | Mean alternate base-call Phred quality |
 | `MMQ` | A | Float | Mean alternate mapping Phred quality |
 | `MAQ` | A | Float | Mean alternate alignment-contribution Phred quality |
-| `MIQ` | A | Float | Mean alternate BI or BD indel Phred quality |
-| `MIAQ` | A | Float | Mean alternate ai or ad indel-alignment Phred quality; missing when no alternate molecule has one |
+| `IEQ` | A | Float | Indels: Phred of the sample's error rate for this class of event (kind, length, and homopolymer or tandem context), fitted on other reference blocks |
+| `REALN` | A | Integer | Indels: alternate molecules whose alignment does not show the allele but whose bases fit it and not the reference |
 
 **Read-level evidence (descriptive; nothing filters on these)**
 
@@ -53,20 +53,22 @@ Every field `minorcall` writes, with its meaning. The INFO, FORMAT and FILTER ta
 |---|---|---|---|
 | `NFRAG` | A | Integer | Distinct fragment coordinates among the alternate molecules |
 | `FRAGP` | A | Float | Probability that as few distinct fragment coordinates arise when the same number of non-alternate molecules is drawn at random; small values mean duplicate-like support |
-| `ENDD` | A | Float | Mean aligned-base distance of the alternate base from the nearer alignment end, capped at 75 |
-| `ENDB` | A | Float | Mean aligned-base distance from the nearer alignment end among the non-alternate molecules, capped at 75 |
-| `ENDP` | A | Float | One-sided probability that random non-alternate molecules lie as near the alignment ends as the alternate molecules do |
+| `ENDD` | A | Float | Mean distance of the alternate base from the nearer end of its read as sequenced (clipped bases included), capped at 75 |
+| `ENDB` | A | Float | The same mean distance among the non-alternate molecules |
+| `ENDP` | A | Float | One-sided probability that random non-alternate molecules lie as near the read ends as the alternate molecules do |
 
 **Indels**
 
 | ID | Number | Type | Meaning |
 |---|---|---|---|
 | `VARIANT_TYPE` | 1 | String | Indel type INS or DEL |
-| `RAWPOS` | 1 | Integer | One-based pileup anchor before indel left normalization |
+| `UNDECIDED` | 1 | Integer | Indels: molecules at the site left out of DP because they fit the allele and its absence about equally or their mates disagree |
 | `HRUN` | 1 | Integer | Indels: length of the reference homopolymer run that starts at the first base after the VCF anchor, to filter slippage-prone events (for example INFO/HRUN>=3) |
 | `HRUNB` | 1 | String | Indels: the base of that run; an insertion or deletion made of this base extends or shortens the run |
-| `UNSCORED` | A | Integer | Indel molecules excluded from DP/AD for missing or discordant evidence that could support or contradict this allele |
 | `LINK` | 1 | String | Linkage rescue: nearby SNV position, indel reads with its alternate allele / indel reads, other reads with it / other reads, corrected p |
+| `CTRL` | 1 | String | With `--control`, for alleles passing every other filter: `absent` (a control carrying the allele at half the sample's fraction would show more of it, p < 0.01), `present` (a control shows it and may carry it at a comparable fraction), or `unclear` (too shallow to say) |
+| `CDP` | 1 | Integer | Molecules at the site in the control that shows the most of the allele |
+| `CAD` | A | Integer | Molecules with the allele in that control |
 
 **Bookkeeping**
 
@@ -94,25 +96,26 @@ With `--genotype-min-af F` a `GT` field leads the column: `1` where the alternat
 | `LOW_AF` | Alternate molecule fraction is below the configured minimum allele fraction (--min-af) |
 | `ERROR_TEST` | Bonferroni-corrected sequencing-error test exceeds alpha |
 | `STRAND_BIAS` | Strand imbalance: two-sided Fisher p-value below strand alpha and, unless the strand test is fisher, SOR above sor_max |
+| `READ_END` | SNVs: the alternate bases lie nearer the read ends than the other molecules' bases at the site (ENDP at most 0.001 and ENDD below half of ENDB) |
 | `STAT_UNRESOLVED` | Conservative statistical bound cannot decide significance |
-| `INDEL_QUALITY_INCOMPLETE` | Molecules excluded for missing indel quality or discordant mate evidence could change whether this allele passes |
-| `NO_ALIGNMENT_QUALITY` | Supported only by events beyond the ai/ad limit, scored from CIGAR, BI/BD and MAPQ without alignment quality |
-| `ALIGNMENT_AMBIGUITY` | Equivalent normalized indel appears at multiple raw alignment anchors |
+| `IN_CONTROL` | With `--control`: a control sample also shows the allele and may carry it at a comparable fraction |
 
 `PASS` means no filter applied. A record can carry several filters; `AS_FILTER` repeats the decision for each alternate allele of the record.
 
 ### Header settings
 
-`##source=minorcall-<version>+<commit>` names the build (`-dirty` when it was built from uncommitted changes), and the audit JSON carries the same string as `build`; `minorcall --version` prints it too. Lines of the form `##minorcall_<name>=<value>` record the settings the file was made with: `alpha` (family-wise significance of the error test), `bonferroni_tests` and `indel_bonferroni_tests` (the number of tests the correction used), `min_mapq`, `min_baseq`, `min_depth`, `min_alt_count`, `min_af` (always present; 0 means no floor) and `min_af_indel` and `profile` (only when set), `strand_alpha`, `strand_test` and `sor_max` (the strand rule), `max_indel_len`, `indel_quality` (how indel qualities were obtained), `filter_policy` (`pass_only`, or `all_candidates` with `--no-default-filter`) and `overlap_policy` (how overlapping mates are counted). `replicates` compares these between its inputs.
+`##source=minorcall-<version>+<commit>` names the build (`-dirty` when it was built from uncommitted changes), and the audit JSON carries the same string as `build`; `minorcall --version` prints it too. Lines of the form `##minorcall_<name>=<value>` record the settings the file was made with: `alpha` (family-wise significance of the error test), `bonferroni_tests` and `indel_bonferroni_tests` (the number of tests the correction used), `min_mapq`, `min_baseq`, `min_depth`, `min_alt_count`, `min_af` (always present; 0 means no floor) and `min_af_indel` and `profile` (only when set), `strand_alpha`, `strand_test` and `sor_max` (the strand rule), `max_indel_len`, `indel_evidence` (how reads are counted for an indel), `controls` (the number of control BAMs, when given), `filter_policy` (`pass_only`, or `all_candidates` with `--no-default-filter`) and `overlap_policy` (how overlapping mates are counted). `replicates` compares these between its inputs.
 
 ### Reading the fields
 
 - `PCORR` below `alpha` is what makes an allele pass the error test. `LPERR` is the same tail on a log scale that does not saturate, so use it to rank strong calls that all show `PERR=1e-30`.
 - The error test models **sequencing** error only. Amplification and reverse-transcription errors are not in it, which is why calls at 0.5 to 3% can PASS on amplicon data and still be noise (see the validation notes).
 - `SOR` is a strand effect size that does not grow with depth; `SBP` is a p-value that does. The `STRAND_BIAS` filter needs both to be extreme.
-- `NFRAG` and `FRAGP`: few distinct fragments with a small `FRAGP` look like duplicates carrying an error. In amplicon libraries many true molecules share coordinates, so low values are normal there. `ENDD` well below `ENDB` with a small `ENDP` means the alternate base sits near read ends. Both p-values come from 2,000 fixed-seed random draws, so they cannot fall below 0.0005 and do not depend on thread count.
+- `NFRAG` and `FRAGP`: few distinct fragments with a small `FRAGP` look like duplicates carrying an error. In amplicon libraries many true molecules share coordinates, so low values are normal there. `ENDD` well below `ENDB` with a small `ENDP` means the alternate base sits near read ends where the other reads' bases do not; `READ_END` filters an SNV when `ENDP` is at most 0.001 and `ENDD` is below half of `ENDB`. Both p-values come from 2,000 fixed-seed random draws, so they cannot fall below 0.0005 and do not depend on thread count.
 - `HRUN` and `HRUNB` mark indels beside a homopolymer run, where polymerase slippage is common (the report counts PASS indels that are one-base events of the run's own base, in a run of 3 or more, below 3%, in `summary.slippage_like_indels`): for example `bcftools view -e 'INFO/HRUN>=3 && INFO/AF<0.03'`.
-- `LINK` marks an indel below 10% that failed only the error test (or `INDEL_QUALITY_INCOMPLETE`) and was rescued because its reads also carry a nearby variant of similar fraction.
+- For an indel, `DP` and `AD` come from comparing each read with the sequence the reference predicts and the sequence the allele predicts, not from where the aligner put a gap. A read counts for the allele or against it only if it reaches at least six bases past the point where the two sequences first differ; reads that stop short, or that fit both about equally (inside a long repeat, say), are in `UNDECIDED`, not in `DP`. So an indel's `DP` can be well below the depth of the SNVs beside it, and `REALN` says how many of the alternate molecules the aligner had written some other way (as mismatches, or clipped).
+- With `--control`, every allele that passes the other filters carries `CTRL` (`absent`, `present` or `unclear`), and `CDP` and `CAD`: the molecules at the site, and those with the allele, in the control that shows the most of it. `present` alleles are filtered `IN_CONTROL`. `unclear` means the control is too shallow there to say; the allele is kept.
+- `LINK` marks an indel below 10% that failed only the error test and was rescued because its reads also carry a nearby variant of similar fraction.
 
 ## `minorcall annotate`
 
