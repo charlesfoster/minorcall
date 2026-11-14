@@ -440,6 +440,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             ),
             (s.missing_alignment_qualities, "missing alignment quality"),
             (s.junction_bases, "beside the join of a split read"),
+            (s.primer_bases, "primer sequence"),
         ] {
             if n > 0 {
                 causes.push(format!("{} {what}", thousands(n)));

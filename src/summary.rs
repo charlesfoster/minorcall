@@ -25,6 +25,8 @@ pub struct CallSummary {
     pub missing_alignment_qualities: u64,
     /// Long reads: bases beside the join of a split read, not used.
     pub junction_bases: u64,
+    /// Bases inside a `--primers` interval of reads that start or end there.
+    pub primer_bases: u64,
     pub ambiguous_read_bases: u64,
     pub usable_observations: u64,
     pub discordant_overlaps: u64,
@@ -93,6 +95,7 @@ impl CallSummary {
         self.low_mapping_qualities += other.low_mapping_qualities;
         self.missing_alignment_qualities += other.missing_alignment_qualities;
         self.junction_bases += other.junction_bases;
+        self.primer_bases += other.primer_bases;
         self.ambiguous_read_bases += other.ambiguous_read_bases;
         self.usable_observations += other.usable_observations;
         self.discordant_overlaps += other.discordant_overlaps;

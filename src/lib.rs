@@ -96,21 +96,13 @@ fn validate_config(sample: &str, cfg: &CallerConfig) -> Result<()> {
     Ok(())
 }
 
-/// A/C/G/T reference bases inside the targets and outside the primers.
-fn count_callable_bases(
-    order: &[String],
-    reference: &Reference,
-    targets: Option<&Intervals>,
-    primers: &Intervals,
-) -> u64 {
+/// A/C/G/T reference bases inside the targets.
+fn count_callable_bases(order: &[String], reference: &Reference, targets: Option<&Intervals>) -> u64 {
     let mut callable = 0;
     for id in order {
         for (pos, &base) in reference[id].iter().enumerate() {
             let pos = pos as u64;
-            if is_acgt(base)
-                && targets.is_none_or(|x| x.contains(id, pos))
-                && !primers.contains(id, pos)
-            {
+            if is_acgt(base) && targets.is_none_or(|x| x.contains(id, pos)) {
                 callable += 1;
             }
         }
@@ -314,7 +306,8 @@ fn run_workers(
 
 /// Call SNVs and optional short indels and write VCFv4.5 or BCF. `targets_path`
 /// and `primers_path` are BED3 files with zero-based half-open coordinates;
-/// primers mask all listed positions. The BAM must be coordinate sorted and
+/// in a primer interval, the bases of reads that start or end there are not
+/// used, and no indel is called. The BAM must be coordinate sorted and
 /// indexed. No genotype is inferred. `progress` is an optional ordered-chunk
 /// callback. A path of `-` writes the configured format to stdout; diagnostics
 /// belong on stderr.
@@ -340,9 +333,9 @@ pub fn call_to_vcf_with_progress(
         .transpose()?
         .unwrap_or_default();
     cfg.artifact.validate()?;
-    let callable = count_callable_bases(&order, &reference, targets.as_ref(), &primers);
+    let callable = count_callable_bases(&order, &reference, targets.as_ref());
     if callable == 0 {
-        bail!("no callable A/C/G/T reference bases after target and primer intervals");
+        bail!("no callable A/C/G/T reference bases inside the target intervals");
     }
     let mut summary = CallSummary {
         callable_reference_bases: callable,

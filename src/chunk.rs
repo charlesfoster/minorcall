@@ -45,7 +45,6 @@ pub(crate) fn process_chunk(
     let ChunkContext {
         chunk,
         targets,
-        primers,
         cfg,
         ..
     } = *ctx;
@@ -76,10 +75,7 @@ pub(crate) fn process_chunk(
         }
         snv.expire(pos);
         let ref_base = seq[pos as usize];
-        if !is_acgt(ref_base)
-            || targets.is_some_and(|x| !x.contains(id, pos))
-            || primers.contains(id, pos)
-        {
+        if !is_acgt(ref_base) || targets.is_some_and(|x| !x.contains(id, pos)) {
             continue;
         }
         snv.call_site(

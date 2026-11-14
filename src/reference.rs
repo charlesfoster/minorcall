@@ -90,11 +90,13 @@ impl Intervals {
         Ok(result)
     }
     pub(crate) fn contains(&self, contig: &str, pos: u64) -> bool {
-        let Some(intervals) = self.0.get(contig) else {
-            return false;
-        };
+        self.interval(contig, pos).is_some()
+    }
+    /// The (merged) interval that holds `pos`.
+    pub(crate) fn interval(&self, contig: &str, pos: u64) -> Option<(u64, u64)> {
+        let intervals = self.0.get(contig)?;
         let i = intervals.partition_point(|&(start, _)| start <= pos);
-        i > 0 && pos < intervals[i - 1].1
+        (i > 0 && pos < intervals[i - 1].1).then(|| intervals[i - 1])
     }
 }
 

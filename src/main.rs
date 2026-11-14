@@ -293,7 +293,9 @@ struct CallArgs {
     /// BED of regions to call; other positions are not examined.
     #[arg(long, help_heading = "Targeting")]
     targets: Option<PathBuf>,
-    /// BED of primer-binding positions to mask.
+    /// BED of primer-binding positions. A read that starts or ends in a primer is the primer there,
+    /// and those bases are not used; reads running through from a neighbouring amplicon are. Indels
+    /// are not called at primer positions.
     #[arg(long, help_heading = "Targeting")]
     primers: Option<PathBuf>,
     /// BAM of a control prepared like the sample that cannot contain its variants (a

@@ -56,3 +56,24 @@ pub(crate) fn beside_junction(record: &Record, qpos: usize) -> bool {
             && qpos + JUNCTION_MARGIN + trail_soft >= record.seq_len()))
         && record.aux(b"SA").is_ok()
 }
+
+/// An alignment that starts or ends this close outside a primer still counts
+/// as starting or ending in it (ragged ends, a base of adapter).
+const PRIMER_SLACK: u64 = 5;
+
+/// Whether the bases of `record` inside the primer interval `primer` are the
+/// primer itself: the alignment starts or ends in the primer, so the read is a
+/// copy of that amplicon's end. A read that runs through the interval from
+/// outside (the neighbouring amplicon of a tiled scheme) is template there.
+pub(crate) fn from_primer(record: &Record, primer: (u64, u64)) -> bool {
+    let start = record.pos().max(0) as u64;
+    let aligned: u64 = record
+        .raw_cigar()
+        .iter()
+        .filter(|op| matches!(*op & 0xf, 0 | 2 | 3 | 7 | 8))
+        .map(|op| u64::from(op >> 4))
+        .sum();
+    let end = start + aligned;
+    (start + PRIMER_SLACK >= primer.0 && start < primer.1)
+        || (end <= primer.1 + PRIMER_SLACK && end > primer.0)
+}

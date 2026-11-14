@@ -386,11 +386,15 @@ impl SnvCaller {
         let pos = pileup.pos() as u64;
         self.sites.begin();
         self.spanning_del.clear();
+        let primer = ctx.primers.interval(id, pos);
+        let from_primer = |rec: &Record| primer.is_some_and(|p| bam_io::from_primer(rec, p));
         for aln in pileup.alignments() {
             let Some(qpos) = aln.qpos() else {
                 if aln.is_del() {
                     let rec = aln.record();
-                    if !bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
+                    if !bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates)
+                        && !from_primer(&rec)
+                    {
                         self.spanning_del
                             .push(molecule_key(&mut self.del_scratch, &rec));
                     }
@@ -430,6 +434,11 @@ impl SnvCaller {
             }
             if bq < cfg.min_baseq {
                 summary.low_base_qualities += 1;
+                summary.skipped_quality_observations += 1;
+                continue;
+            }
+            if from_primer(&rec) {
+                summary.primer_bases += 1;
                 summary.skipped_quality_observations += 1;
                 continue;
             }

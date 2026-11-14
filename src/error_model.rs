@@ -203,12 +203,10 @@ fn scan_chunk(
             continue;
         }
         let ref_base = chunk.seq[pos as usize];
-        if !is_acgt(ref_base)
-            || targets.is_some_and(|t| !t.contains(chunk.id, pos))
-            || primers.contains(chunk.id, pos)
-        {
+        if !is_acgt(ref_base) || targets.is_some_and(|t| !t.contains(chunk.id, pos)) {
             continue;
         }
+        let primer = primers.interval(chunk.id, pos);
         observed.clear();
         let mut per_base = [0usize; 4];
         for aln in pileup.alignments() {
@@ -225,7 +223,9 @@ fn scan_chunk(
             if !is_acgt(base) || bq == 255 || bq < cfg.min_baseq {
                 continue;
             }
-            if cfg.reads == ReadKind::Long && bam_io::beside_junction(&rec, qpos) {
+            if primer.is_some_and(|p| bam_io::from_primer(&rec, p))
+                || (cfg.reads == ReadKind::Long && bam_io::beside_junction(&rec, qpos))
+            {
                 continue;
             }
             let reverse = rec.is_reverse();

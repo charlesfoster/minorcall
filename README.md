@@ -35,7 +35,7 @@ A bioconda recipe is in `packaging/bioconda/` for when a release is tagged.
 | Group | Options |
 |---|---|
 | Input and output | `-r/--reference`, `-b/--bam`, `-o/--output` (format from the extension, or `--output-format vcf\|vcf-gz\|bcf`), `--audit`, `-s/--sample`, `--platform auto\|illumina\|ont` (default: told from the alignments) |
-| Targeting | `--targets` (BED of regions to call), `--primers` (BED of primer positions to mask); both zero-based half-open, and primers are masked, not inferred |
+| Targeting | `--targets` (BED of regions to call), `--primers` (BED of primer positions); both zero-based half-open. In a primer, the bases of reads that start or end there are the primer and are not used, while reads that run through from a neighbouring amplicon are; indels are not called at primer positions. Primers are not inferred |
 | Read and call filters | `--min-mapq` 20, `--min-baseq` 10 (20 for Nanopore reads), `--min-depth` 10, `--min-alt-count` 2, `--alpha` 0.05 (family-wise), `--include-duplicates` |
 | Calling goals | `--min-af`, `--min-af-indel`, `--profile surveillance\|within-host\|ultra-low` |
 | Indels | on by default for short reads; `--no-indels` for substitutions only, `--max-indel-len` 50. Not called from Nanopore reads |
@@ -75,7 +75,7 @@ minorcall calls substitutions from Nanopore alignments (for example `minimap2 -a
 - in a split read (one with a supplementary alignment: a chimera, or amplicons chained end to end) the 30 aligned bases beside the join are not used. They are the ends of the joined molecules (primer, adapter, the start of the next one) and appear as clusters of recurring minor alleles. A read that is only clipped, such as one whose primer was soft-clipped, loses nothing;
 - the default `--min-baseq` is 20, and indels are not called.
 
-Nanopore errors recur at particular sites, mostly on one strand and mostly as transitions, and the model's site-to-site variation is several times larger than on Illumina data. The report's detection limit includes it. Expect a single sample to support calls down to about 2 to 5% at 500 to 1,000x, not the fractions of a percent that Illumina depth allows, and use `--control` where you can: a control from the same run removes what the library and the run share. Primer sequence is not template: clip primers before calling (or mask them with `--primers`), as for Illumina amplicons. Results on spike-in mixtures are in [docs/validation.md](docs/validation.md#oxford-nanopore-spike-in-mixtures).
+Nanopore errors recur at particular sites, mostly on one strand and mostly as transitions, and the model's site-to-site variation is several times larger than on Illumina data. The report's detection limit includes it. Expect a single sample to support calls down to about 2 to 5% at 500 to 1,000x, not the fractions of a percent that Illumina depth allows, and use `--control` where you can: a control from the same run removes what the library and the run share. Primer sequence is not template: clip primers before calling or give them with `--primers`, as for Illumina amplicons. Results on spike-in mixtures are in [docs/validation.md](docs/validation.md#oxford-nanopore-spike-in-mixtures).
 
 ## Allele-fraction goals and the single-sample limit
 
