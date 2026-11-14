@@ -1,0 +1,10 @@
+target/
+benchmarks/
+# .git stays: build.rs reads the commit from it
+**/__pycache__/
+*.bam
+*.bai
+*.cram
+*.sam
+*.vcf
+*.vcf.gz

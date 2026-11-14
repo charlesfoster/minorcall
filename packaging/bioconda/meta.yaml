@@ -1,0 +1,45 @@
+{% set name = "minorcall" %}
+{% set version = "0.2.0" %}  # TODO: set to the released version (the tag is v{{ version }})
+
+package:
+  name: {{ name }}
+  version: {{ version }}
+
+source:
+  # TODO: replace OWNER/minorcall with the GitHub repository and the sha256 with that of the tag tarball
+  url: https://github.com/OWNER/minorcall/archive/refs/tags/v{{ version }}.tar.gz
+  sha256: 0000000000000000000000000000000000000000000000000000000000000000
+
+build:
+  number: 0
+  run_exports:
+    - {{ pin_subpackage(name, max_pin="x.x") }}
+
+requirements:
+  build:
+    - {{ compiler('c') }}
+    - {{ compiler('rust') }}
+    - cargo-bundle-licenses
+    - make
+    - cmake
+    - pkg-config
+  # no host deps: htslib and zlib-ng are built from source and linked statically
+
+test:
+  commands:
+    - minorcall --version
+    - minorcall call --help
+
+about:
+  home: https://github.com/OWNER/minorcall
+  dev_url: https://github.com/OWNER/minorcall
+  license: MIT
+  license_family: MIT
+  license_file:
+    - LICENSE
+    - THIRDPARTY.yml
+  summary: Auditable single-sample low-frequency SNV and indel caller
+
+extra:
+  recipe-maintainers:
+    - TODO-github-username
