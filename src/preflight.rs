@@ -117,3 +117,112 @@ pub fn detect_read_kind(bam_path: &Path) -> Result<ReadKind> {
         ReadKind::Short
     })
 }
+
+/// Signs that the reads are amplicons, and of whether their primers were clipped.
+#[derive(Clone, Copy, Debug)]
+pub struct PrimerSigns {
+    /// Share of alignment ends that fall where at least one end in twenty of
+    /// their 2 kb window falls: amplicon ends pile up, shotgun ends do not.
+    pub piled: f64,
+    /// Share of those piled ends that carry a clip of primer length, as short
+    /// reads do once their primers have been soft-clipped. Long reads usually
+    /// carry a longer clip (adapter and barcode) whether or not the primer is
+    /// in it, so for them this says nothing.
+    pub clipped: f64,
+}
+
+impl PrimerSigns {
+    /// Amplicon ends that are not, mostly, clipped by a primer's length: the
+    /// primers may still be in the reads.
+    pub fn primers_in_reads(&self) -> bool {
+        self.piled >= 0.5 && self.clipped < 0.5
+    }
+}
+
+const SIGN_WINDOW: u64 = 2_000;
+const SIGN_WINDOWS: u64 = 4;
+const SIGN_CONTIGS: usize = 4;
+const SIGN_READS: usize = 3_000;
+const SIGN_MIN_READS: usize = 200;
+/// Ends within this many bases of each other are the same end.
+const SIGN_REACH: usize = 3;
+const SIGN_PILE_SHARE: f64 = 0.05;
+/// Clip lengths that a clipped primer leaves.
+const PRIMER_CLIP: std::ops::RangeInclusive<u32> = 15..=40;
+
+/// Look at alignment ends in a few windows of the longest contigs. `None` when
+/// too few reads were seen to say.
+pub fn primer_signs(bam_path: &Path) -> Result<Option<PrimerSigns>> {
+    let mut reader = bam::IndexedReader::from_path(bam_path)?;
+    let mut contigs: Vec<(u32, u64)> = (0..reader.header().target_count())
+        .map(|tid| (tid, reader.header().target_len(tid).unwrap_or(0)))
+        .collect();
+    contigs.sort_by_key(|&(_, len)| std::cmp::Reverse(len));
+    contigs.truncate(SIGN_CONTIGS);
+    let (mut ends, mut piled, mut clipped) = (0usize, 0usize, 0usize);
+    let mut record = bam::Record::new();
+    for (tid, len) in contigs {
+        let windows = (len / SIGN_WINDOW).clamp(1, SIGN_WINDOWS);
+        for w in 0..windows {
+            let lo = (len / windows) * w;
+            let hi = (lo + SIGN_WINDOW).min(len);
+            reader.fetch((tid, lo as i64, hi as i64))?;
+            // (position in the window, has a primer-length clip), for left and right ends.
+            let mut sides: [Vec<(usize, bool)>; 2] = [Vec::new(), Vec::new()];
+            let mut seen = 0;
+            while seen < SIGN_READS {
+                match reader.read(&mut record) {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => return Err(e.into()),
+                    None => break,
+                }
+                if record.is_unmapped() || record.is_secondary() || record.is_supplementary() {
+                    continue;
+                }
+                seen += 1;
+                let cigar = record.raw_cigar();
+                let clip = |op: Option<&u32>| {
+                    op.filter(|op| matches!(*op & 0xf, 4 | 5))
+                        .is_some_and(|op| PRIMER_CLIP.contains(&(op >> 4)))
+                };
+                let start = record.pos().max(0) as u64;
+                let aligned: u64 = cigar
+                    .iter()
+                    .filter(|op| matches!(*op & 0xf, 0 | 2 | 3 | 7 | 8))
+                    .map(|op| u64::from(op >> 4))
+                    .sum();
+                let end = start + aligned;
+                if (lo..hi).contains(&start) {
+                    sides[0].push(((start - lo) as usize, clip(cigar.first())));
+                }
+                if end > lo && end <= hi {
+                    sides[1].push(((end - 1 - lo) as usize, clip(cigar.last())));
+                }
+            }
+            for side in &sides {
+                if side.len() < SIGN_MIN_READS {
+                    continue;
+                }
+                let mut at = vec![0usize; (hi - lo) as usize];
+                for &(p, _) in side {
+                    at[p] += 1;
+                }
+                let need = SIGN_PILE_SHARE * side.len() as f64;
+                for &(p, has_clip) in side {
+                    let near: usize = at[p.saturating_sub(SIGN_REACH)..(p + SIGN_REACH + 1).min(at.len())]
+                        .iter()
+                        .sum();
+                    ends += 1;
+                    if near as f64 >= need {
+                        piled += 1;
+                        clipped += has_clip as usize;
+                    }
+                }
+            }
+        }
+    }
+    Ok((ends >= SIGN_MIN_READS).then(|| PrimerSigns {
+        piled: piled as f64 / ends as f64,
+        clipped: clipped as f64 / piled.max(1) as f64,
+    }))
+}

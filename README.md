@@ -35,7 +35,7 @@ A bioconda recipe is in `packaging/bioconda/` for when a release is tagged.
 | Group | Options |
 |---|---|
 | Input and output | `-r/--reference`, `-b/--bam`, `-o/--output` (format from the extension, or `--output-format vcf\|vcf-gz\|bcf`), `--audit`, `-s/--sample`, `--platform auto\|illumina\|ont` (default: told from the alignments) |
-| Targeting | `--targets` (BED of regions to call), `--primers` (BED of primer positions); both zero-based half-open. In a primer, the bases of reads that start or end there are the primer and are not used, while reads that run through from a neighbouring amplicon are; indels are not called at primer positions. Primers are not inferred |
+| Targeting | `--targets` (BED of regions to call), `--primers` (BED of primer positions); both zero-based half-open. In a primer, the bases of reads that start or end there are the primer and are not used, while reads that run through from a neighbouring amplicon are; indels are not called at primer positions. Primers are not inferred, but when the reads look like amplicons (most alignment ends pile up at a few positions) and no `--primers` is given, the report says so |
 | Read and call filters | `--min-mapq` 20, `--min-baseq` 10 (20 for Nanopore reads), `--min-depth` 10, `--min-alt-count` 2, `--alpha` 0.05 (family-wise), `--include-duplicates` |
 | Calling goals | `--min-af`, `--min-af-indel`, `--profile surveillance\|within-host\|ultra-low` |
 | Indels | on by default for short reads; `--no-indels` for substitutions only, `--max-indel-len` 50. Not called from Nanopore reads |

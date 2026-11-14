@@ -551,6 +551,12 @@ fn run_call(args: CallArgs) -> Result<()> {
         PlatformArg::Illumina => ReadKind::Short,
         PlatformArg::Ont => ReadKind::Long,
     };
+    // Only a courtesy warning: a BAM it cannot sample is not an error here.
+    let primer_signs = if args.primers.is_none() {
+        minorcall::preflight::primer_signs(&bam).ok().flatten()
+    } else {
+        None
+    };
     let cfg = CallerConfig {
         reads,
         controls: args.control.clone(),
@@ -671,6 +677,7 @@ fn run_call(args: CallArgs) -> Result<()> {
             "output": output,
             "targets": args.targets,
             "primers": args.primers,
+            "alignment_ends": primer_signs.map(|s| serde_json::json!({"piled": s.piled, "primer_length_clip": s.clipped})),
             "controls": args.control,
             "sample": args.sample,
             "settings": {
@@ -705,6 +712,9 @@ fn run_call(args: CallArgs) -> Result<()> {
                     summary: &summary,
                     long_reads: cfg.reads == ReadKind::Long,
                     indels_unavailable: cfg.reads == ReadKind::Long && !args.no_indels,
+                    primers_in_reads: primer_signs
+                        .filter(|s| s.primers_in_reads())
+                        .map(|s| s.piled),
                     call_indels: cfg.call_indels,
                     emit_filtered: cfg.emit_filtered,
                     max_indel_len: cfg.max_indel_len,

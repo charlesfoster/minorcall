@@ -185,6 +185,9 @@ pub struct Report<'a> {
     pub long_reads: bool,
     /// Indels were asked for but are not called from these reads.
     pub indels_unavailable: bool,
+    /// Without `--primers`: the share of alignment ends that pile up, when the
+    /// reads look like amplicons and do not plainly have clipped primers.
+    pub primers_in_reads: Option<f64>,
     pub call_indels: bool,
     pub emit_filtered: bool,
     pub max_indel_len: usize,
@@ -383,6 +386,20 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
     let mut note = |glyph: String, headline: String, detail: Vec<String>| {
         notices.push((format!("{glyph} {headline}"), detail));
     };
+    if let Some(share) = report.primers_in_reads {
+        note(
+            style.info(),
+            format!(
+                "These look like amplicons: {:.0}% of alignment ends pile up at a few positions",
+                100.0 * share
+            ),
+            vec![
+                "If the primers have not been clipped, their sequence can show as recurring minor variants at".to_owned(),
+                "primer sites: give the scheme with --primers, or clip first (samtools ampliconclip).".to_owned(),
+                "Whether they were clipped cannot be told from these reads; ignore this if they were.".to_owned(),
+            ],
+        );
+    }
     if report.long_reads {
         let mut detail = vec![
             "Bases beside the join of a split read are not used, and no alignment-quality".to_owned(),
@@ -687,6 +704,7 @@ mod tests {
             summary,
             long_reads: false,
             indels_unavailable: false,
+            primers_in_reads: None,
             call_indels: true,
             emit_filtered: false,
             max_indel_len: 50,
