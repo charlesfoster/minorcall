@@ -602,8 +602,17 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             && sens.min_alt_count_limit > 1.2 * sens.error_test_limit;
         let limiting =
             sens.effective_limit > 0.05 || sens.detectable_5pct < 0.8 || user_filter_binds;
-        let mut detail = vec![format!(
-            "At the median depth the error test needs {} alternate molecules ({}); --min-alt-count {} needs {}{}.",
+        let sampled = sens.site_limit_median > 0.0;
+        let mut detail = Vec::new();
+        if sampled {
+            detail.push(format!(
+                "At a sampled site, with its own expected errors and the sample's site-to-site variation, a true allele of {} has an 80% chance of enough alternate molecules to PASS (the median over sampled sites and alleles); at the harder tenth of them it needs {}.",
+                pct(sens.site_limit_median),
+                pct(sens.site_limit_p90)
+            ));
+        }
+        detail.push(format!(
+            "At the sample's mean error rate and the median depth the error test needs {} alternate molecules ({}); --min-alt-count {} needs {}{}.",
             sens.error_test_molecules,
             pct(sens.error_test_limit),
             sens.min_alt_count,
@@ -613,7 +622,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             } else {
                 String::new()
             }
-        )];
+        ));
         if user_filter_binds {
             detail.push(format!(
                 "--min-alt-count {} raises the limit above what the error test alone would allow ({}).",
@@ -622,8 +631,9 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             ));
         }
         detail.push(format!(
-            "At {} of callable bases a true 1% allele has at least an 80% chance of enough alternate molecules to PASS; for a 5% allele, {}.",
+            "At {} of callable bases a true 1% allele has at least an 80% chance of enough alternate molecules to PASS; for a 2% allele, {}; for a 5% allele, {}.",
             share(sens.detectable_1pct),
+            share(sens.detectable_2pct),
             share(sens.detectable_5pct)
         ));
         if sens.below_min_depth >= 0.005 {
@@ -639,9 +649,14 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
         );
         notices.push((
             format!(
-                "{} SNV detection limit about {} at the median depth of {}x (set by the {})",
+                "{} SNV detection limit about {}{} at the median depth of {}x (set by the {})",
                 if limiting { style.warn() } else { style.info() },
                 pct(sens.effective_limit),
+                if sampled {
+                    format!(" at a typical site, {} at the harder tenth", pct(sens.site_limit_p90.max(sens.effective_limit)))
+                } else {
+                    String::new()
+                },
                 thousands(u64::from(sens.median_depth)),
                 sens.binding
             ),

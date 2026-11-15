@@ -430,6 +430,7 @@ pub fn call_to_vcf_with_progress(
                 .snv_context_model
                 .as_ref()
                 .map_or(0.0, |m| m.dispersion),
+            site_limits: &summary.site_limits,
         });
     }
     Ok(summary)

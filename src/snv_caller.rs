@@ -7,6 +7,7 @@ use crate::config::ReadKind;
 use crate::error_model::{ErrorModel, SiteContext};
 use crate::read_identity::{molecule_key, read_key, KeyMap, SiteMolecules};
 use crate::reference::{base_index, is_acgt};
+use crate::sensitivity;
 use crate::site_test::{
     self, artifact_info, candidate_test, filter_fields, lperr_from_ln, statistical_filters,
     tally_artifact_filters,
@@ -361,6 +362,9 @@ impl SnvCaller {
             ref_rv: ref_count - ref_fw,
             site: &site,
         };
+        if depth >= ctx.cfg.min_depth && pos % sensitivity::LIMIT_SAMPLE_STRIDE == 0 {
+            self.sample_limits(ctx, model, &counts, summary);
+        }
         // Each ALT gets its own biallelic record so a low-support noise
         // allele cannot filter a valid allele at the same position.
         // OD keeps total DP explicit when other alleles are present.
@@ -373,6 +377,41 @@ impl SnvCaller {
             }
         }
         Ok(())
+    }
+
+    /// How few alternate molecules would pass the error test at this site for each of the three
+    /// other bases, with this site's own expected errors and the sample's site-to-site variation,
+    /// as the smallest allele fraction with enough power: a sample of what the report's detection
+    /// limit is made from.
+    fn sample_limits(
+        &mut self,
+        ctx: &ChunkContext,
+        model: &ErrorModel,
+        s: &SiteCounts,
+        summary: &mut CallSummary,
+    ) {
+        let cfg = ctx.cfg;
+        let threshold = cfg.alpha / ctx.ntests as f64;
+        for alt in [b'A', b'C', b'G', b'T']
+            .into_iter()
+            .filter(|&a| a != s.ref_base)
+        {
+            let scaled =
+                model.probabilities(s.site, &self.observations, base_index(alt), &mut self.probs);
+            let total: f64 = self.probs.iter().sum();
+            let phi = if total > 0.0 {
+                model.dispersion() * (scaled / total).powi(2)
+            } else {
+                0.0
+            };
+            let needed = sensitivity::molecules_needed(total, threshold, phi)
+                .max(cfg.min_alt_count as u32);
+            let fraction = sensitivity::detectable_fraction(s.depth as u32, needed);
+            *summary
+                .site_limits
+                .entry(sensitivity::limit_bin(fraction))
+                .or_default() += 1;
+        }
     }
 
     /// Fill `observations` with one entry per molecule at the pileup column, and

@@ -34,6 +34,14 @@ pub struct Sensitivity {
     /// enough alternate molecules to pass the error test and the filters.
     pub detectable_1pct: f64,
     pub detectable_5pct: f64,
+    /// As `detectable_1pct`, for a 2% allele.
+    pub detectable_2pct: f64,
+    /// The smallest allele fraction with an 80% chance of enough alternate molecules at a sampled
+    /// site, each with its own expected error rate and the sample's site-to-site variation: the
+    /// median over the sampled sites and alleles, and the 90th percentile (the harder tenth).
+    /// Both 0 when no site was sampled.
+    pub site_limit_median: f64,
+    pub site_limit_p90: f64,
 }
 
 pub struct Inputs<'a> {
@@ -48,12 +56,63 @@ pub struct Inputs<'a> {
     pub min_af: f64,
     /// Site-to-site variance of the error rate (0 = none).
     pub dispersion: f64,
+    /// Sampled sites and alleles by [`limit_bin`] of their smallest detectable fraction.
+    pub site_limits: &'a BTreeMap<i32, u64>,
+}
+
+/// Every how many positions the limit is worked out for the three possible alternate bases.
+pub(crate) const LIMIT_SAMPLE_STRIDE: u64 = 8;
+const LIMIT_BIN_WIDTH: f64 = 1.05;
+
+/// Log bin of an allele fraction, 5% wide.
+pub(crate) fn limit_bin(fraction: f64) -> i32 {
+    (fraction.max(1e-9).ln() / LIMIT_BIN_WIDTH.ln()).round() as i32
+}
+
+fn bin_fraction(bin: i32) -> f64 {
+    LIMIT_BIN_WIDTH.powi(bin)
+}
+
+/// The smallest allele fraction a true allele can have to be seen on at least `needed` of `depth`
+/// molecules with probability [`POWER`].
+pub(crate) fn detectable_fraction(depth: u32, needed: u32) -> f64 {
+    if needed > depth {
+        return 1.0;
+    }
+    if needed > 200 {
+        // The normal approximation of the binomial is close here.
+        let k = f64::from(needed);
+        return ((k + 0.84 * k.sqrt()) / f64::from(depth)).min(1.0);
+    }
+    let (mut low, mut high) = (0.0f64, 1.0f64 - 1e-9);
+    for _ in 0..24 {
+        let mid = 0.5 * (low + high);
+        if chance_of_at_least(depth, mid, needed) >= POWER {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    high
+}
+
+/// The fraction below which `quantile` of the sampled sites and alleles lie.
+fn limit_quantile(limits: &BTreeMap<i32, u64>, quantile: f64) -> f64 {
+    let total: u64 = limits.values().sum();
+    let mut seen = 0u64;
+    for (&bin, &n) in limits {
+        seen += n;
+        if seen as f64 >= quantile * total as f64 {
+            return bin_fraction(bin);
+        }
+    }
+    0.0
 }
 
 /// Fewest alternate molecules whose upper-tail probability under `lambda` expected errors is
 /// below `threshold`.
 /// Chance that a variant present in fraction `p` of `n` molecules is seen on at least `k` of them.
-fn chance_of_at_least(n: u32, p: f64, k: u32) -> f64 {
+pub(crate) fn chance_of_at_least(n: u32, p: f64, k: u32) -> f64 {
     if k == 0 {
         return 1.0;
     }
@@ -177,17 +236,49 @@ pub fn assess(input: &Inputs<'_>) -> Option<Sensitivity> {
         .filter(|(&depth, _)| depth as usize >= input.min_depth)
         .map(|(_, &n)| n)
         .sum();
+    let sampled: u64 = input.site_limits.values().sum();
+    let covered_share = (at_min_depth as f64 / input.callable_bases as f64).min(1.0);
+    // Share of callable bases where a true allele of this fraction can pass: the share of sampled
+    // sites and alleles that allow it, of the bases deep enough to be called.
+    let site_share = |fraction: f64| -> f64 {
+        if sampled == 0 {
+            return can_pass(fraction);
+        }
+        if fraction < input.min_af {
+            return 0.0;
+        }
+        let ok: u64 = input
+            .site_limits
+            .iter()
+            .filter(|(&bin, _)| bin_fraction(bin) <= fraction * 1.025)
+            .map(|(_, &n)| n)
+            .sum();
+        ok as f64 / sampled as f64 * covered_share
+    };
+    let (site_limit_median, site_limit_p90) = if sampled > 0 {
+        (
+            limit_quantile(input.site_limits, 0.5),
+            limit_quantile(input.site_limits, 0.9),
+        )
+    } else {
+        (0.0, 0.0)
+    };
     let k = needed(median_depth);
     let depth = f64::from(median_depth.max(1));
     let error_test_limit = f64::from(k) / depth;
     let min_alt_count_limit = f64::from(min_alt) / depth;
-    let count_limit = error_test_limit.max(min_alt_count_limit);
-    let (effective_limit, binding) = if input.min_af > count_limit {
+    // With sampled sites the error-test part is their median; without, the mean-rate figure.
+    let error_part = if sampled > 0 {
+        site_limit_median
+    } else {
+        error_test_limit
+    };
+    let (effective_limit, binding) = if input.min_af > error_part.max(min_alt_count_limit) {
         (input.min_af, "--min-af")
-    } else if min_alt_count_limit > error_test_limit {
+    } else if min_alt_count_limit > error_part {
         (min_alt_count_limit, "--min-alt-count")
     } else {
-        (error_test_limit, "error test")
+        (error_part, "error test")
     };
     Some(Sensitivity {
         median_depth,
@@ -201,8 +292,11 @@ pub fn assess(input: &Inputs<'_>) -> Option<Sensitivity> {
         min_alt_count_limit,
         effective_limit,
         binding,
-        detectable_1pct: can_pass(0.01),
-        detectable_5pct: can_pass(0.05),
+        detectable_1pct: site_share(0.01),
+        detectable_5pct: site_share(0.05),
+        detectable_2pct: site_share(0.02),
+        site_limit_median,
+        site_limit_p90,
     })
 }
 
@@ -236,6 +330,7 @@ mod tests {
             min_alt_count: 10,
             min_af: 0.0,
             dispersion: 0.0,
+            site_limits: &BTreeMap::new(),
         };
         let s = assess(&input).unwrap();
         assert_eq!(s.binding, "--min-alt-count");

@@ -14,6 +14,9 @@ pub struct CallSummary {
     /// Sites by usable molecule depth, for the sensitivity estimate (not written to the audit).
     #[serde(skip)]
     pub depth_counts: BTreeMap<u32, u64>,
+    /// Sampled sites and alternate bases by the smallest allele fraction that has enough power
+    /// to pass the error test there, in log bins (see `sensitivity::limit_bin`).
+    pub site_limits: BTreeMap<i32, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sensitivity: Option<crate::sensitivity::Sensitivity>,
     pub candidate_alleles: u64,
@@ -80,6 +83,9 @@ impl CallSummary {
         self.callable_reference_bases += other.callable_reference_bases;
         self.tested_reference_bases += other.tested_reference_bases;
         self.visited_sites += other.visited_sites;
+        for (&bin, &n) in &other.site_limits {
+            *self.site_limits.entry(bin).or_default() += n;
+        }
         for (&depth, &n) in &other.depth_counts {
             *self.depth_counts.entry(depth).or_default() += n;
         }

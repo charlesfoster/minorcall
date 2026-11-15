@@ -593,6 +593,11 @@ impl ContextModel {
 pub(crate) struct ErrorModel(ContextModel);
 
 impl ErrorModel {
+    /// Gamma variance of the site-varying part of the error rate.
+    pub(crate) fn dispersion(&self) -> f64 {
+        self.0.dispersion
+    }
+
     pub(crate) fn site(&self, seq: &[u8], tid: u32, pos: u64) -> SiteContext {
         SiteContext::new(seq, tid, pos)
     }
