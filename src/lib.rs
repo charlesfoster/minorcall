@@ -345,9 +345,6 @@ pub fn call_to_vcf_with_progress(
         callable_reference_bases: callable,
         ..Default::default()
     };
-    let ntests = callable
-        .checked_mul(3)
-        .ok_or_else(|| anyhow!("too many tests"))?;
     let bam = bam::IndexedReader::from_path(bam_path)
         .with_context(|| format!("opening indexed BAM {}", bam_path.display()))?;
     let header = checked_bam_header(&bam, &reference)?;
@@ -359,7 +356,6 @@ pub fn call_to_vcf_with_progress(
     }
     let stdout = output_path == Path::new("-");
     let (mut out, temporary_bcf) = open_output(output_path, cfg)?;
-    write_header(&mut out, &order, &reference, ntests, sample, cfg)?;
     let chunks = plan_chunks(&order, &reference, &header, cfg);
     if let Some(report) = progress {
         report(ProgressEvent::stage(Stage::CalibratingBaseQualities));
@@ -373,7 +369,15 @@ pub fn call_to_vcf_with_progress(
     if let Some(report) = progress {
         report(ProgressEvent::stage(Stage::LearningIndelErrors));
     }
-    let indel_model = indel_model::train(bam_path, &chunks, cfg)?;
+    let indel_model = indel_model::train(bam_path, &chunks, targets.as_ref(), cfg)?;
+    // Only the bases deep enough to be called are tested, so only they are corrected for: a panel
+    // that covers a tenth of the genome has a tenth of the tests.
+    summary.tested_reference_bases = indel_model.tested_bases.clamp(1, callable);
+    let ntests = summary
+        .tested_reference_bases
+        .checked_mul(3)
+        .ok_or_else(|| anyhow!("too many tests"))?;
+    write_header(&mut out, &order, &reference, ntests, sample, cfg)?;
     if cfg.call_indels {
         summary.indel_model = Some(indel_model.summary.clone());
     }

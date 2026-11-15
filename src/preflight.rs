@@ -94,17 +94,21 @@ mod tests {
 /// Primary alignments looked at to tell the kind of reads.
 const READ_KIND_SAMPLE: usize = 20_000;
 
-/// Long reads when the reads are unpaired and most alignments carry an insertion
-/// or deletion. A short accurate read rarely has one (up to four in ten for a
-/// strain far from the reference); a nanopore read nearly always does, and that
-/// (not its length) is what breaks the short-read alignment-quality model. A
-/// short amplicon of the newer, more accurate nanopore chemistry may carry an
-/// indel in under half of its reads, so unpaired reads aligned with a nanopore
-/// preset of minimap2 (`map-ont`, `lr:hq`, named in the BAM header) are long too.
+/// Long reads when the reads are unpaired and carry indel errors at the rate of nanopore reads:
+/// at least [`LONG_READ_INDELS_PER_BASE`] insertions and deletions per aligned base, where
+/// short accurate reads have a tenth or less of it (0.1 to 0.3 per kb in the data tried, a
+/// strain far from the reference included) and nanopore reads at least eight per kb. The rate,
+/// unlike the share of reads with an indel, does not depend on how long the reads are, and it is
+/// the indel errors that break the short-read alignment-quality model. Errors are spread over the
+/// reference while real indels recur at the same few positions, so the rate counts only when the
+/// [`RECURRING_POSITIONS`] most frequent indel positions hold under half of the indels. Unpaired
+/// reads aligned with a nanopore preset of minimap2 (`map-ont`, `lr:hq`, named in the BAM header)
+/// are long too.
 pub fn detect_read_kind(bam_path: &Path) -> Result<ReadKind> {
     let mut reader = bam::Reader::from_path(bam_path)?;
     let nanopore_preset = aligned_with_nanopore_preset(&bam::Header::from_template(reader.header()));
-    let (mut seen, mut with_indel) = (0usize, 0usize);
+    let (mut seen, mut indels, mut aligned) = (0usize, 0usize, 0usize);
+    let mut at_position: std::collections::HashMap<(i32, i64, bool), usize> = Default::default();
     let mut record = bam::Record::new();
     while seen < READ_KIND_SAMPLE {
         match reader.read(&mut record) {
@@ -119,17 +123,45 @@ pub fn detect_read_kind(bam_path: &Path) -> Result<ReadKind> {
             return Ok(ReadKind::Short);
         }
         seen += 1;
-        with_indel += record
-            .raw_cigar()
-            .iter()
-            .any(|op| matches!(op & 0xf, 1 | 2)) as usize;
+        let mut position = record.pos();
+        for op in record.raw_cigar() {
+            let length = (op >> 4) as usize;
+            match op & 0xf {
+                1 => {
+                    indels += 1;
+                    *at_position.entry((record.tid(), position, false)).or_default() += 1;
+                }
+                2 => {
+                    indels += 1;
+                    aligned += length;
+                    *at_position.entry((record.tid(), position, true)).or_default() += 1;
+                    position += length as i64;
+                }
+                0 | 7 | 8 => {
+                    aligned += length;
+                    position += length as i64;
+                }
+                3 => position += length as i64,
+                _ => {}
+            }
+        }
     }
-    Ok(if seen > 0 && (with_indel * 2 > seen || nanopore_preset) {
+    let rate = indels as f64 / aligned.max(1) as f64;
+    let mut counts: Vec<usize> = at_position.into_values().collect();
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    let recurring: usize = counts.iter().take(RECURRING_POSITIONS).sum();
+    let spread = recurring * 2 < indels;
+    Ok(if seen > 0 && ((rate >= LONG_READ_INDELS_PER_BASE && spread) || nanopore_preset) {
         ReadKind::Long
     } else {
         ReadKind::Short
     })
 }
+
+/// Insertions plus deletions per aligned base from which unpaired reads are taken as long reads.
+const LONG_READ_INDELS_PER_BASE: f64 = 0.002;
+/// How many of the most frequent indel positions are counted as recurring real indels.
+const RECURRING_POSITIONS: usize = 20;
 
 /// Whether a `@PG` line of the header gives a nanopore preset of minimap2 on its command line.
 fn aligned_with_nanopore_preset(header: &bam::Header) -> bool {

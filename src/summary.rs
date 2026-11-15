@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct CallSummary {
     pub callable_reference_bases: u64,
+    /// Callable bases with at least `--min-depth` reads; the family the tests are corrected over.
+    pub tested_reference_bases: u64,
     pub visited_sites: u64,
     /// Sites by usable molecule depth, for the sensitivity estimate (not written to the audit).
     #[serde(skip)]
@@ -76,6 +78,7 @@ impl CallSummary {
 
     pub(crate) fn absorb(&mut self, other: &Self) {
         self.callable_reference_bases += other.callable_reference_bases;
+        self.tested_reference_bases += other.tested_reference_bases;
         self.visited_sites += other.visited_sites;
         for (&depth, &n) in &other.depth_counts {
             *self.depth_counts.entry(depth).or_default() += n;

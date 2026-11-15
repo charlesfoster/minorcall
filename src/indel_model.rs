@@ -17,7 +17,7 @@ use crate::chunk::Chunk;
 use crate::config::{CallerConfig, ReadKind};
 use crate::error_model::{estimate_dispersion_censored, fold_of, Censoring, FOLDS};
 use crate::indel::{cigar_events, left_aligned, Event};
-use crate::reference::{base_index, is_acgt};
+use crate::reference::{base_index, is_acgt, Intervals};
 use anyhow::{Context, Result};
 use rust_htslib::{bam, bam::Read};
 use serde::Serialize;
@@ -324,6 +324,8 @@ pub(crate) struct IndelModel {
     /// Sorted, merged stretches of each contig beside an indel of some frequency.
     beside: Vec<Vec<(u32, u32)>>,
     pub(crate) summary: IndelModelSummary,
+    /// Callable reference bases with at least `--min-depth` reads: the sites that are tested.
+    pub(crate) tested_bases: u64,
 }
 
 impl IndelModel {
@@ -572,7 +574,12 @@ fn kind_summary(counts: &[Counts; CELLS], upper: &[f64; CELLS]) -> KindSummary {
 const LONG_MIN_FRACTION_SMALL: f64 = 0.02;
 const LONG_MIN_FRACTION_LARGE: f64 = 0.01;
 
-pub(crate) fn train(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Result<IndelModel> {
+pub(crate) fn train(
+    bam_path: &Path,
+    chunks: &[Chunk],
+    targets: Option<&Intervals>,
+    cfg: &CallerConfig,
+) -> Result<IndelModel> {
     let scans = scan_all(bam_path, chunks, cfg)?;
     let contigs = chunks.iter().map(|c| c.tid as usize + 1).max().unwrap_or(0);
     let mut depth: Vec<Vec<u32>> = vec![Vec::new(); contigs];
@@ -580,9 +587,22 @@ pub(crate) fn train(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Re
     let mut events: Vec<HashMap<Event, u32>> = vec![HashMap::new(); contigs];
     let mut sequences: Vec<&[u8]> = vec![&[]; contigs];
     let mut summary = IndelModelSummary::default();
+    let mut tested_bases = 0u64;
     for (chunk, scan) in chunks.iter().zip(scans) {
         let tid = chunk.tid as usize;
         sequences[tid] = chunk.seq;
+        // Bases deep enough to be called are the ones that are tested.
+        tested_bases += scan
+            .depth
+            .iter()
+            .enumerate()
+            .filter(|&(i, &n)| {
+                let pos = chunk.start as usize + i;
+                n as usize >= cfg.min_depth
+                    && chunk.seq.get(pos).is_some_and(|&b| is_acgt(b))
+                    && targets.is_none_or(|x| x.contains(chunk.id, pos as u64))
+            })
+            .count() as u64;
         for (i, (other, &n)) in scan.other.iter().zip(&scan.depth).enumerate() {
             for (base, &count) in other.iter().enumerate() {
                 let share = f64::from(count) / f64::from(n.max(1));
@@ -757,6 +777,7 @@ pub(crate) fn train(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Re
         common,
         beside,
         summary,
+        tested_bases,
     })
 }
 
