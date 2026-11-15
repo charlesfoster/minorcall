@@ -399,7 +399,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
                 "Nanopore reads".to_owned()
             },
             vec![
-                "Told from the alignments: unpaired, and most carry an indel. --platform illumina overrides.".to_owned(),
+                "Told from the alignments: unpaired, and most carry an indel or the BAM names a minimap2 nanopore preset. --platform illumina overrides.".to_owned(),
                 "Bases beside the join of a split read are not used, no alignment-quality model is applied,".to_owned(),
                 "and the default --min-baseq is 20.".to_owned(),
                 "Indels of one or two bases recur at the same sites at 5-20% (homopolymer slippage), too often to".to_owned(),

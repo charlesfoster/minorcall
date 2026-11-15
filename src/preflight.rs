@@ -97,9 +97,13 @@ const READ_KIND_SAMPLE: usize = 20_000;
 /// Long reads when the reads are unpaired and most alignments carry an insertion
 /// or deletion. A short accurate read rarely has one (up to four in ten for a
 /// strain far from the reference); a nanopore read nearly always does, and that
-/// (not its length) is what breaks the short-read alignment-quality model.
+/// (not its length) is what breaks the short-read alignment-quality model. A
+/// short amplicon of the newer, more accurate nanopore chemistry may carry an
+/// indel in under half of its reads, so unpaired reads aligned with a nanopore
+/// preset of minimap2 (`map-ont`, `lr:hq`, named in the BAM header) are long too.
 pub fn detect_read_kind(bam_path: &Path) -> Result<ReadKind> {
     let mut reader = bam::Reader::from_path(bam_path)?;
+    let nanopore_preset = aligned_with_nanopore_preset(&bam::Header::from_template(reader.header()));
     let (mut seen, mut with_indel) = (0usize, 0usize);
     let mut record = bam::Record::new();
     while seen < READ_KIND_SAMPLE {
@@ -120,10 +124,21 @@ pub fn detect_read_kind(bam_path: &Path) -> Result<ReadKind> {
             .iter()
             .any(|op| matches!(op & 0xf, 1 | 2)) as usize;
     }
-    Ok(if seen > 0 && with_indel * 2 > seen {
+    Ok(if seen > 0 && (with_indel * 2 > seen || nanopore_preset) {
         ReadKind::Long
     } else {
         ReadKind::Short
+    })
+}
+
+/// Whether a `@PG` line of the header gives a nanopore preset of minimap2 on its command line.
+fn aligned_with_nanopore_preset(header: &bam::Header) -> bool {
+    header.to_hashmap().get("PG").is_some_and(|programs| {
+        programs.iter().any(|program| {
+            program.get("CL").is_some_and(|command| {
+                command.contains("map-ont") || command.contains("lr:hq")
+            })
+        })
     })
 }
 
