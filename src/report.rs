@@ -183,8 +183,8 @@ pub struct Report<'a> {
     pub summary: &'a CallSummary,
     /// Long reads: the long-read error models were used.
     pub long_reads: bool,
-    /// Indels were asked for but are not called from these reads.
-    pub indels_unavailable: bool,
+    /// Long reads without a control: indels of one or two bases are held back (filtered).
+    pub small_indels_held: bool,
     /// Without `--primers`: the share of alignment ends that pile up, when the
     /// reads look like amplicons and do not plainly have clipped primers.
     pub primers_in_reads: Option<f64>,
@@ -393,8 +393,8 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
     if report.long_reads {
         note(
             style.info(),
-            if report.indels_unavailable {
-                "Nanopore reads: substitutions only, indels are not called".to_owned()
+            if report.small_indels_held {
+                "Nanopore reads: indels of one or two bases below 40% need --control to PASS".to_owned()
             } else {
                 "Nanopore reads".to_owned()
             },
@@ -402,6 +402,8 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
                 "Told from the alignments: unpaired, and most carry an indel. --platform illumina overrides.".to_owned(),
                 "Bases beside the join of a split read are not used, no alignment-quality model is applied,".to_owned(),
                 "and the default --min-baseq is 20.".to_owned(),
+                "Indels of one or two bases recur at the same sites at 5-20% (homopolymer slippage), too often to".to_owned(),
+                "call from one sample; below 40% without --control they are filtered SMALL_INDEL_NEEDS_CONTROL.".to_owned(),
             ],
         );
     }
@@ -726,7 +728,7 @@ mod tests {
         Report {
             summary,
             long_reads: false,
-            indels_unavailable: false,
+            small_indels_held: false,
             primers_in_reads: None,
             log: None,
             detail: true,

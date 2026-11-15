@@ -593,7 +593,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         exclude_duplicates: !args.include_duplicates,
         threads: args.threads,
         chunk_size: args.chunk_size,
-        call_indels: !args.no_indels && reads == ReadKind::Short,
+        call_indels: !args.no_indels,
         max_indel_len: args.max_indel_len,
         linkage_rescue: !args.disable_linkage_rescue,
         emit_filtered: args.no_default_filter,
@@ -731,7 +731,7 @@ fn run_call(args: CallArgs) -> Result<()> {
             &Report {
                 summary: &summary,
                 long_reads: cfg.reads == ReadKind::Long,
-                indels_unavailable: cfg.reads == ReadKind::Long && !args.no_indels,
+                small_indels_held: cfg.reads == ReadKind::Long && cfg.call_indels && cfg.controls.is_empty(),
                 primers_in_reads: primer_signs
                     .filter(|s| s.primers_in_reads())
                     .map(|s| s.piled),

@@ -1,7 +1,7 @@
 //! VCF header text.
 
 use crate::artifact;
-use crate::config::CallerConfig;
+use crate::config::{CallerConfig, ReadKind};
 use crate::reference::Reference;
 use anyhow::Result;
 use std::io::Write;
@@ -251,6 +251,12 @@ pub(crate) fn write_header(
     }
     for (id, description) in FILTERS {
         writeln!(out, "##FILTER=<ID={id},Description=\"{description}\">")?;
+    }
+    if cfg.reads == ReadKind::Long && cfg.call_indels {
+        if cfg.controls.is_empty() {
+            writeln!(out, "##FILTER=<ID=SMALL_INDEL_NEEDS_CONTROL,Description=\"Long reads: an indel of one or two bases below 40% recurs at the same sites and is not called without a control (--control)\">")?;
+        }
+        writeln!(out, "##FILTER=<ID=SHIFTED_ALLELE,Description=\"Long reads: an indel at a small fraction beside a dominant indel of the same kind, the same event placed a few bases apart\">")?;
     }
     writeln!(
         out,

@@ -14,7 +14,7 @@
 
 use crate::bam_io;
 use crate::chunk::Chunk;
-use crate::config::CallerConfig;
+use crate::config::{CallerConfig, ReadKind};
 use crate::error_model::{estimate_dispersion_censored, fold_of, Censoring, FOLDS};
 use crate::indel::{cigar_events, left_aligned, Event};
 use crate::reference::{base_index, is_acgt};
@@ -566,6 +566,12 @@ fn kind_summary(counts: &[Counts; CELLS], upper: &[f64; CELLS]) -> KindSummary {
 }
 
 /// Scan the BAM and fit the model. `chunks` must cover each contig in order.
+/// Long reads carry an indel error nearly everywhere, so a candidate must also be carried by a
+/// share of the reads at its site. Indels of 3 bases or more are rare as errors, and a lower share
+/// finds more of them; one or two bases are mostly noise and gain nothing from it.
+const LONG_MIN_FRACTION_SMALL: f64 = 0.02;
+const LONG_MIN_FRACTION_LARGE: f64 = 0.01;
+
 pub(crate) fn train(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Result<IndelModel> {
     let scans = scan_all(bam_path, chunks, cfg)?;
     let contigs = chunks.iter().map(|c| c.tid as usize + 1).max().unwrap_or(0);
@@ -599,6 +605,7 @@ pub(crate) fn train(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Re
     let mut folds = vec![[[Counts::default(); CELLS]; 2]; FOLDS];
     let mut groups: HashMap<(u8, u8, u8, u32, i16), u64> = HashMap::new();
     let min_raw = cfg.min_alt_count.clamp(1, 2) as u32;
+    let long_reads = cfg.reads == ReadKind::Long;
     let mut candidates: Vec<Vec<Candidate>> = Vec::with_capacity(contigs);
     let mut beside: Vec<Vec<(u32, u32)>> = Vec::with_capacity(contigs);
     for tid in 0..contigs {
@@ -614,7 +621,13 @@ pub(crate) fn train(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Re
             }
             // The largest single allele decides whether the site looks variant.
             site.push((2, 0, n));
-            if n >= min_raw {
+            let site_depth = depth.get(event.start).copied().unwrap_or(0).max(1);
+            let long_fraction = match (long_reads, event.bases().len()) {
+                (false, _) => 0.0,
+                (true, 1 | 2) => LONG_MIN_FRACTION_SMALL,
+                (true, _) => LONG_MIN_FRACTION_LARGE,
+            };
+            if n >= min_raw && f64::from(n) >= long_fraction * f64::from(site_depth) {
                 list.push(Candidate {
                     span_end: event.span_end(seq),
                     event: event.clone(),

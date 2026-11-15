@@ -66,6 +66,10 @@ const MAX_NEIGHBOURS: usize = 4;
 /// to pass, which cost a third of the true indels at 10% or more in the HCMV
 /// strain mixtures (docs/validation.md).
 pub(crate) const INDEL_WIDENING_MAX_AF: f64 = 0.10;
+/// Long reads: below this many supporting molecules, fewer than [`LONG_ONE_STRAND_MIN_MINOR`] on
+/// the less common strand is filtered `STRAND_BIAS`.
+const LONG_ONE_STRAND_MAX_COUNT: usize = 30;
+const LONG_ONE_STRAND_MIN_MINOR: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shows {
@@ -530,7 +534,16 @@ fn judge(
     let (p, ln_p) = error_model::widen_scored_tail(p, ln_p, count, total, total, phi);
     let lperr = lperr_from_ln(ln_p, p);
     let corrected = (p * ctx.indel_tests as f64).min(1.0);
-    let filters = statistical_filters(cfg, depth, count, method, corrected, strand_p, sor);
+    let mut filters = statistical_filters(cfg, depth, count, method, corrected, strand_p, sor);
+    // Long reads: a few molecules that nearly all lie on one strand are a systematic error of
+    // the pore, which the Fisher test cannot call at such counts.
+    if cfg.reads == crate::config::ReadKind::Long
+        && count < LONG_ONE_STRAND_MAX_COUNT
+        && forward.min(reverse) < LONG_ONE_STRAND_MIN_MINOR
+        && !filters.contains(&"STRAND_BIAS")
+    {
+        filters.push("STRAND_BIAS");
+    }
     let pos0 = locus.vcf.pos as u64 - 1;
     let artifact_info = artifact_info(summary, sor, &filters, || {
         let alt: Vec<_> = support.iter().map(|m| &m.evidence).collect();

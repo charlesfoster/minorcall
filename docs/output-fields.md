@@ -95,10 +95,12 @@ With `--genotype-min-af F` a `GT` field leads the column: `1` where the alternat
 | `LOW_ALT` | Alternate molecule count is below the configured minimum |
 | `LOW_AF` | Alternate molecule fraction is below the configured minimum allele fraction (--min-af) |
 | `ERROR_TEST` | Bonferroni-corrected sequencing-error test exceeds alpha |
-| `STRAND_BIAS` | Strand imbalance: two-sided Fisher p-value below strand alpha and, unless the strand test is fisher, SOR above sor_max |
+| `STRAND_BIAS` | Strand imbalance: two-sided Fisher p-value below strand alpha and, unless the strand test is fisher, SOR above sor_max. Long-read indels also: fewer than 30 alternate molecules with fewer than 2 on the less common strand |
 | `READ_END` | SNVs: the alternate bases lie nearer the read ends than the other molecules' bases at the site (ENDP at most 0.001 and ENDD below half of ENDB) |
 | `STAT_UNRESOLVED` | Conservative statistical bound cannot decide significance |
 | `IN_CONTROL` | With `--control`: a control sample also shows the allele and may carry it at a comparable fraction |
+| `SHIFTED_ALLELE` | Long reads: an indel at no more than a fifth of the reads of a dominant (at least 50%) indel of the same kind within 10 bases, the same event placed a few bases apart |
+| `SMALL_INDEL_NEEDS_CONTROL` | Long reads without `--control`: an indel of one or two bases below 40% allele fraction |
 
 `PASS` means no filter applied. A record can carry several filters; `AS_FILTER` repeats the decision for each alternate allele of the record.
 
