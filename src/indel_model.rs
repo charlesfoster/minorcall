@@ -326,6 +326,8 @@ pub(crate) struct IndelModel {
     pub(crate) summary: IndelModelSummary,
     /// Callable reference bases with at least `--min-depth` reads: the sites that are tested.
     pub(crate) tested_bases: u64,
+    /// Stretches inside covered sequence where the depth collapses.
+    pub(crate) dropouts: Vec<crate::coverage::Dropout>,
 }
 
 impl IndelModel {
@@ -620,6 +622,12 @@ pub(crate) fn train(
         }
     }
 
+    let mut names: Vec<&str> = vec![""; contigs];
+    for chunk in chunks {
+        names[chunk.tid as usize] = chunk.id;
+    }
+    let dropouts = crate::coverage::dropouts(&depth, &names, cfg.min_depth);
+
     // Counts per fold and class over the sites that do not look variant, and
     // the sites grouped by (fold, kind, class, count, ln depth in tenths).
     let mut folds = vec![[[Counts::default(); CELLS]; 2]; FOLDS];
@@ -778,6 +786,7 @@ pub(crate) fn train(
         beside,
         summary,
         tested_bases,
+        dropouts,
     })
 }
 

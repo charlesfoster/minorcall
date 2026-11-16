@@ -1,8 +1,8 @@
 //! Tested indel alleles: the record each one writes, the allele-fraction floor and the linkage rescue.
 
 use crate::chunk::ChunkContext;
-use crate::control::{self, Finding};
 use crate::config::ReadKind;
+use crate::control::{self, Finding};
 use crate::indel::Event;
 use crate::indel_caller::control_counts;
 use crate::indel_caller::Tested;
@@ -159,7 +159,8 @@ pub(crate) fn finish_indels(
             // One- and two-base indels recur at the same sites on long reads, at up to about 20%:
             // below SMALL_INDEL_FREE_AF a control decides.
             for c in candidates.iter_mut().filter(|c| {
-                c.event.bases().len() <= 2 && (c.count as f64) < SMALL_INDEL_FREE_AF * c.depth as f64
+                c.event.bases().len() <= 2
+                    && (c.count as f64) < SMALL_INDEL_FREE_AF * c.depth as f64
             }) {
                 c.filters.push("SMALL_INDEL_NEEDS_CONTROL");
             }
@@ -221,7 +222,14 @@ fn flag_shifted_alleles(candidates: &mut [IndelCandidate]) {
     let dominant: Vec<(bool, usize, usize, usize)> = candidates
         .iter()
         .filter(|c| c.count as f64 >= SHIFT_DOMINANT_AF * c.depth as f64)
-        .map(|c| (c.event.is_insertion(), c.event.start, c.event.end(), c.count))
+        .map(|c| {
+            (
+                c.event.is_insertion(),
+                c.event.start,
+                c.event.end(),
+                c.count,
+            )
+        })
         .collect();
     if dominant.is_empty() {
         return;

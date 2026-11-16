@@ -588,6 +588,55 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             ],
         ));
     }
+    if !s.dropouts.is_empty() {
+        let bases: u64 = s.dropouts.iter().map(|d| d.end - d.start + 1).sum();
+        let shown: Vec<String> = s
+            .dropouts
+            .iter()
+            .take(3)
+            .map(|d| format!("{}:{}-{}", d.contig, d.start, d.end))
+            .collect();
+        let mut detail: Vec<String> = s
+            .dropouts
+            .iter()
+            .take(8)
+            .map(|d| {
+                format!(
+                    "{}:{}-{}: {}x of depth against {}x beside it",
+                    d.contig,
+                    d.start,
+                    d.end,
+                    thousands(u64::from(d.depth)),
+                    thousands(u64::from(d.flank_depth))
+                )
+            })
+            .collect();
+        if s.dropouts.len() > 8 {
+            detail.push(format!(
+                "and {} more in the audit file.",
+                s.dropouts.len() - 8
+            ));
+        }
+        detail.push(
+            "An allele in these stretches cannot be assessed: the few reads that span them may be of one lineage only (an amplicon that dropped out, a primer that failed to bind, a deletion).".to_owned(),
+        );
+        notices.push((
+            format!(
+                "{} {} {} of depth collapse inside covered sequence ({} bases): {}{}",
+                style.warn(),
+                s.dropouts.len(),
+                if s.dropouts.len() == 1 {
+                    "stretch"
+                } else {
+                    "stretches"
+                },
+                thousands(bases),
+                shown.join(", "),
+                if s.dropouts.len() > 3 { ", ..." } else { "" }
+            ),
+            detail,
+        ));
+    }
     if let Some(sens) = &s.sensitivity {
         let pct = |x: f64| {
             if x < 0.01 {
@@ -653,7 +702,10 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
                 if limiting { style.warn() } else { style.info() },
                 pct(sens.effective_limit),
                 if sampled {
-                    format!(" at a typical site, {} at the harder tenth", pct(sens.site_limit_p90.max(sens.effective_limit)))
+                    format!(
+                        " at a typical site, {} at the harder tenth",
+                        pct(sens.site_limit_p90.max(sens.effective_limit))
+                    )
                 } else {
                     String::new()
                 },

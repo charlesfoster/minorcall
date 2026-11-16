@@ -17,6 +17,8 @@ pub struct CallSummary {
     /// Sampled sites and alternate bases by the smallest allele fraction that has enough power
     /// to pass the error test there, in log bins (see `sensitivity::limit_bin`).
     pub site_limits: BTreeMap<i32, u64>,
+    /// Stretches inside covered sequence where the depth collapses.
+    pub dropouts: Vec<crate::coverage::Dropout>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sensitivity: Option<crate::sensitivity::Sensitivity>,
     pub candidate_alleles: u64,

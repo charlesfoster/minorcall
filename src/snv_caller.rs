@@ -404,8 +404,8 @@ impl SnvCaller {
             } else {
                 0.0
             };
-            let needed = sensitivity::molecules_needed(total, threshold, phi)
-                .max(cfg.min_alt_count as u32);
+            let needed =
+                sensitivity::molecules_needed(total, threshold, phi).max(cfg.min_alt_count as u32);
             let fraction = sensitivity::detectable_fraction(s.depth as u32, needed);
             *summary
                 .site_limits

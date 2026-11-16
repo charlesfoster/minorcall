@@ -16,6 +16,7 @@ mod bam_io;
 mod chunk;
 mod config;
 mod control;
+pub mod coverage;
 mod error_model;
 pub mod haplotype;
 mod header;
@@ -373,6 +374,7 @@ pub fn call_to_vcf_with_progress(
     // Only the bases deep enough to be called are tested, so only they are corrected for: a panel
     // that covers a tenth of the genome has a tenth of the tests.
     summary.tested_reference_bases = indel_model.tested_bases.clamp(1, callable);
+    summary.dropouts = indel_model.dropouts.clone();
     let ntests = summary
         .tested_reference_bases
         .checked_mul(3)
