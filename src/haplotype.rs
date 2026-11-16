@@ -37,6 +37,8 @@ impl Default for HaplotypeConfig {
             min_molecules: 10,
             min_haplotype_molecules: 5,
             min_haplotype_fraction: 0.01,
+            long_reads: false,
+            primers: None,
         }
     }
 }
@@ -53,7 +55,17 @@ pub struct HaplotypeConfig {
     pub min_haplotype_molecules: usize,
     /// ...and they are at least this fraction of the informative molecules.
     pub min_haplotype_fraction: f64,
+    /// Long reads (nanopore): bases beside the join of a split read and substitutions within
+    /// [`NEAR_INDEL`] bases of an indel of the read are not used.
+    pub long_reads: bool,
+    /// BED of primer intervals: the bases of a read that starts or ends in one are the primer, not
+    /// the template, and are not used.
+    pub primers: Option<std::path::PathBuf>,
 }
+
+/// Long reads: a substitution this close to an insertion or deletion of the same read is taken
+/// as misaligned, not as a state of the read.
+const NEAR_INDEL: i64 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -251,6 +263,7 @@ fn read_states(
     sites: &[Site],
     reference: &[u8],
     cfg: &HaplotypeConfig,
+    primers: &crate::reference::Intervals,
     out: &mut [u8],
 ) {
     let seq = rec.seq();
@@ -286,41 +299,58 @@ fn read_states(
         }
     }
     let covers = |a: i64, b: i64| segments.iter().any(|&(s, e, _)| s <= a && b < e);
+    let (first_start, last_end) = (
+        segments.first().map_or(0, |x| x.0),
+        segments.last().map_or(0, |x| x.1),
+    );
     for (slot, site) in out.iter_mut().zip(sites) {
-        *slot = match site.kind {
-            Kind::Snv => segments
-                .iter()
-                .find(|&&(s, e, _)| s <= site.pos0 && site.pos0 < e)
-                .and_then(|&(s, _, qs)| {
-                    let qi = qs + (site.pos0 - s) as usize;
-                    (qi < qual.len() && qual[qi] >= cfg.min_baseq)
-                        .then(|| seq.as_bytes()[qi].to_ascii_uppercase())
-                })
-                .map_or(NA, |b| {
-                    if b == site.reference[0] || site.siblings.contains(&b) {
-                        REF
-                    } else if b == site.alt[0] {
+        let in_primer = primers
+            .interval(&site.contig, site.pos0.max(0) as u64)
+            .is_some_and(|p| crate::bam_io::from_primer(rec, p));
+        *slot = if in_primer {
+            NA
+        } else {
+            match site.kind {
+                Kind::Snv => segments
+                    .iter()
+                    .find(|&&(s, e, _)| s <= site.pos0 && site.pos0 < e)
+                    .and_then(|&(s, e, qs)| {
+                        let qi = qs + (site.pos0 - s) as usize;
+                        // Long reads: the aligned ends beside an indel of the read, and the bases
+                        // beside the join of a split read, are not used.
+                        let misaligned = cfg.long_reads
+                            && ((s != first_start && site.pos0 - s < NEAR_INDEL)
+                                || (e != last_end && e - 1 - site.pos0 < NEAR_INDEL)
+                                || crate::bam_io::beside_junction(rec, qi));
+                        (!misaligned && qi < qual.len() && qual[qi] >= cfg.min_baseq)
+                            .then(|| seq.as_bytes()[qi].to_ascii_uppercase())
+                    })
+                    .map_or(NA, |b| {
+                        if b == site.reference[0] || site.siblings.contains(&b) {
+                            REF
+                        } else if b == site.alt[0] {
+                            ALT
+                        } else {
+                            NA
+                        }
+                    }),
+                Kind::Ins => {
+                    if inserts.contains(&site.event) {
                         ALT
+                    } else if covers(site.pos0, site.pos0 + 1) {
+                        REF
                     } else {
                         NA
                     }
-                }),
-            Kind::Ins => {
-                if inserts.contains(&site.event) {
-                    ALT
-                } else if covers(site.pos0, site.pos0 + 1) {
-                    REF
-                } else {
-                    NA
                 }
-            }
-            Kind::Del => {
-                if del_events.contains(&site.event) {
-                    ALT
-                } else if covers(site.pos0, site.pos0 + site.event.1.len() as i64) {
-                    REF
-                } else {
-                    NA
+                Kind::Del => {
+                    if del_events.contains(&site.event) {
+                        ALT
+                    } else if covers(site.pos0, site.pos0 + site.event.1.len() as i64) {
+                        REF
+                    } else {
+                        NA
+                    }
                 }
             }
         };
@@ -387,6 +417,7 @@ impl ReadCache {
         sites: &[Site],
         from: usize,
         cfg: &HaplotypeConfig,
+        primers: &crate::reference::Intervals,
         max_ref: i64,
     ) -> Result<Self> {
         let contig = sites[from].contig.clone();
@@ -447,7 +478,7 @@ impl ReadCache {
             }
             states.clear();
             states.resize(stop - first, NA);
-            read_states(&rec, &scope[first..stop], &seq, cfg, &mut states);
+            read_states(&rec, &scope[first..stop], &seq, cfg, primers, &mut states);
             if states.iter().all(|&s| s == NA) {
                 continue;
             }
@@ -555,6 +586,10 @@ pub fn run(
     cfg: &HaplotypeConfig,
 ) -> Result<HaplotypeSummary> {
     let (_, reference) = crate::reference::read_fasta(reference_path)?;
+    let primers = match &cfg.primers {
+        Some(path) => crate::reference::Intervals::read(path, &reference)?,
+        None => crate::reference::Intervals::default(),
+    };
     let mut summary = HaplotypeSummary::default();
     let sites = load_sites(vcf_path, &reference, &mut summary, false)?;
     let mut bam = bam::IndexedReader::from_path(bam_path)
@@ -589,7 +624,7 @@ pub fn run(
                 bail!("VCF contig {contig} is absent from the BAM");
             };
             cache = Some(ReadCache::build(
-                &mut bam, tid, &reference, &sites, i, cfg, max_ref,
+                &mut bam, tid, &reference, &sites, i, cfg, &primers, max_ref,
             )?);
         }
         let cache_ref = cache.as_ref().expect("cache built above");

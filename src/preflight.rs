@@ -106,7 +106,8 @@ const READ_KIND_SAMPLE: usize = 20_000;
 /// are long too.
 pub fn detect_read_kind(bam_path: &Path) -> Result<ReadKind> {
     let mut reader = bam::Reader::from_path(bam_path)?;
-    let nanopore_preset = aligned_with_nanopore_preset(&bam::Header::from_template(reader.header()));
+    let nanopore_preset =
+        aligned_with_nanopore_preset(&bam::Header::from_template(reader.header()));
     let (mut seen, mut indels, mut aligned) = (0usize, 0usize, 0usize);
     let mut at_position: std::collections::HashMap<(i32, i64, bool), usize> = Default::default();
     let mut record = bam::Record::new();
@@ -129,12 +130,16 @@ pub fn detect_read_kind(bam_path: &Path) -> Result<ReadKind> {
             match op & 0xf {
                 1 => {
                     indels += 1;
-                    *at_position.entry((record.tid(), position, false)).or_default() += 1;
+                    *at_position
+                        .entry((record.tid(), position, false))
+                        .or_default() += 1;
                 }
                 2 => {
                     indels += 1;
                     aligned += length;
-                    *at_position.entry((record.tid(), position, true)).or_default() += 1;
+                    *at_position
+                        .entry((record.tid(), position, true))
+                        .or_default() += 1;
                     position += length as i64;
                 }
                 0 | 7 | 8 => {
@@ -151,11 +156,13 @@ pub fn detect_read_kind(bam_path: &Path) -> Result<ReadKind> {
     counts.sort_unstable_by(|a, b| b.cmp(a));
     let recurring: usize = counts.iter().take(RECURRING_POSITIONS).sum();
     let spread = recurring * 2 < indels;
-    Ok(if seen > 0 && ((rate >= LONG_READ_INDELS_PER_BASE && spread) || nanopore_preset) {
-        ReadKind::Long
-    } else {
-        ReadKind::Short
-    })
+    Ok(
+        if seen > 0 && ((rate >= LONG_READ_INDELS_PER_BASE && spread) || nanopore_preset) {
+            ReadKind::Long
+        } else {
+            ReadKind::Short
+        },
+    )
 }
 
 /// Insertions plus deletions per aligned base from which unpaired reads are taken as long reads.
@@ -163,13 +170,40 @@ const LONG_READ_INDELS_PER_BASE: f64 = 0.002;
 /// How many of the most frequent indel positions are counted as recurring real indels.
 const RECURRING_POSITIONS: usize = 20;
 
+/// Median reference span of the first primary alignments of `bam_path`.
+pub fn median_aligned_length(bam_path: &Path) -> Result<i64> {
+    let mut reader = bam::Reader::from_path(bam_path)?;
+    let mut spans: Vec<i64> = Vec::new();
+    let mut record = bam::Record::new();
+    while spans.len() < READ_KIND_SAMPLE {
+        match reader.read(&mut record) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(e.into()),
+            None => break,
+        }
+        if record.is_unmapped() || record.is_secondary() || record.is_supplementary() {
+            continue;
+        }
+        spans.push(
+            record
+                .raw_cigar()
+                .iter()
+                .filter(|op| matches!(*op & 0xf, 0 | 2 | 3 | 7 | 8))
+                .map(|op| i64::from(op >> 4))
+                .sum(),
+        );
+    }
+    spans.sort_unstable();
+    Ok(spans.get(spans.len() / 2).copied().unwrap_or(0))
+}
+
 /// Whether a `@PG` line of the header gives a nanopore preset of minimap2 on its command line.
 fn aligned_with_nanopore_preset(header: &bam::Header) -> bool {
     header.to_hashmap().get("PG").is_some_and(|programs| {
         programs.iter().any(|program| {
-            program.get("CL").is_some_and(|command| {
-                command.contains("map-ont") || command.contains("lr:hq")
-            })
+            program
+                .get("CL")
+                .is_some_and(|command| command.contains("map-ont") || command.contains("lr:hq"))
         })
     })
 }

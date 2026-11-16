@@ -1344,6 +1344,8 @@ pub fn annotate(
             min_mapq: opts.min_mapq,
             min_baseq: opts.min_baseq,
             exclude_duplicates: opts.exclude_duplicates,
+            long_reads: crate::preflight::detect_read_kind(bam_path)?
+                == crate::config::ReadKind::Long,
             ..Default::default()
         };
         crate::haplotype::run(reference_path, bam_path, vcf, &table.0, &phasing)?;

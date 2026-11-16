@@ -28,6 +28,19 @@ use std::path::Path;
 
 const MISSING: u8 = 2;
 const BOOTSTRAP: usize = 100;
+/// New-haplotype candidates compared at each step.
+const CANDIDATES: usize = 64;
+/// Long reads: an allele within `MASK_WINDOW` bp of a position where at least `MASK_DELETED` of the reads covering it delete the base is
+/// left out. Aligners place the gap of a deletion that most reads of one haplotype carry in more than one way, which writes
+/// mismatches (a split of that haplotype into near-copies) on the bases around it.
+const MASK_WINDOW: i64 = 10;
+const MASK_DELETED: f64 = 0.25;
+/// A long-read haplotype set apart from another by fewer than this many independent events (differing sites within `EVENT_GAP` bp
+/// count as one: a misalignment or read end writes several mismatches at once) must reach `NEAR_COPY_FLOOR` of the molecules; below
+/// the systematic error of the platform it cannot be told from an error recurring at those sites.
+const NEAR_EVENTS: usize = 3;
+const EVENT_GAP: i64 = 10;
+const NEAR_COPY_FLOOR: f64 = 0.02;
 
 pub struct ReconstructConfig {
     pub reads: HaplotypeConfig,
@@ -52,6 +65,8 @@ pub struct ReconstructSummary {
     pub local: usize,
     pub rare: usize,
     pub kept_local: bool,
+    /// Alleles left out because reads delete or misplace the bases around them (long reads).
+    pub masked: usize,
 }
 
 /// Distinct molecule patterns over a component's alleles (0 reference, 1 alternate, 2 not informed),
@@ -65,6 +80,8 @@ struct Patterns {
     seen: Vec<u32>,
     counts: Vec<f64>,
     total: f64,
+    /// Reference position of each site (empty when unknown).
+    pos: Vec<i64>,
 }
 
 impl Patterns {
@@ -96,6 +113,7 @@ impl Patterns {
             seen,
             counts,
             total,
+            pos: Vec::new(),
         }
     }
 
@@ -110,12 +128,15 @@ impl Patterns {
             seen: self.seen.clone(),
             counts,
             total,
+            pos: self.pos.clone(),
         }
     }
 }
 
 #[derive(Clone)]
 struct Model {
+    /// Long-read fitting: an outlier component, candidates ranked by the molecules they explain, carried haplotypes kept apart.
+    robust: bool,
     haps: Vec<Vec<u8>>,
     pi: Vec<f64>,
     eps: f64,
@@ -134,6 +155,17 @@ fn mismatches(row: &[u8], hap: &[u8]) -> (usize, usize) {
         }
     }
     (seen, bad)
+}
+
+/// A haplotype as a bit mask of its alternate alleles.
+fn hap_mask(hap: &[u8], words: usize) -> Vec<u64> {
+    let mut m = vec![0u64; words];
+    for (s, &b) in hap.iter().enumerate() {
+        if b == 1 {
+            m[s / 64] |= 1 << (s % 64);
+        }
+    }
+    m
 }
 
 /// A model prepared for scoring many patterns: haplotypes as bit masks and the log weights.
@@ -284,6 +316,29 @@ fn hamming(a: &[u8], b: &[u8]) -> usize {
 }
 
 /// Smallest pairwise difference among the haplotypes (0 if two are identical).
+/// Independent events by which two haplotypes differ: runs of differing sites within `EVENT_GAP` bp count once.
+fn events(a: &[u8], b: &[u8], pos: &[i64]) -> usize {
+    let differing = || {
+        a.iter()
+            .zip(b)
+            .enumerate()
+            .filter(|(_, (x, y))| x != y)
+            .map(|(s, _)| s)
+    };
+    if pos.len() != a.len() {
+        return differing().count();
+    }
+    let mut last: Option<i64> = None;
+    let mut n = 0;
+    for s in differing() {
+        if last.is_none_or(|l| pos[s] - l > EVENT_GAP) {
+            n += 1;
+        }
+        last = Some(pos[s]);
+    }
+    n
+}
+
 fn closest_pair(haps: &[Vec<u8>]) -> usize {
     let mut best = usize::MAX;
     for a in 0..haps.len() {
@@ -350,6 +405,11 @@ fn merge_pairs(model: &mut Model, loglik: &mut f64, data: &Patterns) {
         let mut pairs: Vec<(f64, usize, usize, Model)> = Vec::new();
         for a in 0..model.haps.len() {
             for b in a + 1..model.haps.len() {
+                // Two haplotypes carried from earlier windows were told apart there; a window that cannot tell them apart
+                // does not make them one.
+                if model.robust && model.ids[a].is_some() && model.ids[b].is_some() {
+                    continue;
+                }
                 let apart = hamming(&model.haps[a], &model.haps[b]);
                 let mut candidate = model.clone();
                 let merged: Vec<u8> = model.haps[a]
@@ -398,6 +458,7 @@ fn merge_pairs(model: &mut Model, loglik: &mut f64, data: &Patterns) {
 fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)]) -> Model {
     let mut model = if seeds.is_empty() {
         Model {
+            robust: cfg.reads.long_reads,
             haps: vec![majority_haplotype(data)],
             pi: vec![1.0],
             eps: cfg.error_rate,
@@ -408,6 +469,7 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)
         let fallback = majority_haplotype(data);
         let total: f64 = seeds.iter().map(|s| s.1).sum();
         Model {
+            robust: cfg.reads.long_reads,
             haps: seeds
                 .iter()
                 .map(|(bits, _)| complete(bits, data, &fallback))
@@ -438,25 +500,61 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)
     }
     let ln_n = data.total.max(2.0).ln();
     while model.haps.len() < cfg.max_haplotypes {
-        // The pattern the model explains worst, in total.
-        let mut worst = (0usize, 0.0f64);
+        // Candidates: the patterns the model explains worst. A chimeric or mismapped molecule is explained worst of all but is
+        // alone, so each candidate is ranked by how many molecules it would explain better than the model does.
         let scorer = Scorer::new(&model, data.words);
         let mut terms = vec![0.0; model.haps.len()];
+        let mut lse = vec![0.0; data.rows.len()];
+        let mut deficits: Vec<(usize, f64)> = Vec::new();
         for idx in 0..data.rows.len() {
             scorer.terms(data, idx, &mut terms);
-            let deficit = -data.counts[idx] * log_sum_exp(&terms);
-            if deficit > worst.1 {
-                worst = (idx, deficit);
+            lse[idx] = log_sum_exp(&terms);
+            if lse[idx] < 0.0 {
+                deficits.push((idx, -data.counts[idx] * lse[idx]));
             }
         }
-        let row = &data.rows[worst.0];
-        let nearest = model
-            .haps
+        deficits.sort_by(|a, b| b.1.partial_cmp(&a.1).expect("finite"));
+        let mut best: Option<(Vec<u8>, f64, f64)> = None; // haplotype, molecules it explains better, log-likelihood gain
+        for &(idx, _) in deficits
             .iter()
-            .min_by_key(|h| mismatches(row, h).1)
-            .expect("one haplotype at least");
-        let hap = complete(row, data, nearest);
-        let share = (data.counts[worst.0] / data.total).clamp(0.01, 0.5);
+            .take(if cfg.reads.long_reads { CANDIDATES } else { 1 })
+        {
+            let row = &data.rows[idx];
+            let nearest = model
+                .haps
+                .iter()
+                .min_by_key(|h| mismatches(row, h).1)
+                .expect("one haplotype at least");
+            let hap = complete(row, data, nearest);
+            let mask = hap_mask(&hap, data.words);
+            let ln_share = (data.counts[idx] / data.total).clamp(0.01, 0.5).ln();
+            let (mut better, mut gain) = (0.0, 0.0);
+            for i in 0..data.rows.len() {
+                let (from, to) = (i * data.words, (i + 1) * data.words);
+                let bad: u32 = (0..data.words)
+                    .map(|w| ((data.alt[from + w] ^ mask[w]) & data.obs[from..to][w]).count_ones())
+                    .sum();
+                let own = ln_share
+                    + f64::from(data.seen[i] - bad) * scorer.ln_match
+                    + f64::from(bad) * scorer.ln_miss;
+                if own > lse[i] {
+                    better += data.counts[i];
+                    gain += data.counts[i] * (own - lse[i]);
+                }
+            }
+            if best.as_ref().map_or(true, |b| gain > b.2) {
+                best = Some((hap, better, gain));
+            }
+        }
+        let Some((hap, better, _)) = best else {
+            break;
+        };
+        let better = if cfg.reads.long_reads {
+            better
+        } else {
+            data.counts[deficits[0].0]
+        };
+        let share = (better / data.total).clamp(0.01, 0.5);
         let mut candidate = model.clone();
         candidate.pi.iter_mut().for_each(|p| *p *= 1.0 - share);
         candidate.haps.push(hap);
@@ -470,7 +568,16 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)
         });
         // A haplotype costs its weight and the alleles that set it apart from its nearest relative.
         let price = 0.5 * (1 + distinct) as f64 * ln_n;
-        if distinct == 0 || !supported || candidate_loglik - loglik <= price {
+        let near_copy = cfg.reads.long_reads && {
+            let new = candidate.haps.last().expect("the new haplotype");
+            let apart = candidate.haps[..candidate.haps.len() - 1]
+                .iter()
+                .map(|h| events(new, h, &data.pos))
+                .min()
+                .unwrap_or(usize::MAX);
+            apart < NEAR_EVENTS && candidate.pi.last().is_some_and(|&p| p < NEAR_COPY_FLOOR)
+        };
+        if distinct == 0 || near_copy || !supported || candidate_loglik - loglik <= price {
             break;
         }
         model = candidate;
@@ -793,6 +900,71 @@ struct Block {
     total: f64,
 }
 
+/// For every reference position, the fraction of covering reads that delete it (0 where fewer than 10 reads cover it).
+fn deleted_fractions(
+    bam_path: &Path,
+    reads: &HaplotypeConfig,
+) -> Result<HashMap<String, Vec<f32>>> {
+    use bam::record::Cigar;
+    let mut reader = bam::Reader::from_path(bam_path)
+        .with_context(|| format!("opening {}", bam_path.display()))?;
+    let names: Vec<String> = reader
+        .header()
+        .target_names()
+        .iter()
+        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .collect();
+    let lengths: Vec<usize> = (0..names.len() as u32)
+        .map(|t| reader.header().target_len(t).unwrap_or(0) as usize)
+        .collect();
+    let mut counts: Vec<Vec<(u32, u32)>> = lengths.iter().map(|&l| vec![(0, 0); l]).collect();
+    let mut record = bam::Record::new();
+    while let Some(result) = reader.read(&mut record) {
+        result?;
+        let flags = record.flags();
+        if flags & 0x904 != 0
+            || record.mapq() < reads.min_mapq
+            || (reads.exclude_duplicates && flags & 0x400 != 0)
+        {
+            continue;
+        }
+        let Ok(tid) = usize::try_from(record.tid()) else {
+            continue;
+        };
+        let mut pos = record.pos().max(0) as usize;
+        for op in record.cigar().iter() {
+            match *op {
+                Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
+                    for c in counts[tid].iter_mut().skip(pos).take(n as usize) {
+                        c.1 += 1;
+                    }
+                    pos += n as usize;
+                }
+                Cigar::Del(n) => {
+                    for c in counts[tid].iter_mut().skip(pos).take(n as usize) {
+                        c.0 += 1;
+                        c.1 += 1;
+                    }
+                    pos += n as usize;
+                }
+                Cigar::RefSkip(n) => pos += n as usize,
+                _ => {}
+            }
+        }
+    }
+    Ok(names
+        .into_iter()
+        .zip(counts)
+        .map(|(name, c)| {
+            let f = c
+                .into_iter()
+                .map(|(d, n)| if n >= 10 { d as f32 / n as f32 } else { 0.0 })
+                .collect();
+            (name, f)
+        })
+        .collect())
+}
+
 pub fn run(
     reference_path: &Path,
     bam_path: &Path,
@@ -801,9 +973,34 @@ pub fn run(
     cfg: &ReconstructConfig,
 ) -> Result<ReconstructSummary> {
     let (_, reference) = crate::reference::read_fasta(reference_path)?;
+    let primers = match &cfg.reads.primers {
+        Some(path) => crate::reference::Intervals::read(path, &reference)?,
+        None => crate::reference::Intervals::default(),
+    };
     let mut hap_summary = haplotype::HaplotypeSummary::default();
     let sites = haplotype::load_sites(vcf_path, &reference, &mut hap_summary, true)?;
+    let mut sites = sites;
+    let masked = if cfg.reads.long_reads {
+        let before = sites.len();
+        let deleted = deleted_fractions(bam_path, &cfg.reads)?;
+        sites.retain(|s| {
+            let Some(d) = deleted.get(&s.contig) else {
+                return true;
+            };
+            let (lo, hi) = (
+                (s.pos0 - MASK_WINDOW).max(0) as usize,
+                (s.pos0 + MASK_WINDOW) as usize,
+            );
+            !d[lo.min(d.len())..(hi + 1).min(d.len())]
+                .iter()
+                .any(|&f| f >= MASK_DELETED as f32)
+        });
+        before - sites.len()
+    } else {
+        0
+    };
     let mut summary = ReconstructSummary {
+        masked,
         sites: sites.len(),
         kept_local: cfg.keep_local,
         ..Default::default()
@@ -831,7 +1028,7 @@ pub fn run(
                 bail!("VCF contig {contig} is absent from the BAM");
             };
             cache = Some(ReadCache::build(
-                &mut bam, tid, &reference, &sites, i, &cfg.reads, max_ref,
+                &mut bam, tid, &reference, &sites, i, &cfg.reads, &primers, max_ref,
             )?);
         }
         let cache_ref = cache.as_ref().expect("cache built above");
@@ -868,12 +1065,13 @@ pub fn run(
             let mut rows: Vec<(Vec<u8>, usize)> = merged.into_iter().collect();
             rows.sort();
             let counts = rows.iter().map(|(_, c)| *c as f64).collect();
-            let data = Patterns::new(
+            let mut data = Patterns::new(
                 component.members.len(),
                 rows.into_iter().map(|(r, _)| r).collect(),
                 counts,
             );
             let component_sites: Vec<usize> = component.members.iter().map(|&s| i + s).collect();
+            data.pos = component_sites.iter().map(|&s| sites[s].pos0).collect();
             let chain = continues(&chains, &component_sites, &contig);
             if let Some(c) = chain {
                 if component_sites
@@ -1061,8 +1259,13 @@ pub fn run(
 
 pub fn render_summary(s: &ReconstructSummary) -> String {
     format!(
-        "  Alleles read: {}; {} linked into {} blocks (widest {} bp), {} unlinked\n  Blocks: {} joined from several windows, {} from one window, {} of rare haplotypes followed across windows; {} rare haplotypes below 5% seen in one window only{}\n  Haplotypes reconstructed: {}\n  i Joins stop where two major haplotypes agree over a stretch longer than a fragment; haplotypes rarer\n    than the error rate of the alleles they combine cannot be told from errors (--error-rate).\n",
+        "  Alleles read: {}{}; {} linked into {} blocks (widest {} bp), {} unlinked\n  Blocks: {} joined from several windows, {} from one window, {} of rare haplotypes followed across windows; {} rare haplotypes below 5% seen in one window only{}\n  Haplotypes reconstructed: {}\n  i Joins stop where two major haplotypes agree over a stretch longer than a fragment; haplotypes rarer\n    than the error rate of the alleles they combine cannot be told from errors (--error-rate).\n",
         s.sites,
+        if s.masked > 0 {
+            format!(" ({} beside heavily deleted bases left out)", s.masked)
+        } else {
+            String::new()
+        },
         s.sites - s.unlinked_sites,
         s.components,
         s.widest,

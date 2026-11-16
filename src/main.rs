@@ -179,8 +179,17 @@ struct HaplotypeArgs {
     #[arg(long)]
     include_duplicates: bool,
     /// Widest stretch of reference (bp) one block may cover; at most what a fragment spans.
-    #[arg(long, default_value_t = 500)]
-    max_span: i64,
+    /// Default 500 (for nanopore reads four times the median aligned read length, 2000 to 5000).
+    #[arg(long)]
+    max_span: Option<i64>,
+    /// Sequencing platform: nanopore reads skip the bases beside the join of a split read and
+    /// substitutions beside an indel of the read.
+    #[arg(long, value_enum, default_value = "auto")]
+    platform: PlatformArg,
+    /// BED of primer intervals (as for `call --primers`): the bases of a read that starts or ends
+    /// in one are the primer, not the template, and are not used.
+    #[arg(long)]
+    primers: Option<PathBuf>,
     /// Molecules that must be informative at every allele of a block.
     #[arg(long, default_value_t = 10)]
     min_molecules: usize,
@@ -215,18 +224,26 @@ struct ReconstructArgs {
     /// Include reads marked as duplicates.
     #[arg(long)]
     include_duplicates: bool,
-    /// Widest stretch of reference (bp) one window may cover.
-    #[arg(long, default_value_t = 1000)]
-    max_span: i64,
+    /// Widest stretch of reference (bp) one window may cover. Default 1000 (for nanopore reads four times the median aligned read length, 2000 to 5000).
+    #[arg(long)]
+    max_span: Option<i64>,
+    /// Sequencing platform: nanopore reads skip the bases beside the join of a split read and
+    /// substitutions beside an indel of the read.
+    #[arg(long, value_enum, default_value = "auto")]
+    platform: PlatformArg,
+    /// BED of primer intervals (as for `call --primers`): the bases of a read that starts or ends
+    /// in one are the primer, not the template, and are not used.
+    #[arg(long)]
+    primers: Option<PathBuf>,
     /// Molecules that must inform an allele, and a pair of alleles, for them to be linked.
     #[arg(long, default_value_t = 10)]
     min_molecules: usize,
     /// Molecules a haplotype needs to be reported.
     #[arg(long, default_value_t = 5)]
     min_haplotype_molecules: usize,
-    /// Fraction of the molecules a haplotype needs to be reported.
-    #[arg(long, default_value_t = 0.01)]
-    min_haplotype_fraction: f64,
+    /// Fraction of the molecules a haplotype needs to be reported. Default 0.01 (0.005 for long reads).
+    #[arg(long)]
+    min_haplotype_fraction: Option<f64>,
     /// Most haplotypes fitted to one group of linked alleles.
     #[arg(long, default_value_t = 12)]
     max_haplotypes: usize,
@@ -431,16 +448,44 @@ fn run_annotate(args: AnnotateArgs) -> Result<()> {
     Ok(())
 }
 
+/// The window for haplotypes of long reads when `--max-span` is not given: four times the median
+/// aligned read length, at least 2000 and at most 5000 bases. Phase is chained from the reads, so
+/// a window of a few read lengths is enough, and a wider one only admits patterns made by the
+/// differing ends of short reads.
+fn long_read_window(bam: &std::path::Path) -> Result<i64> {
+    Ok((4 * minorcall::preflight::median_aligned_length(bam)?).clamp(2000, 5000))
+}
+
+/// Whether the reads of `bam` are long reads, from `--platform` or the alignments.
+fn long_reads(platform: &PlatformArg, bam: &std::path::Path) -> Result<bool> {
+    Ok(match platform {
+        PlatformArg::Auto => minorcall::preflight::detect_read_kind(bam)? == ReadKind::Long,
+        PlatformArg::Illumina => false,
+        PlatformArg::Ont => true,
+    })
+}
+
 fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
+    let long_reads = long_reads(&args.platform, &args.bam)?;
     let cfg = minorcall::reconstruct::ReconstructConfig {
         reads: minorcall::haplotype::HaplotypeConfig {
             min_mapq: args.min_mapq,
             min_baseq: args.min_baseq,
             exclude_duplicates: !args.include_duplicates,
-            max_span: args.max_span,
+            max_span: match (args.max_span, long_reads) {
+                (Some(span), _) => span,
+                (None, true) => long_read_window(&args.bam)?,
+                (None, false) => 1000,
+            },
             min_molecules: args.min_molecules,
             min_haplotype_molecules: args.min_haplotype_molecules,
-            min_haplotype_fraction: args.min_haplotype_fraction,
+            min_haplotype_fraction: args.min_haplotype_fraction.unwrap_or(if long_reads {
+                0.005
+            } else {
+                0.01
+            }),
+            long_reads,
+            primers: args.primers,
         },
         max_haplotypes: args.max_haplotypes,
         error_rate: args.error_rate,
@@ -455,14 +500,21 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
 }
 
 fn run_haplotype(args: HaplotypeArgs) -> Result<()> {
+    let long_reads = long_reads(&args.platform, &args.bam)?;
     let cfg = minorcall::haplotype::HaplotypeConfig {
         min_mapq: args.min_mapq,
         min_baseq: args.min_baseq,
         exclude_duplicates: !args.include_duplicates,
-        max_span: args.max_span,
+        max_span: match (args.max_span, long_reads) {
+            (Some(span), _) => span,
+            (None, true) => long_read_window(&args.bam)?,
+            (None, false) => 500,
+        },
         min_molecules: args.min_molecules,
         min_haplotype_molecules: args.min_haplotype_molecules,
         min_haplotype_fraction: args.min_haplotype_fraction,
+        long_reads,
+        primers: args.primers,
     };
     let summary =
         minorcall::haplotype::run(&args.reference, &args.bam, &args.vcf, &args.output, &cfg)?;
@@ -731,7 +783,9 @@ fn run_call(args: CallArgs) -> Result<()> {
             &Report {
                 summary: &summary,
                 long_reads: cfg.reads == ReadKind::Long,
-                small_indels_held: cfg.reads == ReadKind::Long && cfg.call_indels && cfg.controls.is_empty(),
+                small_indels_held: cfg.reads == ReadKind::Long
+                    && cfg.call_indels
+                    && cfg.controls.is_empty(),
                 primers_in_reads: primer_signs
                     .filter(|s| s.primers_in_reads())
                     .map(|s| s.piled),
