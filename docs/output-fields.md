@@ -1,6 +1,6 @@
 # Output fields
 
-Every field `minorcall` writes, with its meaning. The INFO, FORMAT and FILTER tables below are taken from the VCF headers the tools write, so they match the code; the notes after them say how to read the fields. `minorcall call` writes the first set, `annotate` adds three INFO fields, and `replicates` writes its own.
+Every field `minorcall` writes, with its meaning. The INFO, FORMAT and FILTER tables below are taken from the VCF headers the tools write, so they match the code; the notes after them say how to read the fields. `minorcall call` writes the first set, `annotate` adds three INFO fields, `haplotype` and `reconstruct` write haplotype tables (with optional FASTA and per-read assignment outputs from `reconstruct`), and `replicates` writes its own VCF fields.
 
 `DP`, `AD`, `OD` and `AF` count **molecules**, not reads: the two mates of a pair count once, and mates that disagree on the base are set aside. `AF` is the alternate count over the molecules that have a base at the site; for a substitution inside a deletion see `SD` and `AFALL`.
 
@@ -165,6 +165,28 @@ A tab-separated table, one row per haplotype in each block:
 | `frequency`, `ci_low`, `ci_high` | `molecules / informative_molecules` and its 95% Wilson interval. |
 
 `00000` means none of the called alleles, not the reference strain. Blocks supported by few molecules have wide intervals.
+
+## `minorcall reconstruct`
+
+Writes a primary haplotype table with the same columns as `minorcall haplotype` (without an `other` pooled row; `ci_low` and `ci_high` are 95% intervals from a Poisson bootstrap over molecules, and on long reads `frequency` weights each molecule by its informed sites). Multi-allelic SNVs sharing a reference position are constrained to at most one active alternate allele per haplotype, and skipped unsupported or conflicting alleles are reported in the stderr summary.
+
+With `--fasta PATH`, writes reconstructed haplotype sequences in FASTA format (80 bases per line), splicing each haplotype's alternate SNVs, deletions, and insertions into the reference slice covering its block (`[first_pos, last_pos]`). Each record header has the form:
+
+`>b{block}_H{rank} contig={contig} span={first}..{last} frequency={freq} ci={lo}..{hi} molecules={mol} informative_molecules={inf} n_sites={n_sites}`
+
+With `--read-assignments PATH`, writes a tab-separated table with one row per molecule overlapping each reconstructed block (at least one informative site):
+
+| Column | Meaning |
+|---|---|
+| `read` | Read name (`qname`; paired mates are combined per molecule). |
+| `contig` | Reference contig name. |
+| `block` | 1-based block number matching the haplotype table. |
+| `haplotype` | Assigned haplotype (`H1`, `H2`, ... by decreasing frequency) or `unassigned`. |
+| `assignment` | Combined identifier `b{block}/H{rank}` when assigned, or `unassigned`. A molecule is assigned when the best haplotype has posterior at least `0.80`, margin at least `0.20` over the runner-up, and strictly higher likelihood (`ln_lik[h1] > ln_lik[h2] + 1e-12`). |
+| `posterior` | Highest posterior probability among the block's haplotypes under the fitted model and `--error-rate`. |
+| `margin` | Difference between the top two haplotype posteriors (`1.0` when the block has one haplotype). |
+| `informative_sites` | Number of block alleles where the molecule has an unambiguous `REF` or `ALT` state. |
+| `mismatches` | Number of mismatches between the molecule's informative states and the top haplotype. |
 
 ## `minorcall replicates`
 

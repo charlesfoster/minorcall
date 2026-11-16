@@ -100,7 +100,7 @@ enum Command {
     /// which merges records it takes to be on one haplotype). Where several PASS alleles change
     /// the same residue the entry names the partners. The joint effect comes from the reads:
     /// `--bam` adds the residues molecules actually show at each codon, and `--haplotypes`
-    /// applies the alleles of each `minorcall haplotype` result together.
+    /// applies the alleles of each `minorcall haplotype` or `minorcall reconstruct` result together.
     Annotate(AnnotateArgs),
 }
 
@@ -127,9 +127,9 @@ struct AnnotateArgs {
     /// With --bam: table of every observed codon and residue at the codons PASS substitutions touch.
     #[arg(long)]
     codon_table: Option<PathBuf>,
-    /// `minorcall haplotype` output: write the combined protein effect of each haplotype to
-    /// --haplotype-effects, next to what its alleles do alone (compensating frameshifts and
-    /// alleles in one codon show up here).
+    /// `minorcall haplotype` or `minorcall reconstruct` output: write the combined protein effect
+    /// of each haplotype to --haplotype-effects, next to what its alleles do alone (compensating
+    /// frameshifts and alleles in one codon show up here).
     #[arg(long)]
     haplotypes: Option<PathBuf>,
     #[arg(long)]
@@ -257,6 +257,12 @@ struct ReconstructArgs {
     /// mostly library errors and recombinants, off by default.
     #[arg(long)]
     keep_local: bool,
+    /// Write per-read haplotype assignments (TSV) to this path.
+    #[arg(long)]
+    read_assignments: Option<PathBuf>,
+    /// Write reconstructed haplotype sequences (FASTA) to this path.
+    #[arg(long)]
+    fasta: Option<PathBuf>,
     /// Suppress the terminal summary.
     #[arg(short, long)]
     quiet: bool,
@@ -490,6 +496,8 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
         max_haplotypes: args.max_haplotypes,
         error_rate: args.error_rate,
         keep_local: args.keep_local,
+        read_assignments: args.read_assignments,
+        fasta: args.fasta,
     };
     let summary =
         minorcall::reconstruct::run(&args.reference, &args.bam, &args.vcf, &args.output, &cfg)?;

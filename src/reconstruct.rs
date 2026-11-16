@@ -24,7 +24,7 @@ use anyhow::{bail, Context, Result};
 use rust_htslib::bam::{self, Read};
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MISSING: u8 = 2;
 const BOOTSTRAP: usize = 100;
@@ -49,11 +49,17 @@ pub struct ReconstructConfig {
     pub error_rate: f64,
     /// Also write the haplotypes left out of a join (seen in one window, or too like another to carry).
     pub keep_local: bool,
+    /// Optional path to write per-read haplotype assignments.
+    pub read_assignments: Option<PathBuf>,
+    /// Optional path to write reconstructed haplotype sequences in FASTA format.
+    pub fasta: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]
 pub struct ReconstructSummary {
     pub sites: usize,
+    pub unsupported: usize,
+    pub conflicting: usize,
     pub components: usize,
     pub haplotypes: usize,
     pub unlinked_sites: usize,
@@ -67,6 +73,8 @@ pub struct ReconstructSummary {
     pub kept_local: bool,
     /// Alleles left out because reads delete or misplace the bases around them (long reads).
     pub masked: usize,
+    pub assigned_reads: usize,
+    pub unassigned_reads: usize,
 }
 
 /// Distinct molecule patterns over a component's alleles (0 reference, 1 alternate, 2 not informed),
@@ -82,6 +90,9 @@ struct Patterns {
     total: f64,
     /// Reference position of each site (empty when unknown).
     pos: Vec<i64>,
+    /// Groups of site indices sharing one reference position (multi-allelic SNVs); at most one
+    /// column in a group may be alternate (`1`) on a haploid haplotype.
+    sibling_groups: Vec<Vec<usize>>,
 }
 
 impl Patterns {
@@ -114,6 +125,7 @@ impl Patterns {
             counts,
             total,
             pos: Vec::new(),
+            sibling_groups: Vec::new(),
         }
     }
 
@@ -129,6 +141,7 @@ impl Patterns {
             counts,
             total,
             pos: self.pos.clone(),
+            sibling_groups: self.sibling_groups.clone(),
         }
     }
 }
@@ -230,6 +243,47 @@ fn total_loglik(model: &Model, data: &Patterns) -> f64 {
         .sum()
 }
 
+/// Ensures at most one alternate column is active (`1`) per multi-allelic SNV position (`group`).
+fn resolve_siblings(
+    hap: &mut [u8],
+    groups: &[Vec<usize>],
+    votes: Option<&[[f64; 2]]>,
+    locked: Option<&[u8]>,
+) {
+    if groups.is_empty() {
+        return;
+    }
+    for group in groups {
+        let ones: Vec<usize> = group.iter().copied().filter(|&s| hap[s] == 1).collect();
+        if ones.len() <= 1 {
+            continue;
+        }
+        let best_s = ones
+            .iter()
+            .copied()
+            .find(|&s| locked.is_some_and(|l| l[s] == 1))
+            .unwrap_or_else(|| {
+                if let Some(v) = votes {
+                    *ones
+                        .iter()
+                        .max_by(|&&a, &&b| {
+                            let da = v[a][1] - v[a][0];
+                            let db = v[b][1] - v[b][0];
+                            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .expect("non-empty")
+                } else {
+                    ones[0]
+                }
+            });
+        for &s in group {
+            if s != best_s && locked.is_none_or(|l| l[s] != 1) {
+                hap[s] = 0;
+            }
+        }
+    }
+}
+
 /// Expectation-maximisation from the model's current values; returns the log-likelihood.
 /// With `fixed` the haplotypes stay as they are and only the weights are refitted; `eps` is never fitted.
 fn fit(model: &mut Model, data: &Patterns, fixed: bool, max_iter: usize) -> f64 {
@@ -270,19 +324,25 @@ fn fit(model: &mut Model, data: &Patterns, fixed: bool, max_iter: usize) -> f64 
         for h in 0..k {
             model.pi[h] = (weight[h] / data.total).max(1e-12);
             if !fixed {
-                let locked = model.ids[h].map(|j| model.seed_bits[j].clone());
+                let locked = model.ids[h].map(|j| model.seed_bits[j].as_slice());
                 for (s, (bit, &[w0, w1])) in model.haps[h]
                     .iter_mut()
                     .zip(&votes[h * width..(h + 1) * width])
                     .enumerate()
                 {
-                    match locked.as_ref().map(|l| l[s]) {
+                    match locked.map(|l| l[s]) {
                         Some(known) if known != MISSING => *bit = known,
                         _ if w1 > w0 => *bit = 1,
                         _ if w0 > w1 => *bit = 0,
                         _ => {}
                     }
                 }
+                resolve_siblings(
+                    &mut model.haps[h],
+                    &data.sibling_groups,
+                    Some(&votes[h * width..(h + 1) * width]),
+                    locked,
+                );
             }
         }
         let norm: f64 = model.pi.iter().sum();
@@ -296,7 +356,8 @@ fn fit(model: &mut Model, data: &Patterns, fixed: bool, max_iter: usize) -> f64 
 }
 
 fn majority_haplotype(data: &Patterns) -> Vec<u8> {
-    (0..data.width)
+    let mut votes: Vec<[f64; 2]> = Vec::with_capacity(data.width);
+    let mut hap: Vec<u8> = (0..data.width)
         .map(|s| {
             let (mut w0, mut w1) = (0.0, 0.0);
             for (row, &c) in data.rows.iter().zip(&data.counts) {
@@ -306,9 +367,12 @@ fn majority_haplotype(data: &Patterns) -> Vec<u8> {
                     _ => {}
                 }
             }
+            votes.push([w0, w1]);
             u8::from(w1 > w0)
         })
-        .collect()
+        .collect();
+    resolve_siblings(&mut hap, &data.sibling_groups, Some(&votes), None);
+    hap
 }
 
 fn hamming(a: &[u8], b: &[u8]) -> usize {
@@ -351,11 +415,22 @@ fn closest_pair(haps: &[Vec<u8>]) -> usize {
 
 /// Fills the alleles a pattern does not inform with what the molecules that agree with it show there,
 /// round by round as the known stretch grows; `fallback` supplies any that no molecule reaches.
-fn complete(row: &[u8], data: &Patterns, fallback: &[u8]) -> Vec<u8> {
+/// When `others` is non-empty, only molecules that cover at least one already-known site
+/// distinguishing `known` from each conflicting vector in `others` may vote, preventing abundant
+/// haplotypes from hijacking extension across shared stretches.
+fn complete(row: &[u8], data: &Patterns, others: &[Vec<u8>], fallback: &[u8]) -> Vec<u8> {
     let mut known: Vec<u8> = row.to_vec();
+    resolve_siblings(&mut known, &data.sibling_groups, None, None);
     loop {
         let informed = known.iter().filter(|&&s| s != MISSING).count();
         let need = informed.min(3);
+        let active_others: Vec<&[u8]> = others
+            .iter()
+            .filter(|o| {
+                (0..data.width).any(|s| known[s] != MISSING && o[s] != MISSING && known[s] != o[s])
+            })
+            .map(Vec::as_slice)
+            .collect();
         let mut votes = vec![[0.0f64; 2]; data.width];
         for (r, &count) in data.rows.iter().zip(&data.counts) {
             let (mut shared, mut agree) = (0usize, true);
@@ -369,6 +444,14 @@ fn complete(row: &[u8], data: &Patterns, fallback: &[u8]) -> Vec<u8> {
                 }
             }
             if agree && shared >= need {
+                let distinguishes = active_others.iter().all(|o| {
+                    (0..data.width).any(|s| {
+                        r[s] != MISSING && known[s] != MISSING && o[s] != MISSING && known[s] != o[s]
+                    })
+                });
+                if !distinguishes {
+                    continue;
+                }
                 for (s, &x) in r.iter().enumerate() {
                     if x != MISSING && known[s] == MISSING {
                         votes[s][usize::from(x)] += count;
@@ -376,6 +459,7 @@ fn complete(row: &[u8], data: &Patterns, fallback: &[u8]) -> Vec<u8> {
                 }
             }
         }
+        let locked_before = (!data.sibling_groups.is_empty()).then(|| known.clone());
         let mut grew = false;
         for (s, v) in votes.iter().enumerate() {
             if known[s] == MISSING && v[0] + v[1] > 0.0 {
@@ -383,20 +467,29 @@ fn complete(row: &[u8], data: &Patterns, fallback: &[u8]) -> Vec<u8> {
                 grew = true;
             }
         }
+        if let Some(ref locked) = locked_before {
+            resolve_siblings(&mut known, &data.sibling_groups, Some(&votes), Some(locked));
+        }
         if !grew {
             break;
         }
     }
-    known
+    let locked_before = (!data.sibling_groups.is_empty()).then(|| known.clone());
+    let mut completed: Vec<u8> = known
         .iter()
         .zip(fallback)
         .map(|(&k, &f)| if k == MISSING { f } else { k })
-        .collect()
+        .collect();
+    if let Some(ref locked) = locked_before {
+        resolve_siblings(&mut completed, &data.sibling_groups, None, Some(locked));
+    }
+    completed
 }
 
-/// Merges two haplotypes into one (alternate wherever either has it) while the loss in likelihood is
-/// less than what keeping them apart is worth: a split of one real haplotype, which happens when few
-/// molecules span both halves, fits worse than the whole.
+/// Merges two haplotypes into one (alternate wherever either has it, or from the higher-weight
+/// haplotype on long reads) while the loss in likelihood is less than what keeping them apart is
+/// worth: a split of one real haplotype, which happens when few molecules span both halves, fits
+/// worse than the whole.
 fn merge_pairs(model: &mut Model, loglik: &mut f64, data: &Patterns) {
     let ln_n = data.total.max(2.0).ln();
     loop {
@@ -412,11 +505,28 @@ fn merge_pairs(model: &mut Model, loglik: &mut f64, data: &Patterns) {
                 }
                 let apart = hamming(&model.haps[a], &model.haps[b]);
                 let mut candidate = model.clone();
-                let merged: Vec<u8> = model.haps[a]
-                    .iter()
-                    .zip(&model.haps[b])
-                    .map(|(x, y)| x | y)
-                    .collect();
+                let merged: Vec<u8> = if model.robust {
+                    if model.pi[a] >= model.pi[b] {
+                        model.haps[a].clone()
+                    } else {
+                        model.haps[b].clone()
+                    }
+                } else {
+                    let mut v: Vec<u8> = model.haps[a]
+                        .iter()
+                        .zip(&model.haps[b])
+                        .map(|(x, y)| x | y)
+                        .collect();
+                    if !data.sibling_groups.is_empty() {
+                        let dom = if model.pi[a] >= model.pi[b] {
+                            &model.haps[a]
+                        } else {
+                            &model.haps[b]
+                        };
+                        resolve_siblings(&mut v, &data.sibling_groups, None, Some(dom));
+                    }
+                    v
+                };
                 candidate.haps[a] = merged;
                 candidate.pi[a] = model.pi[a] + model.pi[b];
                 candidate.ids[a] = model.ids[a].or(model.ids[b]);
@@ -465,6 +575,60 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)
             ids: vec![None],
             seed_bits: Vec::new(),
         }
+    } else if cfg.reads.long_reads {
+        let fallback = majority_haplotype(data);
+        let unseeded = reconstruct(data, cfg, &[]);
+        let total: f64 = seeds.iter().map(|s| s.1).sum();
+        let mut order: Vec<usize> = (0..seeds.len()).collect();
+        order.sort_by(|&a, &b| seeds[b].1.partial_cmp(&seeds[a].1).expect("finite"));
+        let mut used_unseeded = vec![false; unseeded.haps.len()];
+        let mut initial_haps = vec![Vec::new(); seeds.len()];
+        for idx in order {
+            let bits = &seeds[idx].0;
+            let mut best_u: Option<usize> = None;
+            let mut best_d = usize::MAX;
+            let mut second_d = usize::MAX;
+            for (ui, uhap) in unseeded.haps.iter().enumerate() {
+                let d = bits
+                    .iter()
+                    .zip(uhap)
+                    .filter(|(&b, &u)| b != MISSING && b != u)
+                    .count();
+                if d < best_d {
+                    second_d = best_d;
+                    best_d = d;
+                    best_u = Some(ui);
+                } else if d < second_d {
+                    second_d = d;
+                }
+            }
+            let matched_u = best_u.filter(|&ui| {
+                !used_unseeded[ui] && best_d <= 1 && second_d.saturating_sub(best_d) >= 2
+            });
+            if let Some(ui) = matched_u {
+                used_unseeded[ui] = true;
+            }
+            let seed_fallback: &[u8] = matched_u.map_or(&fallback, |ui| &unseeded.haps[ui]);
+            let others: Vec<Vec<u8>> = (0..seeds.len())
+                .filter(|&k| k != idx)
+                .map(|k| {
+                    if initial_haps[k].is_empty() {
+                        seeds[k].0.clone()
+                    } else {
+                        initial_haps[k].clone()
+                    }
+                })
+                .collect();
+            initial_haps[idx] = complete(bits, data, &others, seed_fallback);
+        }
+        Model {
+            robust: cfg.reads.long_reads,
+            haps: initial_haps,
+            pi: seeds.iter().map(|s| s.1 / total).collect(),
+            eps: cfg.error_rate,
+            ids: (0..seeds.len()).map(Some).collect(),
+            seed_bits: seeds.iter().map(|s| s.0.clone()).collect(),
+        }
     } else {
         let fallback = majority_haplotype(data);
         let total: f64 = seeds.iter().map(|s| s.1).sum();
@@ -472,7 +636,7 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)
             robust: cfg.reads.long_reads,
             haps: seeds
                 .iter()
-                .map(|(bits, _)| complete(bits, data, &fallback))
+                .map(|(bits, _)| complete(bits, data, &[], &fallback))
                 .collect(),
             pi: seeds.iter().map(|s| s.1 / total).collect(),
             eps: cfg.error_rate,
@@ -525,7 +689,16 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)
                 .iter()
                 .min_by_key(|h| mismatches(row, h).1)
                 .expect("one haplotype at least");
-            let hap = complete(row, data, nearest);
+            let hap = complete(
+                row,
+                data,
+                if cfg.reads.long_reads {
+                    &model.haps
+                } else {
+                    &[]
+                },
+                nearest,
+            );
             let mask = hap_mask(&hap, data.words);
             let ln_share = (data.counts[idx] / data.total).clamp(0.01, 0.5).ln();
             let (mut better, mut gain) = (0.0, 0.0);
@@ -616,6 +789,40 @@ impl XorShift {
     }
 }
 
+/// Long reads: posterior share weighted by informed sites (`data.seen`) approximates base/depth
+/// share rather than unweighted molecule counts; short reads keep molecule counts unchanged.
+fn site_weighted_pi(model: &Model, data: &Patterns) -> Vec<f64> {
+    if !model.robust || model.haps.len() <= 1 || data.total <= 0.0 {
+        return model.pi.clone();
+    }
+    let k = model.haps.len();
+    let scorer = Scorer::new(model, data.words);
+    let mut terms = vec![0.0; k];
+    let mut weight = vec![0.0; k];
+    for i in 0..data.rows.len() {
+        let count = data.counts[i];
+        if count <= 0.0 {
+            continue;
+        }
+        scorer.terms(data, i, &mut terms);
+        let lse = log_sum_exp(&terms);
+        let w = count * f64::from(data.seen[i].max(1));
+        for h in 0..k {
+            let r = (terms[h] - lse).exp();
+            if r >= 1e-6 {
+                weight[h] += w * r;
+            }
+        }
+    }
+    let norm: f64 = weight.iter().sum();
+    if norm > 0.0 {
+        weight.iter_mut().for_each(|p| *p /= norm);
+        weight
+    } else {
+        model.pi.clone()
+    }
+}
+
 /// 95% percentile interval of each haplotype's frequency, bootstrapping the molecules.
 fn frequency_intervals(model: &Model, data: &Patterns, seed: u64) -> Vec<(f64, f64)> {
     let mut rng = XorShift(seed | 1);
@@ -629,7 +836,8 @@ fn frequency_intervals(model: &Model, data: &Patterns, seed: u64) -> Vec<(f64, f
         let sample = data.with_counts(counts);
         let mut replicate = model.clone();
         fit(&mut replicate, &sample, true, 60);
-        for (h, p) in replicate.pi.iter().enumerate() {
+        let pi = site_weighted_pi(&replicate, &sample);
+        for (h, p) in pi.iter().enumerate() {
             draws[h].push(*p);
         }
     }
@@ -900,69 +1108,373 @@ struct Block {
     total: f64,
 }
 
-/// For every reference position, the fraction of covering reads that delete it (0 where fewer than 10 reads cover it).
-fn deleted_fractions(
-    bam_path: &Path,
+const COALESCE_GAP: usize = 100;
+const ASSIGN_MIN_POSTERIOR: f64 = 0.80;
+const ASSIGN_MIN_MARGIN: f64 = 0.20;
+
+/// Mask long-read sites within `MASK_WINDOW` bp of any reference position where at least
+/// `MASK_DELETED` of covering reads delete the base (requiring at least 10 covering reads).
+fn mask_deleted_sites(
+    bam: &mut bam::IndexedReader,
+    sites: &mut Vec<Site>,
     reads: &HaplotypeConfig,
-) -> Result<HashMap<String, Vec<f32>>> {
+) -> Result<usize> {
     use bam::record::Cigar;
-    let mut reader = bam::Reader::from_path(bam_path)
-        .with_context(|| format!("opening {}", bam_path.display()))?;
-    let names: Vec<String> = reader
-        .header()
-        .target_names()
-        .iter()
-        .map(|n| String::from_utf8_lossy(n).into_owned())
-        .collect();
-    let lengths: Vec<usize> = (0..names.len() as u32)
-        .map(|t| reader.header().target_len(t).unwrap_or(0) as usize)
-        .collect();
-    let mut counts: Vec<Vec<(u32, u32)>> = lengths.iter().map(|&l| vec![(0, 0); l]).collect();
-    let mut record = bam::Record::new();
-    while let Some(result) = reader.read(&mut record) {
-        result?;
-        let flags = record.flags();
-        if flags & 0x904 != 0
-            || record.mapq() < reads.min_mapq
-            || (reads.exclude_duplicates && flags & 0x400 != 0)
-        {
-            continue;
-        }
-        let Ok(tid) = usize::try_from(record.tid()) else {
+    if sites.is_empty() {
+        return Ok(0);
+    }
+    let header = bam.header().clone();
+    let mut intervals_by_tid: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+    for s in sites.iter() {
+        let Some(tid) = header.tid(s.contig.as_bytes()) else {
             continue;
         };
-        let mut pos = record.pos().max(0) as usize;
-        for op in record.cigar().iter() {
-            match *op {
-                Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
-                    for c in counts[tid].iter_mut().skip(pos).take(n as usize) {
-                        c.1 += 1;
-                    }
-                    pos += n as usize;
+        let contig_len = header.target_len(tid).unwrap_or(0) as usize;
+        if contig_len == 0 {
+            continue;
+        }
+        let lo = (s.pos0 - MASK_WINDOW).max(0) as usize;
+        let hi = ((s.pos0 + MASK_WINDOW).max(0) as usize).min(contig_len - 1);
+        if lo <= hi {
+            intervals_by_tid.entry(tid).or_default().push((lo, hi));
+        }
+    }
+    let mut masked_by_tid: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (tid, mut raw) in intervals_by_tid {
+        raw.sort_unstable();
+        let mut coalesced: Vec<(usize, usize)> = Vec::new();
+        for (lo, hi) in raw {
+            if let Some(last) = coalesced.last_mut() {
+                if lo <= last.1.saturating_add(COALESCE_GAP) {
+                    last.1 = last.1.max(hi);
+                    continue;
                 }
-                Cigar::Del(n) => {
-                    for c in counts[tid].iter_mut().skip(pos).take(n as usize) {
-                        c.0 += 1;
-                        c.1 += 1;
-                    }
-                    pos += n as usize;
+            }
+            coalesced.push((lo, hi));
+        }
+        let mut deleted_pos = Vec::new();
+        for (lo, hi) in coalesced {
+            bam.fetch((tid, lo as i64, (hi + 1) as i64))?;
+            let mut counts = vec![(0u32, 0u32); hi - lo + 1];
+            for result in bam.records() {
+                let record = result?;
+                let flags = record.flags();
+                if flags & 0x904 != 0
+                    || record.mapq() < reads.min_mapq
+                    || (reads.exclude_duplicates && flags & 0x400 != 0)
+                {
+                    continue;
                 }
-                Cigar::RefSkip(n) => pos += n as usize,
-                _ => {}
+                let mut pos = record.pos().max(0) as usize;
+                for op in record.cigar().iter() {
+                    match *op {
+                        Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
+                            let op_len = n as usize;
+                            let start = pos.max(lo);
+                            let end = (pos + op_len).min(hi + 1);
+                            if start < end {
+                                for c in &mut counts[start - lo..end - lo] {
+                                    c.1 += 1;
+                                }
+                            }
+                            pos += op_len;
+                            if pos > hi {
+                                break;
+                            }
+                        }
+                        Cigar::Del(n) => {
+                            let op_len = n as usize;
+                            let start = pos.max(lo);
+                            let end = (pos + op_len).min(hi + 1);
+                            if start < end {
+                                for c in &mut counts[start - lo..end - lo] {
+                                    c.0 += 1;
+                                    c.1 += 1;
+                                }
+                            }
+                            pos += op_len;
+                            if pos > hi {
+                                break;
+                            }
+                        }
+                        Cigar::RefSkip(n) => {
+                            pos += n as usize;
+                            if pos > hi {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (offset, (d, n)) in counts.into_iter().enumerate() {
+                if n >= 10 && (d as f32 / n as f32) >= MASK_DELETED as f32 {
+                    deleted_pos.push(lo + offset);
+                }
+            }
+        }
+        if !deleted_pos.is_empty() {
+            masked_by_tid.insert(tid, deleted_pos);
+        }
+    }
+    let before = sites.len();
+    sites.retain(|s| {
+        let Some(tid) = header.tid(s.contig.as_bytes()) else {
+            return true;
+        };
+        let Some(deleted) = masked_by_tid.get(&tid) else {
+            return true;
+        };
+        let contig_len = header.target_len(tid).unwrap_or(0) as usize;
+        if contig_len == 0 {
+            return true;
+        }
+        let lo = (s.pos0 - MASK_WINDOW).max(0) as usize;
+        let hi = ((s.pos0 + MASK_WINDOW).max(0) as usize).min(contig_len - 1);
+        if lo > hi {
+            return true;
+        }
+        let idx = deleted.partition_point(|&p| p < lo);
+        !(idx < deleted.len() && deleted[idx] <= hi)
+    });
+    Ok(before - sites.len())
+}
+
+/// Scores every molecule overlapping each reconstructed block against its haplotypes and writes
+/// confident assignments (posterior >= 0.80, margin >= 0.20, and strictly better likelihood than
+/// the runner-up) or `unassigned`.
+fn write_read_assignments(
+    bam: &mut bam::IndexedReader,
+    reference: &HashMap<String, Vec<u8>>,
+    primers: &crate::reference::Intervals,
+    sites: &[Site],
+    blocks: &[Block],
+    cfg: &ReconstructConfig,
+    path: &Path,
+    summary: &mut ReconstructSummary,
+) -> Result<()> {
+    let header = bam.header().clone();
+    let eps = cfg.error_rate.clamp(1e-12, 1.0 - 1e-12);
+    let ln_match = (1.0 - eps).ln();
+    let ln_miss = eps.ln();
+    let mut out = std::io::BufWriter::new(
+        std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?,
+    );
+    writeln!(
+        out,
+        "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches"
+    )?;
+    let mut cached_contig: Option<(String, Vec<u8>)> = None;
+    for (block_idx, block) in blocks.iter().enumerate() {
+        let b_num = block_idx + 1;
+        let Some(tid) = header.tid(block.contig.as_bytes()) else {
+            bail!("VCF contig {} is absent from the BAM", block.contig);
+        };
+        let seq = match &cached_contig {
+            Some((name, seq)) if name == &block.contig => seq,
+            _ => {
+                let upper = reference[&block.contig].to_ascii_uppercase();
+                cached_contig = Some((block.contig.clone(), upper));
+                &cached_contig.as_ref().expect("just set").1
+            }
+        };
+        let block_sites: Vec<Site> = block.sites.iter().map(|&s| sites[s].clone()).collect();
+        let lo = block_sites[0].pos0.max(0);
+        let hi = block_sites
+            .iter()
+            .map(|s| s.pos0 + s.reference.len() as i64 + 1)
+            .max()
+            .unwrap_or(lo + 1);
+        bam.fetch((tid, lo, hi))?;
+        let mut molecules: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut by_name: HashMap<String, usize> = HashMap::new();
+        let mut states = vec![haplotype::NA; block_sites.len()];
+        for result in bam.records() {
+            let rec = result?;
+            if crate::bam_io::is_unusable(&rec, cfg.reads.min_mapq, cfg.reads.exclude_duplicates) {
+                continue;
+            }
+            states.fill(haplotype::NA);
+            haplotype::read_states(&rec, &block_sites, seq, &cfg.reads, primers, &mut states);
+            if states
+                .iter()
+                .all(|&s| s != haplotype::REF && s != haplotype::ALT)
+            {
+                continue;
+            }
+            let name = String::from_utf8_lossy(rec.qname()).into_owned();
+            let entry = if let Some(&idx) = by_name.get(&name) {
+                &mut molecules[idx].1
+            } else {
+                let idx = molecules.len();
+                by_name.insert(name.clone(), idx);
+                molecules.push((name, vec![haplotype::NA; block_sites.len()]));
+                &mut molecules[idx].1
+            };
+            for (slot, &s) in entry.iter_mut().zip(&states) {
+                *slot = match (*slot, s) {
+                    (x, haplotype::NA) => x,
+                    (haplotype::NA, y) => y,
+                    (x, y) if x == y => x,
+                    _ => haplotype::CONFLICT,
+                };
+            }
+        }
+        let k = block.rows.len();
+        let mut ln_lik = vec![0.0; k];
+        let mut terms = vec![0.0; k];
+        let mut mismatches = vec![0usize; k];
+        for (read_name, mol_states) in molecules {
+            let informative = mol_states
+                .iter()
+                .filter(|&&s| s == haplotype::REF || s == haplotype::ALT)
+                .count();
+            if informative == 0 {
+                continue;
+            }
+            for (h, (bits, freq, _, _)) in block.rows.iter().enumerate() {
+                let mut mm = 0usize;
+                for (&ms, &hb) in mol_states.iter().zip(bits) {
+                    let allele = match ms {
+                        haplotype::REF => 0,
+                        haplotype::ALT => 1,
+                        _ => continue,
+                    };
+                    if allele != hb {
+                        mm += 1;
+                    }
+                }
+                mismatches[h] = mm;
+                let matches = informative - mm;
+                let ll = matches as f64 * ln_match + mm as f64 * ln_miss;
+                ln_lik[h] = ll;
+                terms[h] = freq.max(1e-300).ln() + ll;
+            }
+            let lse = log_sum_exp(&terms);
+            let mut order: Vec<usize> = (0..k).collect();
+            order.sort_by(|&a, &b| terms[b].partial_cmp(&terms[a]).expect("finite"));
+            let h1 = order[0];
+            let p1 = (terms[h1] - lse).exp();
+            let (margin, like_better) = if k > 1 {
+                let h2 = order[1];
+                let p2 = (terms[h2] - lse).exp();
+                (p1 - p2, ln_lik[h1] > ln_lik[h2] + 1e-12)
+            } else {
+                (1.0, true)
+            };
+            if like_better && p1 >= ASSIGN_MIN_POSTERIOR && margin >= ASSIGN_MIN_MARGIN {
+                summary.assigned_reads += 1;
+                writeln!(
+                    out,
+                    "{read_name}\t{}\t{b_num}\tH{}\tb{b_num}/H{}\t{p1:.6}\t{margin:.6}\t{informative}\t{}",
+                    block.contig,
+                    h1 + 1,
+                    h1 + 1,
+                    mismatches[h1],
+                )?;
+            } else {
+                summary.unassigned_reads += 1;
+                writeln!(
+                    out,
+                    "{read_name}\t{}\t{b_num}\tunassigned\tunassigned\t{p1:.6}\t{margin:.6}\t{informative}\t{}",
+                    block.contig,
+                    mismatches[h1],
+                )?;
             }
         }
     }
-    Ok(names
-        .into_iter()
-        .zip(counts)
-        .map(|(name, c)| {
-            let f = c
-                .into_iter()
-                .map(|(d, n)| if n >= 10 { d as f32 / n as f32 } else { 0.0 })
-                .collect();
-            (name, f)
-        })
-        .collect())
+    out.flush()?;
+    Ok(())
+}
+
+/// Writes reconstructed haplotype sequences over each block's genomic span in FASTA format.
+fn write_haplotype_fasta(
+    reference: &HashMap<String, Vec<u8>>,
+    sites: &[Site],
+    blocks: &[Block],
+    path: &Path,
+) -> Result<()> {
+    let mut out = std::io::BufWriter::new(
+        std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?,
+    );
+    for (block_idx, block) in blocks.iter().enumerate() {
+        let block_num = block_idx + 1;
+        let members: Vec<&Site> = block.sites.iter().map(|&s| &sites[s]).collect();
+        if members.is_empty() {
+            continue;
+        }
+        let Some(ref_seq) = reference.get(&block.contig) else {
+            bail!("VCF contig {} is absent from the reference FASTA", block.contig);
+        };
+        let start0 = (members[0].pos0.max(0) as usize).min(ref_seq.len());
+        let end0 = members
+            .iter()
+            .map(|s| s.pos0.max(0) as usize + s.reference.len())
+            .max()
+            .unwrap_or(start0 + 1)
+            .max(start0)
+            .min(ref_seq.len());
+        let first = start0 + 1;
+        let last = end0;
+        let inf = block.total.round() as usize;
+        let n_sites = members.len();
+        for (rank, (bits, freq, lo, hi)) in block.rows.iter().enumerate() {
+            let rank_num = rank + 1;
+            let mut seq = ref_seq[start0..end0].to_ascii_uppercase();
+            let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+            for (&b, s) in bits.iter().zip(&members) {
+                if b != 1 {
+                    continue;
+                }
+                let p = usize::try_from(s.pos0.max(0)).unwrap_or(0);
+                if p < start0 {
+                    continue;
+                }
+                if s.reference.len() == 1 && s.alt.len() == 1 {
+                    let idx = p - start0;
+                    if idx < seq.len() {
+                        edits.push((idx, idx + 1, vec![s.alt[0].to_ascii_uppercase()]));
+                    }
+                } else if s.alt.len() == 1 && s.reference.len() > 1 {
+                    let start = p + 1 - start0;
+                    let end = (p + s.reference.len() - start0).min(seq.len());
+                    if start < end {
+                        edits.push((start, end, Vec::new()));
+                    }
+                } else if s.reference.len() == 1 && s.alt.len() > 1 {
+                    let at = p + 1 - start0;
+                    if at <= seq.len() {
+                        edits.push((at, at, s.alt[1..].to_ascii_uppercase()));
+                    }
+                }
+            }
+            edits.sort_by_key(|e| (e.0, e.1));
+            let mut kept_edits: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(edits.len());
+            for (start, end, rep) in edits {
+                if let Some((ps, pe, _)) = kept_edits.last() {
+                    if start < *pe || (start == end && *ps == *pe && start == *ps) {
+                        continue;
+                    }
+                }
+                kept_edits.push((start, end, rep));
+            }
+            for (start, end, rep) in kept_edits.into_iter().rev() {
+                seq.splice(start..end, rep);
+            }
+            let mol = (freq * block.total).round() as usize;
+            writeln!(
+                out,
+                ">b{block_num}_H{rank_num} contig={} span={first}..{last} frequency={freq:.6} ci={lo:.6}..{hi:.6} molecules={mol} informative_molecules={inf} n_sites={n_sites}",
+                block.contig
+            )?;
+            for chunk in seq.chunks(80) {
+                out.write_all(chunk)?;
+                writeln!(out)?;
+            }
+        }
+    }
+    out.flush()?;
+    Ok(())
 }
 
 pub fn run(
@@ -978,36 +1490,23 @@ pub fn run(
         None => crate::reference::Intervals::default(),
     };
     let mut hap_summary = haplotype::HaplotypeSummary::default();
-    let sites = haplotype::load_sites(vcf_path, &reference, &mut hap_summary, true)?;
-    let mut sites = sites;
+    let mut sites = haplotype::load_sites(vcf_path, &reference, &mut hap_summary, true)?;
+    let mut bam = bam::IndexedReader::from_path(bam_path)
+        .with_context(|| format!("opening {}", bam_path.display()))?;
+    let header = bam.header().clone();
     let masked = if cfg.reads.long_reads {
-        let before = sites.len();
-        let deleted = deleted_fractions(bam_path, &cfg.reads)?;
-        sites.retain(|s| {
-            let Some(d) = deleted.get(&s.contig) else {
-                return true;
-            };
-            let (lo, hi) = (
-                (s.pos0 - MASK_WINDOW).max(0) as usize,
-                (s.pos0 + MASK_WINDOW) as usize,
-            );
-            !d[lo.min(d.len())..(hi + 1).min(d.len())]
-                .iter()
-                .any(|&f| f >= MASK_DELETED as f32)
-        });
-        before - sites.len()
+        mask_deleted_sites(&mut bam, &mut sites, &cfg.reads)?
     } else {
         0
     };
     let mut summary = ReconstructSummary {
         masked,
         sites: sites.len(),
+        unsupported: hap_summary.unsupported,
+        conflicting: hap_summary.multiallelic,
         kept_local: cfg.keep_local,
         ..Default::default()
     };
-    let mut bam = bam::IndexedReader::from_path(bam_path)
-        .with_context(|| format!("opening {}", bam_path.display()))?;
-    let header = bam.header().clone();
     let max_ref = sites
         .iter()
         .map(|s| s.reference.len() as i64)
@@ -1072,6 +1571,23 @@ pub fn run(
             );
             let component_sites: Vec<usize> = component.members.iter().map(|&s| i + s).collect();
             data.pos = component_sites.iter().map(|&s| sites[s].pos0).collect();
+            let mut sib_k = 0usize;
+            while sib_k < component_sites.len() {
+                let pos0 = sites[component_sites[sib_k]].pos0;
+                let mut sib_end = sib_k + 1;
+                while sib_end < component_sites.len() && sites[component_sites[sib_end]].pos0 == pos0 {
+                    sib_end += 1;
+                }
+                if sib_end - sib_k >= 2 {
+                    let group: Vec<usize> = (sib_k..sib_end)
+                        .filter(|&s| !sites[component_sites[s]].siblings.is_empty())
+                        .collect();
+                    if group.len() >= 2 {
+                        data.sibling_groups.push(group);
+                    }
+                }
+                sib_k = sib_end;
+            }
             let chain = continues(&chains, &component_sites, &contig);
             if let Some(c) = chain {
                 if component_sites
@@ -1141,12 +1657,13 @@ pub fn run(
                 model.ids.iter().map(|id| id.map(|j| carried[j])).collect();
             let intervals =
                 frequency_intervals(&model, &data, 0x9E37_79B9_7F4A_7C15 ^ (i as u64) << 8);
+            let freq = site_weighted_pi(&model, &data);
             let index = fitted.len();
             fitted.push(Fitted {
                 contig: contig.clone(),
                 sites: component_sites,
                 haps: model.haps,
-                freq: model.pi,
+                freq,
                 ci: intervals,
                 total: data.total,
             });
@@ -1254,18 +1771,51 @@ pub fn run(
     }
     summary.unlinked_sites = linked.iter().filter(|&&l| !l).count();
     out.flush()?;
+    if let Some(assign_path) = &cfg.read_assignments {
+        write_read_assignments(
+            &mut bam,
+            &reference,
+            &primers,
+            &sites,
+            &blocks,
+            cfg,
+            assign_path,
+            &mut summary,
+        )?;
+    }
+    if let Some(fasta_path) = &cfg.fasta {
+        write_haplotype_fasta(&reference, &sites, &blocks, fasta_path)?;
+    }
     Ok(summary)
 }
 
 pub fn render_summary(s: &ReconstructSummary) -> String {
+    let mut notes = Vec::new();
+    if s.unsupported > 0 {
+        notes.push(format!("{} unsupported types", s.unsupported));
+    }
+    if s.conflicting > 0 {
+        notes.push(format!("{} overlapping indels skipped", s.conflicting));
+    }
+    if s.masked > 0 {
+        notes.push(format!("{} beside heavily deleted bases left out", s.masked));
+    }
+    let excluded = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join(", "))
+    };
+    let reads_line = if s.assigned_reads + s.unassigned_reads > 0 {
+        format!(
+            "  Reads assigned: {} ({} unassigned)\n",
+            s.assigned_reads, s.unassigned_reads
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "  Alleles read: {}{}; {} linked into {} blocks (widest {} bp), {} unlinked\n  Blocks: {} joined from several windows, {} from one window, {} of rare haplotypes followed across windows; {} rare haplotypes below 5% seen in one window only{}\n  Haplotypes reconstructed: {}\n  i Joins stop where two major haplotypes agree over a stretch longer than a fragment; haplotypes rarer\n    than the error rate of the alleles they combine cannot be told from errors (--error-rate).\n",
+        "  Alleles read: {}{excluded}; {} linked into {} blocks (widest {} bp), {} unlinked\n  Blocks: {} joined from several windows, {} from one window, {} of rare haplotypes followed across windows; {} rare haplotypes below 5% seen in one window only{}\n  Haplotypes reconstructed: {}\n{reads_line}  i Joins stop where two major haplotypes agree over a stretch longer than a fragment; haplotypes rarer\n    than the error rate of the alleles they combine cannot be told from errors (--error-rate).\n",
         s.sites,
-        if s.masked > 0 {
-            format!(" ({} beside heavily deleted bases left out)", s.masked)
-        } else {
-            String::new()
-        },
         s.sites - s.unlinked_sites,
         s.components,
         s.widest,
@@ -1297,6 +1847,8 @@ mod tests {
             max_haplotypes: 8,
             error_rate: 0.01,
             keep_local: false,
+            read_assignments: None,
+            fasta: None,
         }
     }
 
@@ -1329,5 +1881,527 @@ mod tests {
             (&[0, 0, 1], 3.0),
         ]);
         assert_eq!(reconstruct(&d, &cfg(), &[]).haps.len(), 1);
+    }
+
+    #[test]
+    fn seeded_rare_haplotype_survives_conserved_overlap_without_tip_hijacking() {
+        let mut c = cfg();
+        c.reads.long_reads = true;
+        c.reads.min_haplotype_fraction = 0.005;
+
+        // 4 haplotypes across 12 sites: 0..4 are the W1-W2 overlap; 4..7 are conserved
+        // between h2 (25%) and h4 (3%); 7..12 distinguish h4 from h1/h2/h3.
+        let h1 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; // 55%
+        let h2 = [1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0]; // 25%
+        let h3 = [0, 1, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0]; // 17%
+        let h4 = [1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1]; //  3%
+
+        let slice = |hap: &[u8; 12], from: usize, to: usize| -> Vec<u8> {
+            (0..12)
+                .map(|s| if (from..to).contains(&s) { hap[s] } else { MISSING })
+                .collect()
+        };
+
+        let mut rows: Vec<(Vec<u8>, f64)> = Vec::new();
+        for (hap, n_left, n_tip, n_bridge) in [
+            (&h1, 275.0, 275.0, 110.0),
+            (&h2, 125.0, 125.0, 50.0),
+            (&h3, 85.0, 85.0, 34.0),
+            (&h4, 15.0, 15.0, 8.0),
+        ] {
+            // Left reads covering overlap and conserved stretch (0..8)
+            rows.push((slice(hap, 0, 8), n_left));
+            // Tip reads starting inside the conserved stretch (4..12): h2 and h4 are
+            // identical on 4..7, so h2 tip reads outnumber h4 125 to 15.
+            rows.push((slice(hap, 4, 12), n_tip));
+            // Bridging reads covering distinguishing overlap sites through site 10 (1..10)
+            rows.push((slice(hap, 1, 10), n_bridge));
+        }
+        let d = Patterns::new(
+            12,
+            rows.iter().map(|(r, _)| r.clone()).collect(),
+            rows.iter().map(|(_, w)| *w).collect(),
+        );
+        let seeds = vec![
+            (slice(&h1, 0, 4), 0.55),
+            (slice(&h2, 0, 4), 0.25),
+            (slice(&h3, 0, 4), 0.17),
+            (slice(&h4, 0, 4), 0.03),
+        ];
+        let m = reconstruct(&d, &c, &seeds);
+        assert_eq!(m.haps.len(), 4, "{:?}", m.haps);
+        let found_h4 = m.haps.iter().position(|h| h == &h4);
+        assert!(
+            found_h4.is_some(),
+            "expected exact h4 {:?}, got {:?}",
+            h4,
+            m.haps
+        );
+    }
+
+    #[test]
+    fn five_haplotypes_over_five_kb_window_with_short_long_reads_recover_three_percent() {
+        // Mimics S3x Window 2 -> Window 3 geometry: 120 sites across 4800 bp (40 bp spacing),
+        // 1300 bp reads (~32 sites per read), 5 haplotypes (55, 25, 12, 5, 3%), including a
+        // 600 bp conserved gap between h2 (25%) and h4 (3%) right past the overlap boundary.
+        let mut c = cfg();
+        c.reads.long_reads = true;
+        c.reads.min_haplotype_fraction = 0.005;
+
+        let n_sites = 120usize;
+        let mut rng = XorShift(42);
+        let mut haps = vec![vec![0u8; n_sites]; 5];
+        for s in 0..n_sites {
+            for h in 0..5 {
+                if rng.next() < 0.35 {
+                    haps[h][s] = 1;
+                }
+            }
+        }
+        // Make h4 (index 4, 3%) close to h2 (index 1, 25%), differing every ~8-15 sites,
+        // and explicitly sharing a 14-site (560 bp) conserved block right after site 60.
+        haps[4] = haps[1].clone();
+        for s in (4..60).step_by(9) {
+            haps[4][s] ^= 1;
+        }
+        for s in [75, 84, 93, 102, 111, 117] {
+            haps[4][s] ^= 1;
+        }
+        let freqs: [f64; 5] = [0.55, 0.25, 0.12, 0.05, 0.03];
+        let total_reads = 2000usize;
+        let read_sites = 33usize; // ~1320 bp at 40 bp/site
+        let mut counts_map: HashMap<Vec<u8>, f64> = HashMap::new();
+        for h in 0..5 {
+            let n_h = (total_reads as f64 * freqs[h]).round() as usize;
+            for r in 0..n_h {
+                let start = (r * (n_sites - read_sites / 2)) / n_h.max(1);
+                let end = (start + read_sites).min(n_sites);
+                let start = start.min(n_sites - 10);
+                let row: Vec<u8> = (0..n_sites)
+                    .map(|s| if s >= start && s < end { haps[h][s] } else { MISSING })
+                    .collect();
+                *counts_map.entry(row).or_insert(0.0) += 1.0;
+            }
+        }
+        let mut rows: Vec<(Vec<u8>, f64)> = counts_map.into_iter().collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut d = Patterns::new(
+            n_sites,
+            rows.iter().map(|(r, _)| r.clone()).collect(),
+            rows.iter().map(|(_, w)| *w).collect(),
+        );
+        d.pos = (0..n_sites).map(|s| (s * 40) as i64).collect();
+
+        // First verify unseeded recovers all 5 exact haplotypes
+        let unseeded = reconstruct(&d, &c, &[]);
+        assert_eq!(unseeded.haps.len(), 5, "unseeded lost a hap: {}", unseeded.haps.len());
+        assert!(unseeded.haps.contains(&haps[4]), "unseeded missed exact h4");
+
+        // Now verify seeded with sites 0..60 known preserves exact h4 across sites 60..120
+        let seeds: Vec<(Vec<u8>, f64)> = (0..5)
+            .map(|h| {
+                let sbits: Vec<u8> = (0..n_sites)
+                    .map(|s| if s < 60 { haps[h][s] } else { MISSING })
+                    .collect();
+                (sbits, freqs[h])
+            })
+            .collect();
+        let seeded = reconstruct(&d, &c, &seeds);
+        assert_eq!(seeded.haps.len(), 5, "seeded lost a hap: {}", seeded.haps.len());
+        assert!(seeded.haps.contains(&haps[4]), "seeded corrupted h4");
+    }
+
+    #[test]
+    fn site_weighted_pi_weights_by_informed_sites_only_on_long_reads() {
+        let rows = vec![vec![0, 0, 0, 0, 0, 0, 0, 0], vec![1, 1, 1, 1, 2, 2, 2, 2]];
+        let d = Patterns::new(8, rows, vec![100.0, 100.0]);
+        let model_short = Model {
+            robust: false,
+            haps: vec![vec![0; 8], vec![1; 8]],
+            pi: vec![0.5, 0.5],
+            eps: 0.01,
+            ids: vec![None, None],
+            seed_bits: Vec::new(),
+        };
+        let short_w = site_weighted_pi(&model_short, &d);
+        assert!((short_w[0] - 0.5).abs() < 1e-6);
+
+        let mut model_long = model_short;
+        model_long.robust = true;
+        let long_w = site_weighted_pi(&model_long, &d);
+        assert!((long_w[0] - 2.0 / 3.0).abs() < 1e-3, "{long_w:?}");
+        assert!((long_w[1] - 1.0 / 3.0).abs() < 1e-3, "{long_w:?}");
+    }
+
+    #[test]
+    fn merge_pairs_uses_dominant_haplotype_seed_on_long_reads() {
+        // Major haplotype 000000 (99.99%) plus 1 noisy split read 011111 where BIC penalty
+        // exceeds the likelihood gain of keeping the split; merge_pairs collapses to 000000.
+        let d = data(&[
+            (&[0, 0, 0, 0, 0, 0], 10_000.0),
+            (&[0, 1, 1, 1, 1, 1], 1.0),
+        ]);
+        let mut model = Model {
+            robust: true,
+            haps: vec![vec![0, 0, 0, 0, 0, 0], vec![0, 1, 1, 1, 1, 1]],
+            pi: vec![0.9999, 0.0001],
+            eps: 0.01,
+            ids: vec![None, None],
+            seed_bits: Vec::new(),
+        };
+        let mut ll = total_loglik(&model, &d);
+        merge_pairs(&mut model, &mut ll, &d);
+        assert_eq!(model.haps.len(), 1);
+        assert_eq!(model.haps[0], vec![0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn noisy_chimeric_three_window_chain_keeps_three_percent_haplotype() {
+        // Simulates S3x across 3 overlapping windows (250 sites at 40 bp spacing = 10 kb),
+        // 1300 bp reads (~32 sites), 1% per-base error + 5% chimeric reads, and 5 haplotypes
+        // (55%, 25%, 12%, 5%, 3%) where h4 (3%) is close to h2 (25%).
+        let mut c = cfg();
+        c.reads.long_reads = true;
+        c.reads.min_haplotype_fraction = 0.005;
+
+        let n_sites = 250usize;
+        let mut rng = XorShift(2026);
+        let mut haps = vec![vec![0u8; n_sites]; 5];
+        for s in 0..n_sites {
+            for h in 0..4 {
+                if rng.next() < 0.35 {
+                    haps[h][s] = 1;
+                }
+            }
+        }
+        // h4 (3%) copies h2 (25%) and differs at ~1 site every 350 bp (plus a 580 bp gap in W2-W3)
+        haps[4] = haps[1].clone();
+        for s in (3..140).step_by(9) {
+            haps[4][s] ^= 1;
+        }
+        for s in [154, 163, 172, 181, 190, 200, 210, 220, 230, 240] {
+            haps[4][s] ^= 1;
+        }
+        let freqs: [f64; 5] = [0.55, 0.25, 0.12, 0.05, 0.03];
+        let read_sites = 33usize;
+        let mut raw_reads: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+        for h in 0..5 {
+            let n_h = (3500.0 * freqs[h]).round() as usize;
+            for r in 0..n_h {
+                let start = (r * (n_sites - read_sites)) / n_h.max(1);
+                let end = (start + read_sites).min(n_sites);
+                let mut seq: Vec<u8> = (start..end)
+                    .map(|s| {
+                        let b = haps[h][s];
+                        if rng.next() < 0.01 { b ^ 1 } else { b }
+                    })
+                    .collect();
+                // 5% chimeras spliced from another haplotype
+                if rng.next() < 0.05 {
+                    let other_h = (h + 1) % 4;
+                    let split = seq.len() / 2;
+                    for (off, slot) in seq[split..].iter_mut().enumerate() {
+                        let b = haps[other_h][start + split + off];
+                        *slot = if rng.next() < 0.01 { b ^ 1 } else { b };
+                    }
+                }
+                raw_reads.push((start, end, seq));
+            }
+        }
+
+        // Fit 3 overlapping windows of width 125 sites (5000 bp) with stride 63 (2500 bp):
+        // W1: 0..125, W2: 63..188, W3: 125..250
+        let windows = [(0usize, 125usize), (63usize, 188usize), (125usize, 250usize)];
+        let mut chain_sites: Vec<usize> = Vec::new();
+        let mut chain_haps: Vec<(Vec<u8>, f64)> = Vec::new();
+        for &(w_lo, w_hi) in &windows {
+            let w = w_hi - w_lo;
+            let mut counts_map: HashMap<Vec<u8>, f64> = HashMap::new();
+            for (r_start, r_end, r_seq) in &raw_reads {
+                let ov_lo = (*r_start).max(w_lo);
+                let ov_hi = (*r_end).min(w_hi);
+                if ov_lo >= ov_hi {
+                    continue;
+                }
+                let mut row = vec![MISSING; w];
+                for s in ov_lo..ov_hi {
+                    row[s - w_lo] = r_seq[s - *r_start];
+                }
+                *counts_map.entry(row).or_insert(0.0) += 1.0;
+            }
+            let mut rows: Vec<(Vec<u8>, f64)> = counts_map.into_iter().collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut d = Patterns::new(
+                w,
+                rows.iter().map(|(r, _)| r.clone()).collect(),
+                rows.iter().map(|(_, cnt)| *cnt).collect(),
+            );
+            d.pos = (w_lo..w_hi).map(|s| (s * 40) as i64).collect();
+            let seeds: Vec<(Vec<u8>, f64)> = if chain_sites.is_empty() {
+                Vec::new()
+            } else {
+                // Mirror the `carried` logic from `run`
+                let overlap: Vec<usize> = (w_lo..w_hi)
+                    .filter_map(|s| chain_sites.binary_search(&s).ok())
+                    .collect();
+                let mut order: Vec<usize> = (0..chain_haps.len()).collect();
+                order.sort_by(|&a, &b| chain_haps[b].1.partial_cmp(&chain_haps[a].1).unwrap());
+                let mut kept: Vec<usize> = Vec::new();
+                for a in order {
+                    let apart = if chain_haps[a].1 >= 0.05 {
+                        2
+                    } else {
+                        (overlap.len() / 2).clamp(2, 5)
+                    };
+                    let distinct = kept.iter().all(|&k| {
+                        overlap
+                            .iter()
+                            .filter(|&&ci| chain_haps[a].0[ci] != chain_haps[k].0[ci])
+                            .count()
+                            >= apart
+                    });
+                    assert!(distinct, "lost haplotype {a} at overlap of window {w_lo}..{w_hi}");
+                    kept.push(a);
+                }
+                kept.sort_unstable();
+                kept.into_iter()
+                    .map(|a| {
+                        let bits: Vec<u8> = (w_lo..w_hi)
+                            .map(|s| {
+                                chain_sites
+                                    .binary_search(&s)
+                                    .map_or(MISSING, |ci| chain_haps[a].0[ci])
+                            })
+                            .collect();
+                        (bits, chain_haps[a].1)
+                    })
+                    .collect()
+            };
+            let m = reconstruct(&d, &c, &seeds);
+            assert_eq!(m.haps.len(), 5, "window {w_lo}..{w_hi} got {} haps", m.haps.len());
+            if chain_sites.is_empty() {
+                chain_sites = (w_lo..w_hi).collect();
+                chain_haps = m.haps.into_iter().zip(m.pi).collect();
+            } else {
+                let last = *chain_sites.last().unwrap();
+                let fresh: Vec<usize> = (w_lo..w_hi).filter(|&s| s > last).collect();
+                for (a, ch) in chain_haps.iter_mut().enumerate() {
+                    let h = m.ids.iter().position(|&id| id == Some(a)).unwrap();
+                    for &s in &fresh {
+                        ch.0.push(m.haps[h][s - w_lo]);
+                    }
+                    ch.1 = 0.5 * (ch.1 + m.pi[h]);
+                }
+                chain_sites.extend(fresh);
+            }
+        }
+        assert_eq!(chain_sites.len(), n_sites);
+        assert!(
+            chain_haps.iter().any(|(bits, _)| hamming(bits, &haps[4]) <= 2),
+            "chained haplotypes missed h4"
+        );
+    }
+
+    #[test]
+    fn run_masks_deleted_neighborhood_and_writes_read_assignments() {
+        use rust_htslib::bam::{
+            header::{Header, HeaderRecord},
+            record::{Cigar, CigarString, Record},
+            Format, Writer,
+        };
+
+        let dir = std::env::temp_dir().join(format!("minorcall_rec_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let contig = "ctg";
+        // 300 bp reference
+        let ref_seq: Vec<u8> = b"ACGTACGTAC".iter().copied().cycle().take(300).collect();
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(
+            &ref_path,
+            format!(">{contig}\n{}\n", std::str::from_utf8(&ref_seq).unwrap()),
+        )
+        .unwrap();
+
+        // 4 SNV sites in VCF (1-based pos 31, 81, 151, 241):
+        // - Site at pos0=30 (1-based 31) sits 5 bp from a 50% 1-bp deletion at pos0=35 -> MUST be masked.
+        // - Sites at pos0=80, 150, 240 (1-based 81, 151, 241):
+        //   * H1 (~70%): REF (0, 0, 0)
+        //   * H2 (~30%): ALT at 80 and 240, REF at 150 -> (1, 0, 1)
+        let alt_base = |b: u8| match b {
+            b'A' => b'G',
+            b'C' => b'T',
+            b'G' => b'A',
+            _ => b'C',
+        };
+        let vcf_path = dir.join("calls.vcf");
+        let mut vcf = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=ctg,length=300>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        );
+        for &p0 in &[30usize, 80, 150, 240] {
+            let r = ref_seq[p0] as char;
+            let a = alt_base(ref_seq[p0]) as char;
+            vcf.push_str(&format!("{contig}\t{}\t.\t{r}\t{a}\t.\tPASS\t.\n", p0 + 1));
+        }
+        std::fs::write(&vcf_path, vcf).unwrap();
+
+        // Build coordinate-sorted BAM + BAI
+        let mut header = Header::new();
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", contig).push_tag(b"LN", 300);
+        header.push_record(&sq);
+
+        let bam_path = dir.join("reads.bam");
+        {
+            let mut writer = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+            let make_rec = |name: &str, pos0: i64, seq: &[u8], cigar: CigarString| {
+                let mut rec = Record::new();
+                rec.set(name.as_bytes(), Some(&cigar), seq, &vec![30u8; seq.len()]);
+                rec.set_tid(0);
+                rec.set_pos(pos0);
+                rec.set_mapq(60);
+                rec
+            };
+
+            // 70 H1 reads spanning 0..300 (with 15 of them carrying a 1D at pos0=35? Wait: put 50% deletion at 35 across H1+H2)
+            for idx in 0..70usize {
+                let mut seq = ref_seq.clone();
+                if idx < 35 {
+                    // Delete base at pos0=35 -> 35M1D264M
+                    seq.remove(35);
+                    let cigar = CigarString(vec![Cigar::Match(35), Cigar::Del(1), Cigar::Match(264)]);
+                    writer.write(&make_rec(&format!("h1_{idx:02}"), 0, &seq, cigar)).unwrap();
+                } else {
+                    let cigar = CigarString(vec![Cigar::Match(300)]);
+                    writer.write(&make_rec(&format!("h1_{idx:02}"), 0, &seq, cigar)).unwrap();
+                }
+            }
+            // 30 H2 reads spanning 0..300 (ALT at 80 and 240; REF at 150)
+            for idx in 0..30usize {
+                let mut seq = ref_seq.clone();
+                seq[80] = alt_base(ref_seq[80]);
+                seq[240] = alt_base(ref_seq[240]);
+                if idx < 15 {
+                    seq.remove(35);
+                    let cigar = CigarString(vec![Cigar::Match(35), Cigar::Del(1), Cigar::Match(264)]);
+                    writer.write(&make_rec(&format!("h2_{idx:02}"), 0, &seq, cigar)).unwrap();
+                } else {
+                    let cigar = CigarString(vec![Cigar::Match(300)]);
+                    writer.write(&make_rec(&format!("h2_{idx:02}"), 0, &seq, cigar)).unwrap();
+                }
+            }
+            // 2 ambiguous reads covering only pos 120..200 (only shared site 150 where H1 == H2 == REF)
+            for idx in 0..2usize {
+                let seq = ref_seq[120..200].to_vec();
+                let cigar = CigarString(vec![Cigar::Match(80)]);
+                writer.write(&make_rec(&format!("ambig_{idx}"), 120, &seq, cigar)).unwrap();
+            }
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        let out_tsv = dir.join("haplotypes.tsv");
+        let assign_tsv = dir.join("assignments.tsv");
+        let fasta_path = dir.join("haplotypes.fa");
+        let mut c = cfg();
+        c.reads.long_reads = true;
+        c.reads.max_span = 2000;
+        c.reads.min_haplotype_fraction = 0.005;
+        c.read_assignments = Some(assign_tsv.clone());
+        c.fasta = Some(fasta_path.clone());
+
+        let summary = run(&ref_path, &bam_path, &vcf_path, &out_tsv, &c).unwrap();
+        assert_eq!(summary.masked, 1, "expected pos 31 near deletion at 36 to be masked");
+        assert_eq!(summary.sites, 3);
+        assert_eq!(summary.haplotypes, 2);
+        assert_eq!(summary.assigned_reads, 100, "all 70 H1 + 30 H2 full reads assigned");
+        assert_eq!(summary.unassigned_reads, 2, "ambiguous reads must stay unassigned");
+
+        let table = std::fs::read_to_string(&out_tsv).unwrap();
+        let rows: Vec<&str> = table.lines().skip(1).collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("\tH1\t000\t"));
+        assert!(rows[1].contains("\tH2\t101\t"));
+
+        let assign = std::fs::read_to_string(&assign_tsv).unwrap();
+        let a_lines: Vec<&str> = assign.lines().collect();
+        assert_eq!(
+            a_lines[0],
+            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches"
+        );
+        assert_eq!(a_lines.len(), 103);
+        assert!(a_lines.iter().any(|l| l.starts_with("h1_00\tctg\t1\tH1\tb1/H1\t")));
+        assert!(a_lines.iter().any(|l| l.starts_with("h2_00\tctg\t1\tH2\tb1/H2\t")));
+        assert!(a_lines.iter().any(|l| l.starts_with("ambig_0\tctg\t1\tunassigned\tunassigned\t")));
+
+        let fasta = std::fs::read_to_string(&fasta_path).unwrap();
+        let mut records: Vec<(String, String)> = Vec::new();
+        for line in fasta.lines() {
+            if let Some(hdr) = line.strip_prefix('>') {
+                records.push((hdr.to_owned(), String::new()));
+            } else if let Some(last) = records.last_mut() {
+                last.1.push_str(line);
+            }
+        }
+        assert_eq!(records.len(), 2);
+        assert!(records[0].0.starts_with("b1_H1 contig=ctg span=81..241 "));
+        assert!(records[1].0.starts_with("b1_H2 contig=ctg span=81..241 "));
+        let expected_h1 = std::str::from_utf8(&ref_seq[80..241]).unwrap();
+        let mut expected_h2_bytes = ref_seq[80..241].to_vec();
+        expected_h2_bytes[0] = alt_base(ref_seq[80]);
+        expected_h2_bytes[240 - 80] = alt_base(ref_seq[240]);
+        let expected_h2 = std::str::from_utf8(&expected_h2_bytes).unwrap();
+        assert_eq!(records[0].1, expected_h1);
+        assert_eq!(records[1].1, expected_h2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn triallelic_snv_columns_stay_mutually_exclusive() {
+        let mut d = data(&[
+            (&[0, 0, 0, 0], 550.0),
+            (&[1, 0, 1, 0], 220.0),
+            (&[1, 0, MISSING, MISSING], 30.0),
+            (&[0, 1, 0, 1], 170.0),
+            (&[0, 1, MISSING, MISSING], 30.0),
+        ]);
+        d.sibling_groups = vec![vec![0, 1]];
+
+        for long_reads in [false, true] {
+            let mut c = cfg();
+            c.reads.long_reads = long_reads;
+            let m = reconstruct(&d, &c, &[]);
+            assert_eq!(m.haps.len(), 3, "long_reads={long_reads}: {:?}", m.haps);
+            for hap in &m.haps {
+                assert!(
+                    !(hap[0] == 1 && hap[1] == 1),
+                    "sibling columns both set to 1 in {hap:?}"
+                );
+            }
+            assert!(m.haps.contains(&vec![0, 0, 0, 0]));
+            assert!(m.haps.contains(&vec![1, 0, 1, 0]));
+            assert!(m.haps.contains(&vec![0, 1, 0, 1]));
+        }
+
+        // Short-read merge_pairs (`robust = false`) must not OR conflicting sibling ALTs into [1, 1].
+        let mut md = data(&[(&[1, 0, 0], 1000.0), (&[0, 1, 0], 1.0)]);
+        md.sibling_groups = vec![vec![0, 1]];
+        let mut model = Model {
+            robust: false,
+            haps: vec![vec![1, 0, 0], vec![0, 1, 0]],
+            pi: vec![0.99, 0.01],
+            eps: 0.01,
+            ids: vec![None, None],
+            seed_bits: Vec::new(),
+        };
+        let mut ll = total_loglik(&model, &md);
+        merge_pairs(&mut model, &mut ll, &md);
+        assert_eq!(model.haps.len(), 1);
+        assert_eq!(model.haps[0], vec![1, 0, 0]);
+
+        // complete() fallback must not activate a second sibling when the first is already known.
+        let completed = complete(&[1, MISSING, 0], &md, &[], &[0, 1, 0]);
+        assert_eq!(completed, vec![1, 0, 0]);
     }
 }

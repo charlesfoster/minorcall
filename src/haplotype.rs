@@ -86,7 +86,7 @@ pub(crate) struct Site {
     event: (i64, Vec<u8>),
     /// SNVs: the other alternate bases listed at this position; a read that shows one of them does
     /// not carry this allele. Empty unless multiallelic SNVs are kept.
-    siblings: Vec<u8>,
+    pub(crate) siblings: Vec<u8>,
 }
 
 #[derive(Debug, Default)]
@@ -258,7 +258,7 @@ pub(crate) const CONFLICT: u8 = 3;
 
 /// State of one read at each site it reaches: REF, ALT, or NA when it does not
 /// show the allele or its reference unambiguously.
-fn read_states(
+pub(crate) fn read_states(
     rec: &bam::Record,
     sites: &[Site],
     reference: &[u8],

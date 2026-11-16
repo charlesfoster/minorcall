@@ -1,6 +1,6 @@
 # minorcall
 
-`minorcall` calls low-frequency SNVs and short indels in viral sequencing data from one coordinate-sorted, indexed BAM and its reference FASTA. It writes VCF, BGZF VCF or BCF, plus an audit JSON that records settings, test counts and what was excluded. Its SNV error test follows the LoFreq 2.1.5 construction, with a sample-calibrated error model; indels are counted by comparing reads with the haplotypes an allele implies; a control sample can be used to remove recurrent artefacts; and it needs no external program. Three downstream commands work on its output: `replicates`, `haplotype` and `annotate`.
+`minorcall` calls low-frequency SNVs and short indels in viral sequencing data from one coordinate-sorted, indexed BAM and its reference FASTA. It writes VCF, BGZF VCF or BCF, plus an audit JSON that records settings, test counts and what was excluded. Its SNV error test follows the LoFreq 2.1.5 construction, with a sample-calibrated error model; indels are counted by comparing reads with the haplotypes an allele implies; a control sample can be used to remove recurrent artefacts; and it needs no external program. Four downstream commands work on its output, typically run in sequence: `replicates` (keep alleles concordant across technical replicates), `reconstruct` or `haplotype` (infer haplotypes across windows or count exact read-backed local patterns), and `annotate` (add amino-acid consequences for each allele and for reconstructed haplotypes).
 
 ## Build and run
 
@@ -97,24 +97,37 @@ A control is a sample prepared and sequenced like the one being called that cann
 
 ## Downstream commands
 
+A typical workflow runs the commands in order:
+
+1. **`minorcall call`** on one sample (or on each technical replicate, followed by **`minorcall replicates`**).
+2. **`minorcall reconstruct`** for viral quasispecies reconstruction across windows, consensus FASTA sequences (`--fasta`), and per-read assignments (`--read-assignments`) — or **`minorcall haplotype`** when you want direct, model-free physical counts of alleles spanned end-to-end by single molecules.
+3. **`minorcall annotate`** to add amino-acid consequences per allele, with `--bam` for observed codons, or with `--haplotypes` and `--haplotype-effects` using the haplotype table from `reconstruct` or `haplotype`.
+
 `replicates` keeps alleles that PASS in several **technical replicates** of one sample (the same sample prepared or sequenced more than once). Do not use it on biological replicates, whose real variants differ. Call with `--no-default-filter` so filtered candidates count as evidence; `--min-replicates N` relaxes "all".
 
 ```sh
 minorcall replicates rep1.vcf rep2.vcf -o concordant.vcf
 ```
 
-`haplotype` counts patterns; it joins PASS alleles into blocks while enough molecules cover all of them (`--min-molecules`, `--max-span`) and counts the haplotypes those molecules show, with Wilson intervals; rare patterns are pooled as `other`, and blocks are not joined to each other.
+`reconstruct` fits a haplotype mixture to the PASS alleles, infers haplotypes and frequencies across overlapping windows, and is the main subcommand for multi-SNV or multi-window quasispecies reconstruction, FASTA consensus export, and per-read assignments. Both `reconstruct` and `haplotype` take `--platform` (told from the alignments as for `call`) and `--primers` (as for `call`). On Nanopore reads they skip the bases beside the join of a split read and substitutions within two bases of an indel of the same read, and use a wider default `--max-span` (four times the median aligned read length, from 2000 to 5000). On long reads `reconstruct` proposes the candidate that explains the most molecules (a chimeric or mismapped read no longer ends the search), protects carried seeds from hijacking across conserved stretches (using distinguishing sites and unseeded window fallbacks), enforces mutual exclusion across multi-allelic SNV columns at the same position, asks a haplotype that differs from another at fewer than 3 independent sites to carry at least 2% of the molecules, weights each molecule's posterior responsibility by the alleles it informs so frequencies approximate base shares, leaves out alleles beside bases that at least a quarter of the reads delete (the aligner places such gaps in more than one way), reports skipped unsupported/conflicting alleles in the summary, and reports haplotypes down to 0.5% of the molecules (`--min-haplotype-fraction`, 1% for short reads). With reads long enough to carry the whole haplotype (the 7 kb plasmid mixtures of the validation notes) `reconstruct` recovered both haplotypes exactly; chaining across kilobases is validated on simulated 10 kb Nanopore mixtures and HCV genomes (see [docs/validation.md](docs/validation.md#haplotypes-on-nanopore-reads)), while on amplicon reads primer sequence that was not clipped shows as a false haplotype unless `--primers` is given. See `minorcall reconstruct --help`.
 
 ```sh
-minorcall haplotype --reference ref.fa --bam sample.bam --vcf calls.vcf -o haplotypes.tsv
+minorcall reconstruct --reference ref.fa --bam sample.bam --vcf calls.vcf \
+  -o haplotypes.tsv --fasta haplotypes.fa --read-assignments read_haplotypes.tsv
 ```
 
-`reconstruct` (experimental) fits a haplotype mixture to the PASS alleles and reports frequencies; same table format as `haplotype`. See `minorcall reconstruct --help`. Both take `--platform` (told from the alignments as for `call`) and `--primers` (as for `call`). On Nanopore reads they skip the bases beside the join of a split read and substitutions within two bases of an indel of the same read, and use a wider default `--max-span` (four times the median aligned read length, from 2000 to 5000). On long reads `reconstruct` proposes the candidate that explains the most molecules (a chimeric or mismapped read no longer ends the search), asks a haplotype that differs from another at fewer than 3 independent sites to carry at least 2% of the molecules, leaves out alleles beside bases that at least a quarter of the reads delete (the aligner places such gaps in more than one way), and reports haplotypes down to 0.5% of the molecules (`--min-haplotype-fraction`, 1% for short reads). With reads long enough to carry the whole haplotype (the 7 kb plasmid mixtures of the validation notes) `reconstruct` recovered both haplotypes exactly; on amplicon reads, primer sequence that was not clipped shows as a false haplotype unless `--primers` is given, and chaining across kilobases is untested.
+`haplotype` is the model-free alternative for direct physical linkage: it joins PASS alleles into blocks only while enough single molecules span all of them end-to-end (`--min-molecules`, `--max-span`) and counts those exact spanning patterns with 95% Wilson intervals (pooling rare patterns and errors into `other`, without window chaining). Use it to inspect raw molecule support, *cis* vs. *trans* evidence without mixture-model assumptions, or local noise enrichment (`other`).
 
-`annotate` (VCF, VCF.GZ or BCF in; VCF, VCF.GZ or BCF out) adds amino-acid consequences (`INFO/MCSQ`) from a GFF3 with CDS features, handling both strands, spliced and frameshifted genes (such as SARS-CoV-2 ORF1ab) and mature-peptide names; entries that differ only in the protein (ORF1a and ORF1ab) are merged. By default each allele is annotated alone against the reference, unlike `bcftools csq`, which merges records it takes to be on one haplotype. `--bam` adds the residues molecules actually show at each codon, and `--haplotypes` (with `--haplotype-effects`) applies the alleles of each `minorcall haplotype` result together. `--phase` does the haplotyping itself, with `haplotype`'s defaults, so one command is enough; keep using `haplotype` to change its settings or to keep the table.
+```sh
+minorcall haplotype --reference ref.fa --bam sample.bam --vcf calls.vcf -o local_haplotypes.tsv
+```
+
+`annotate` (VCF, VCF.GZ or BCF in; VCF, VCF.GZ or BCF out) adds amino-acid consequences (`INFO/MCSQ`) from a GFF3 with CDS features, handling both strands, spliced and frameshifted genes (such as SARS-CoV-2 ORF1ab) and mature-peptide names; entries that differ only in the protein (ORF1a and ORF1ab) are merged. By default each allele is annotated alone against the reference, unlike `bcftools csq`, which merges records it takes to be on one haplotype. `--bam` adds the residues molecules actually show at each codon, and `--haplotypes` (with `--haplotype-effects`) applies the alleles of each `minorcall reconstruct` or `minorcall haplotype` result together. `--phase` runs local `haplotype` phasing itself with defaults, so one command is enough; run `reconstruct` or `haplotype` explicitly to reconstruct across windows, keep the haplotype table, or tune settings.
 
 ```sh
 minorcall annotate calls.vcf --reference ref.fa --gff genes.gff3 -o annotated.vcf
+minorcall annotate calls.vcf --reference ref.fa --gff genes.gff3 \
+  --haplotypes haplotypes.tsv --haplotype-effects effects.tsv -o annotated.vcf
 ```
 
 ## Comparison with LoFreq 2.1.5
