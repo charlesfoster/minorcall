@@ -715,24 +715,45 @@ fn ln_gamma(x: f64) -> f64 {
 }
 
 /// `ln P(X >= k)` for a negative binomial with mean `mu` and variance
-/// `mu + phi mu^2` (`phi == 0` is Poisson), summing the pmf upward.
+/// `mu + phi mu^2` (`phi == 0` is Poisson). Above the mean the pmf is summed
+/// upward from `k`; at or below it, one minus the pmf summed downward from
+/// `k - 1`, since summing upward from far below the mode overflows (a count
+/// censored at 10 with a mean of 1,600 gave +inf and collapsed the dispersion
+/// fit to its lower bound).
 pub(crate) fn ln_count_tail(k: usize, mu: f64, phi: f64) -> f64 {
-    let kf = k as f64;
-    let (ln_start, ratio): (f64, Box<dyn Fn(f64) -> f64>) = if phi > 0.0 {
-        let r = 1.0 / phi;
-        let q = mu / (r + mu);
-        (
-            ln_gamma(kf + r) - ln_gamma(r) - ln_gamma(kf + 1.0)
-                + r * (r / (r + mu)).ln()
-                + kf * q.ln(),
-            Box::new(move |x| (x + r) / (x + 1.0) * q),
-        )
-    } else {
-        (
-            kf * mu.ln() - mu - ln_gamma(kf + 1.0),
-            Box::new(move |x| mu / (x + 1.0)),
-        )
+    let r = 1.0 / phi;
+    let q = mu / (r + mu);
+    let ln_pmf = |x: f64| {
+        if phi > 0.0 {
+            ln_gamma(x + r) - ln_gamma(r) - ln_gamma(x + 1.0) + r * (r / (r + mu)).ln() + x * q.ln()
+        } else {
+            x * mu.ln() - mu - ln_gamma(x + 1.0)
+        }
     };
+    // pmf(x + 1) / pmf(x)
+    let ratio = |x: f64| {
+        if phi > 0.0 {
+            (x + r) / (x + 1.0) * q
+        } else {
+            mu / (x + 1.0)
+        }
+    };
+    let kf = k as f64;
+    if k == 0 {
+        return 0.0;
+    }
+    if kf <= mu {
+        let (mut term, mut sum, mut x) = (1.0f64, 1.0f64, kf - 1.0);
+        while x >= 1.0 {
+            term /= ratio(x - 1.0);
+            sum += term;
+            x -= 1.0;
+            if term < 1e-16 * sum {
+                break;
+            }
+        }
+        return (-(ln_pmf(kf - 1.0) + sum.ln()).exp()).ln_1p();
+    }
     let (mut term, mut sum, mut x) = (1.0f64, 1.0f64, kf);
     for _ in 0..200_000 {
         term *= ratio(x);
@@ -742,7 +763,7 @@ pub(crate) fn ln_count_tail(k: usize, mu: f64, phi: f64) -> f64 {
             break;
         }
     }
-    ln_start + sum.ln()
+    ln_pmf(kf) + sum.ln()
 }
 
 /// `(ln wide, ln narrow)`: the log upper tails at `k` of the count with gamma
