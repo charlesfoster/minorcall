@@ -2,6 +2,7 @@ use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use minorcall::artifact::StrandTest;
 use minorcall::noise_floor;
+use minorcall::preflight::{Platform, ReadDetection};
 use minorcall::profile::{self, Profile};
 use minorcall::report::{self, Report, Style};
 use minorcall::ReadKind;
@@ -32,14 +33,21 @@ impl From<ProfileArg> for Profile {
     }
 }
 
+/// `--platform`: the kind of reads, which picks the error models.
 #[derive(Clone, Copy, ValueEnum)]
 enum PlatformArg {
-    /// Infer from the BAM header and indel operations per aligned base
+    /// First rule that applies: paired reads are Illumina; read-group PL (ONT, PACBIO, ILLUMINA);
+    /// minimap2 preset in @PG (map-ont, lr:hq = ONT; map-hifi, map-pb = HiFi); median aligned
+    /// length over 1 kb = long; else long at 2 or more indels per aligned kb, counting only indel
+    /// alleles in under half of the reads spanning them, when the 20 most frequent indel positions
+    /// hold under half of those
     Auto,
-    /// Short accurate reads
+    /// Short accurate reads: Illumina models
     Illumina,
-    /// Oxford Nanopore reads
+    /// Oxford Nanopore reads: long-read models
     Ont,
+    /// PacBio HiFi: runs the Nanopore long-read models; unvalidated (no HiFi truth data)
+    Hifi,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -158,7 +166,9 @@ struct HaplotypeArgs {
     /// Maximum block span in bp [default: 500 short reads; 4x median length (2000-5000) long reads].
     #[arg(long)]
     max_span: Option<i64>,
-    /// Sequencing platform (controls long-read split/indel-adjacent base masking).
+    /// Sequencing platform. Long reads (ont, hifi) skip bases beside the join of a split read and
+    /// substitutions within two bases of an indel of the same read, and widen the default
+    /// --max-span.
     #[arg(long, value_enum, default_value = "auto")]
     platform: PlatformArg,
     /// BED of primer intervals to mask at read ends.
@@ -204,7 +214,9 @@ struct ReconstructArgs {
     /// Maximum window span in bp [default: 1000 short reads; 4x median length (2000-5000) long reads].
     #[arg(long)]
     max_span: Option<i64>,
-    /// Sequencing platform (controls long-read split/indel-adjacent base masking and defaults).
+    /// Sequencing platform. Long reads (ont, hifi) skip bases beside the join of a split read and
+    /// substitutions within two bases of an indel of the same read, and change the defaults of
+    /// --max-span, --min-haplotype-fraction and --fasta-mode.
     #[arg(long, value_enum, default_value = "auto")]
     platform: PlatformArg,
     /// BED of primer intervals to mask at read ends.
@@ -333,7 +345,9 @@ struct CallArgs {
     /// Preset allele-fraction floor bundle (explicit flags override).
     #[arg(long, value_enum, help_heading = "Calling goals")]
     profile: Option<ProfileArg>,
-    /// Sequencing platform (selects error and strand models).
+    /// Sequencing platform. Long reads (ont, hifi): no BAQ, bases beside the join of a split read
+    /// skipped, default --min-baseq 20, and the long-read indel filters. The report states the
+    /// platform taken, why, and the measured indel rate.
     #[arg(
         long,
         value_enum,
@@ -427,17 +441,30 @@ fn long_read_window(bam: &std::path::Path) -> Result<i64> {
     Ok((4 * minorcall::preflight::median_aligned_length(bam)?).clamp(2000, 5000))
 }
 
-/// Whether the reads of `bam` are long reads, from `--platform` or the alignments.
-fn long_reads(platform: &PlatformArg, bam: &std::path::Path) -> Result<bool> {
-    Ok(match platform {
-        PlatformArg::Auto => minorcall::preflight::detect_read_kind(bam)? == ReadKind::Long,
-        PlatformArg::Illumina => false,
-        PlatformArg::Ont => true,
-    })
+/// The kind of reads of `bam`, from `--platform` or the alignments.
+fn detect(platform: &PlatformArg, bam: &std::path::Path) -> Result<ReadDetection> {
+    minorcall::preflight::detect_platform(
+        bam,
+        match platform {
+            PlatformArg::Auto => None,
+            PlatformArg::Illumina => Some(Platform::Illumina),
+            PlatformArg::Ont => Some(Platform::Nanopore),
+            PlatformArg::Hifi => Some(Platform::HiFi),
+        },
+    )
+}
+
+/// Whether the reads of `bam` are long reads; the platform line goes to stderr unless `quiet`.
+fn long_reads(platform: &PlatformArg, bam: &std::path::Path, quiet: bool) -> Result<bool> {
+    let detection = detect(platform, bam)?;
+    if !quiet {
+        eprintln!("  Reads: {}", detection.describe());
+    }
+    Ok(detection.reads == ReadKind::Long)
 }
 
 fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
-    let long_reads = long_reads(&args.platform, &args.bam)?;
+    let long_reads = long_reads(&args.platform, &args.bam, args.quiet)?;
     let cfg = minorcall::reconstruct::ReconstructConfig {
         reads: minorcall::haplotype::HaplotypeConfig {
             min_mapq: args.min_mapq,
@@ -481,7 +508,7 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
 }
 
 fn run_haplotype(args: HaplotypeArgs) -> Result<()> {
-    let long_reads = long_reads(&args.platform, &args.bam)?;
+    let long_reads = long_reads(&args.platform, &args.bam, args.quiet)?;
     let cfg = minorcall::haplotype::HaplotypeConfig {
         min_mapq: args.min_mapq,
         min_baseq: args.min_baseq,
@@ -599,11 +626,8 @@ fn run_call(args: CallArgs) -> Result<()> {
             bail!("--control {} is the sample itself", control.display());
         }
     }
-    let reads = match args.platform {
-        PlatformArg::Auto => minorcall::preflight::detect_read_kind(&bam)?,
-        PlatformArg::Illumina => ReadKind::Short,
-        PlatformArg::Ont => ReadKind::Long,
-    };
+    let detection = detect(&args.platform, &bam)?;
+    let reads = detection.reads;
     // Only a courtesy warning: a BAM it cannot sample is not an error here.
     let primer_signs = if args.primers.is_none() {
         minorcall::preflight::primer_signs(&bam).ok().flatten()
@@ -733,6 +757,14 @@ fn run_call(args: CallArgs) -> Result<()> {
             "alignment_ends": primer_signs.map(|s| serde_json::json!({"piled": s.piled, "primer_length_clip": s.clipped})),
             "controls": args.control,
             "sample": args.sample,
+            "platform": {
+                "platform": format!("{:?}", detection.platform).to_lowercase(),
+                "reads": format!("{:?}", detection.reads).to_lowercase(),
+                "evidence": detection.evidence,
+                "indels_per_kb": detection.indels_per_kb,
+                "median_aligned_length": detection.median_aligned_length,
+                "sampled_reads": detection.sampled_reads,
+            },
             "settings": {
                 "reads": format!("{:?}", cfg.reads).to_lowercase(), "min_mapq": cfg.min_mapq, "min_baseq": cfg.min_baseq,
                 "min_depth": cfg.min_depth, "min_alt_count": cfg.min_alt_count,
@@ -764,6 +796,8 @@ fn run_call(args: CallArgs) -> Result<()> {
             &Report {
                 summary: &summary,
                 long_reads: cfg.reads == ReadKind::Long,
+                platform: detection.describe(),
+                hifi: detection.platform == Platform::HiFi,
                 small_indels_held: cfg.reads == ReadKind::Long
                     && cfg.call_indels
                     && cfg.controls.is_empty(),

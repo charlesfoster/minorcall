@@ -183,6 +183,10 @@ pub struct Report<'a> {
     pub summary: &'a CallSummary,
     /// Long reads: the long-read error models were used.
     pub long_reads: bool,
+    /// The platform taken, why, and the measured indel rate (`ReadDetection::describe`).
+    pub platform: String,
+    /// `--platform hifi` or a PacBio BAM: run with the Nanopore models, never validated.
+    pub hifi: bool,
     /// Long reads without a control: indels of one or two bases are held back (filtered).
     pub small_indels_held: bool,
     /// Without `--primers`: the share of alignment ends that pile up, when the
@@ -268,7 +272,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
     let mut out = String::new();
 
     // Preparation steps actually taken, one line each.
-    let mut prepare: Vec<String> = Vec::new();
+    let mut prepare: Vec<String> = vec![format!("{} reads: {}", style.ok(), report.platform)];
     if let Some(c) = &s.snv_calibration {
         prepare.push(format!(
             "{} SNV error rates learned from {} sites (observed / nominal error {:.2})",
@@ -394,17 +398,24 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
         note(
             style.info(),
             if report.small_indels_held {
-                "Nanopore reads: indels of one or two bases below 40% need --control to PASS".to_owned()
+                "Long reads: indels of one or two bases below 40% need --control to PASS".to_owned()
             } else {
-                "Nanopore reads".to_owned()
+                "Long reads".to_owned()
             },
             vec![
-                "Told from the alignments: unpaired, with indel errors at a nanopore rate or a minimap2 nanopore preset in the BAM header. --platform illumina overrides.".to_owned(),
                 "Bases beside the join of a split read are not used, no alignment-quality model is applied,".to_owned(),
-                "and the default --min-baseq is 20.".to_owned(),
+                "and the default --min-baseq is 20. --platform illumina overrides the detection.".to_owned(),
                 "Indels of one or two bases recur at the same sites at 5-20% (homopolymer slippage), too often to".to_owned(),
-                "call from one sample; below 40% without --control they are filtered SMALL_INDEL_NEEDS_CONTROL.".to_owned(),
+                "call from one sample; below 40% they are filtered SMALL_INDEL_NEEDS_CONTROL unless a --control".to_owned(),
+                "is deep enough at the site to have shown the allele at half its fraction (CTRL=absent).".to_owned(),
             ],
+        );
+    }
+    if report.hifi {
+        note(
+            style.warn(),
+            "PacBio HiFi: run with the Nanopore models, unvalidated (no HiFi truth data)".to_owned(),
+            vec!["Error rates are learned from the sample, but no filter or threshold was checked on HiFi reads.".to_owned()],
         );
     }
     if let Some(share) = report.primers_in_reads {
@@ -795,6 +806,8 @@ mod tests {
         Report {
             summary,
             long_reads: false,
+            platform: "Illumina (short reads), from paired reads".to_owned(),
+            hifi: false,
             small_indels_held: false,
             primers_in_reads: None,
             log: None,
@@ -927,14 +940,13 @@ mod tests {
         assert!(!text.contains("skipped"), "{text}");
         assert!(text.contains("35,092 candidate records"), "{text}");
 
-        // With --no-indels there is no indel row, notice, or prepare line.
+        // With --no-indels there is no indel row, notice, or indel prepare line.
         let mut without = with_indels;
         without.indel_model = None;
         let mut r = report(&without, &output);
         r.call_indels = false;
         let text = render(&r, &Style::plain());
         assert!(!text.contains("indel"), "{text}");
-        assert!(!text.contains("Prepare"), "{text}");
     }
 
     #[test]

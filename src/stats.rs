@@ -188,6 +188,28 @@ pub fn fisher_two_sided(ref_fw: usize, ref_rv: usize, alt_fw: usize, alt_rv: usi
     sum.min(1.0)
 }
 
+/// Two-sided exact binomial test of `k` successes in `n` trials with success probability `p`:
+/// the probability of every outcome no more likely than `k`.
+pub fn binomial_two_sided(k: usize, n: usize, p: f64) -> f64 {
+    if n == 0 {
+        return 1.0;
+    }
+    let p = p.clamp(1e-12, 1.0 - 1e-12);
+    let mut lf = vec![0.0; n + 1];
+    for i in 2..=n {
+        lf[i] = lf[i - 1] + (i as f64).ln();
+    }
+    let logp =
+        |x: usize| lf[n] - lf[x] - lf[n - x] + x as f64 * p.ln() + (n - x) as f64 * (1.0 - p).ln();
+    let observed = logp(k);
+    (0..=n)
+        .map(logp)
+        .filter(|&lp| lp <= observed + 1e-10)
+        .map(f64::exp)
+        .sum::<f64>()
+        .min(1.0)
+}
+
 /// One-sided Fisher exact test: the probability, with all margins fixed, of
 /// at least `a` in the first cell of the 2x2 table `[[a, b], [c, d]]`.
 pub fn fisher_upper(a: usize, b: usize, c: usize, d: usize) -> f64 {

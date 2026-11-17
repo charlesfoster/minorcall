@@ -66,10 +66,12 @@ const MAX_NEIGHBOURS: usize = 4;
 /// to pass, which cost a third of the true indels at 10% or more in the HCMV
 /// strain mixtures (docs/validation.md).
 pub(crate) const INDEL_WIDENING_MAX_AF: f64 = 0.10;
-/// Long reads: below this many supporting molecules, fewer than [`LONG_ONE_STRAND_MIN_MINOR`] on
-/// the less common strand is filtered `STRAND_BIAS`.
-const LONG_ONE_STRAND_MAX_COUNT: usize = 30;
-const LONG_ONE_STRAND_MIN_MINOR: usize = 2;
+/// Long reads: an allele with fewer than this many molecules is filtered `STRAND_BIAS` when its
+/// forward and reverse split departs from the strand ratio of all molecules at the site with a
+/// two-sided binomial p below [`LONG_STRAND_ALPHA`]. A systematic pore error usually lies on one
+/// strand; the Fisher test at `--strand-alpha` cannot see that at such counts.
+pub(crate) const LONG_STRAND_MAX_COUNT: usize = 30;
+pub(crate) const LONG_STRAND_ALPHA: f64 = 0.05;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shows {
@@ -535,14 +537,17 @@ fn judge(
     let lperr = lperr_from_ln(ln_p, p);
     let corrected = (p * ctx.indel_tests as f64).min(1.0);
     let mut filters = statistical_filters(cfg, depth, count, method, corrected, strand_p, sor);
-    // Long reads: a few molecules that nearly all lie on one strand are a systematic error of
-    // the pore, which the Fisher test cannot call at such counts.
+    // Long reads: a few molecules that lean to one strand more than the site's reads do are a
+    // systematic error of the pore, which the Fisher test at --strand-alpha cannot call at such
+    // counts.
     if cfg.reads == crate::config::ReadKind::Long
-        && count < LONG_ONE_STRAND_MAX_COUNT
-        && forward.min(reverse) < LONG_ONE_STRAND_MIN_MINOR
+        && count < LONG_STRAND_MAX_COUNT
         && !filters.contains(&"STRAND_BIAS")
     {
-        filters.push("STRAND_BIAS");
+        let site_forward = (forward + other_forward) as f64 / depth as f64;
+        if stats::binomial_two_sided(forward, count, site_forward) < LONG_STRAND_ALPHA {
+            filters.push("STRAND_BIAS");
+        }
     }
     let pos0 = locus.vcf.pos as u64 - 1;
     let artifact_info = artifact_info(summary, sor, &filters, || {
@@ -583,6 +588,7 @@ fn judge(
         realigned,
         undecided: locus.undecided + discordant,
         event: candidate.event.clone(),
+        shifted: candidate.shifted,
         control: None,
         filters,
         artifact_info,

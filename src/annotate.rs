@@ -1344,7 +1344,7 @@ pub fn annotate(
             min_mapq: opts.min_mapq,
             min_baseq: opts.min_baseq,
             exclude_duplicates: opts.exclude_duplicates,
-            long_reads: crate::preflight::detect_read_kind(bam_path)?
+            long_reads: crate::preflight::detect_platform(bam_path, None)?.reads
                 == crate::config::ReadKind::Long,
             ..Default::default()
         };

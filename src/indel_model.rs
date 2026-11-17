@@ -268,6 +268,9 @@ pub(crate) struct Candidate {
     pub(crate) span_end: usize,
     /// Reads whose alignment shows it.
     pub(crate) raw: u32,
+    /// Long reads: the same event as a dominant indel nearby, written a few bases away
+    /// (see [`flag_shifted`]).
+    pub(crate) shifted: bool,
     kind: usize,
     cell: usize,
 }
@@ -569,6 +572,68 @@ fn kind_summary(counts: &[Counts; CELLS], upper: &[f64; CELLS]) -> KindSummary {
     }
 }
 
+/// Long reads place one deletion or insertion a few bases apart, so a dominant indel gets a halo of
+/// the same event written nearby at a small fraction of the reads. A candidate is that halo when a
+/// candidate of the same kind and length, carried by at least [`SHIFT_DOMINANT_AF`] of the reads
+/// spanning its site, lies within [`SHIFT_REACH`] bases, the two alleles spell haplotypes that
+/// differ at no more than [`SHIFT_MAX_DIFFERENCES`] bases, and the candidate's share of the reads
+/// spanning its own site is at most 1/[`SHIFT_RATIO`] of the dominant's. Shares are those of the
+/// read alignments over the whole contig, so the outcome does not depend on how it is chunked.
+const SHIFT_REACH: usize = 10;
+const SHIFT_DOMINANT_AF: f64 = 0.5;
+const SHIFT_RATIO: f64 = 5.0;
+const SHIFT_MAX_DIFFERENCES: usize = 2;
+
+fn flag_shifted(list: &mut [Candidate], seq: &[u8], depth: &[u32]) {
+    let share = |c: &Candidate| {
+        f64::from(c.raw) / f64::from(depth.get(c.event.start).copied().unwrap_or(0).max(1))
+    };
+    let dominant: Vec<(usize, f64)> = (0..list.len())
+        .map(|i| (i, share(&list[i])))
+        .filter(|&(_, af)| af >= SHIFT_DOMINANT_AF)
+        .collect();
+    for (d, dominant_af) in dominant {
+        let lo = list[d].event.start.saturating_sub(SHIFT_REACH);
+        let hi = list[d].event.end() + SHIFT_REACH;
+        let from = list.partition_point(|c| c.event.start < lo);
+        for i in from..list.len() {
+            if list[i].event.start > hi {
+                break;
+            }
+            let (c, dom) = (&list[i], &list[d]);
+            if i != d
+                && c.event.is_insertion() == dom.event.is_insertion()
+                && c.event.bases().len() == dom.event.bases().len()
+                && share(c) * SHIFT_RATIO <= dominant_af
+                && haplotype_differences(seq, &c.event, &dom.event) <= SHIFT_MAX_DIFFERENCES
+            {
+                list[i].shifted = true;
+            }
+        }
+    }
+}
+
+/// Bases at which the haplotypes of two indels of the same kind and length differ.
+fn haplotype_differences(seq: &[u8], a: &Event, b: &Event) -> usize {
+    let (x, y) = if a.start <= b.start { (a, b) } else { (b, a) };
+    let between = &seq[x.start..y.start];
+    let length = x.bases().len();
+    let differ = |p: &[u8], q: &[u8]| {
+        p.iter()
+            .zip(q)
+            .filter(|(m, n)| !m.eq_ignore_ascii_case(n))
+            .count()
+    };
+    if x.is_insertion() {
+        // From x.start: x's inserted bases then the reference, against the reference then y's.
+        let first: Vec<u8> = x.inserted.iter().chain(between).copied().collect();
+        let second: Vec<u8> = between.iter().chain(&y.inserted).copied().collect();
+        differ(&first, &second)
+    } else {
+        differ(&seq[x.start + length..y.start + length], between)
+    }
+}
+
 /// Scan the BAM and fit the model. `chunks` must cover each contig in order.
 /// Long reads carry an indel error nearly everywhere, so a candidate must also be carried by a
 /// share of the reads at its site. Indels of 3 bases or more are rare as errors, and a lower share
@@ -660,6 +725,7 @@ pub(crate) fn train(
                     span_end: event.span_end(seq),
                     event: event.clone(),
                     raw: n,
+                    shifted: false,
                     kind,
                     cell,
                 });
@@ -667,6 +733,9 @@ pub(crate) fn train(
         }
         summary.distinct_alleles += events[tid].len() as u64;
         list.sort_by(|a, b| a.event.cmp(&b.event));
+        if long_reads {
+            flag_shifted(&mut list, seq, depth);
+        }
         let mut stretches: Vec<(u32, u32)> = Vec::new();
         for c in &list {
             let reads = depth.get(c.event.start).copied().unwrap_or(0).max(1);
@@ -800,6 +869,7 @@ pub(crate) mod tests_support {
             span_end: event.span_end(reference),
             event,
             raw: 2,
+            shifted: false,
             kind,
             cell,
         }

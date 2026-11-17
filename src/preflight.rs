@@ -94,24 +94,69 @@ mod tests {
 /// Primary alignments looked at to tell the kind of reads.
 const READ_KIND_SAMPLE: usize = 20_000;
 
-/// Long reads when the reads are unpaired and carry indel errors at the rate of nanopore reads:
-/// at least [`LONG_READ_INDELS_PER_BASE`] insertions and deletions per aligned base, where
-/// short accurate reads have a tenth or less of it (0.1 to 0.3 per kb in the data tried, a
-/// strain far from the reference included) and nanopore reads at least eight per kb. The rate,
-/// unlike the share of reads with an indel, does not depend on how long the reads are, and it is
-/// the indel errors that break the short-read alignment-quality model. Errors are spread over the
-/// reference while real indels recur at the same few positions, so the rate counts only when the
-/// [`RECURRING_POSITIONS`] most frequent indel positions hold under half of the indels. Unpaired
-/// reads aligned with a nanopore preset of minimap2 (`map-ont`, `lr:hq`, named in the BAM header)
-/// are long too.
-pub fn detect_read_kind(bam_path: &Path) -> Result<ReadKind> {
+/// Sequencing platform, as given or as told from the BAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Illumina,
+    Nanopore,
+    /// PacBio HiFi: runs the Nanopore models, which were never checked on HiFi data.
+    HiFi,
+    /// Told only from read length or indel rate, which say short or long but not the platform.
+    Unknown,
+}
+
+/// What the reads were taken to be, and why.
+#[derive(Clone, Debug)]
+pub struct ReadDetection {
+    pub reads: ReadKind,
+    pub platform: Platform,
+    /// The rule that decided, in words.
+    pub evidence: String,
+    /// Insertions and deletions per aligned kb, counting only indel alleles carried by under half
+    /// of the sampled reads spanning their position.
+    pub indels_per_kb: f64,
+    pub median_aligned_length: i64,
+    pub sampled_reads: usize,
+}
+
+impl ReadDetection {
+    /// One line for reports: platform, the evidence and the measured indel rate.
+    pub fn describe(&self) -> String {
+        let what = match (self.platform, self.reads) {
+            (Platform::Illumina, _) => "Illumina (short reads)",
+            (Platform::Nanopore, _) => "Oxford Nanopore (long reads)",
+            (Platform::HiFi, _) => {
+                "PacBio HiFi (long reads, run with the Nanopore models; unvalidated)"
+            }
+            (Platform::Unknown, ReadKind::Short) => "short reads (Illumina models)",
+            (Platform::Unknown, ReadKind::Long) => "long reads (Nanopore models)",
+        };
+        format!(
+            "{what}, from {}; {:.2} indels per aligned kb outside common indels, median aligned length {} bp ({} reads sampled)",
+            self.evidence, self.indels_per_kb, self.median_aligned_length, self.sampled_reads
+        )
+    }
+}
+
+/// Tell the kind of reads. The first rule that applies decides: `forced` (`--platform`); paired
+/// reads are short; the read-group platform (`PL:ONT`, `PL:PACBIO`, `PL:ILLUMINA`, when every
+/// read group that has one agrees); a minimap2 preset on a `@PG` command line (`map-ont`, `lr:hq`
+/// for Nanopore, `map-hifi`, `map-pb` for PacBio); a median aligned length over
+/// [`LONG_READ_MIN_MEDIAN`] bases is long; else long when the indel rate reaches
+/// [`LONG_READ_INDELS_PER_BASE`] and the [`RECURRING_POSITIONS`] most frequent indel positions
+/// hold under half of it. Nanopore reads carry 5 to 35 indel errors per aligned kb, short accurate
+/// reads 0.1 to 0.3. The rate counts only indel alleles carried by under half of the sampled reads
+/// spanning them, so a reference far from the sample, whose fixed indels every read shows, does
+/// not raise it. The rate and read length are measured in every case, for the report.
+pub fn detect_platform(bam_path: &Path, forced: Option<Platform>) -> Result<ReadDetection> {
     let mut reader = bam::Reader::from_path(bam_path)?;
-    let nanopore_preset =
-        aligned_with_nanopore_preset(&bam::Header::from_template(reader.header()));
-    let (mut seen, mut indels, mut aligned) = (0usize, 0usize, 0usize);
-    let mut at_position: std::collections::HashMap<(i32, i64, bool), usize> = Default::default();
+    let header = bam::Header::from_template(reader.header()).to_hashmap();
+    let mut paired = false;
+    let mut aligned = 0usize;
+    let mut spans: Vec<(i32, i64, i64)> = Vec::new();
+    let mut alleles: std::collections::HashMap<(i32, i64, bool, u32), usize> = Default::default();
     let mut record = bam::Record::new();
-    while seen < READ_KIND_SAMPLE {
+    while spans.len() < READ_KIND_SAMPLE {
         match reader.read(&mut record) {
             Some(Ok(())) => {}
             Some(Err(e)) => return Err(e.into()),
@@ -120,54 +165,146 @@ pub fn detect_read_kind(bam_path: &Path) -> Result<ReadKind> {
         if record.is_unmapped() || record.is_secondary() || record.is_supplementary() {
             continue;
         }
-        if record.is_paired() {
-            return Ok(ReadKind::Short);
-        }
-        seen += 1;
-        let mut position = record.pos();
+        paired |= record.is_paired();
+        let start = record.pos();
+        let mut position = start;
         for op in record.raw_cigar() {
-            let length = (op >> 4) as usize;
+            let length = op >> 4;
             match op & 0xf {
                 1 => {
-                    indels += 1;
-                    *at_position
-                        .entry((record.tid(), position, false))
+                    *alleles
+                        .entry((record.tid(), position, false, length))
                         .or_default() += 1;
                 }
                 2 => {
-                    indels += 1;
-                    aligned += length;
-                    *at_position
-                        .entry((record.tid(), position, true))
+                    *alleles
+                        .entry((record.tid(), position, true, length))
                         .or_default() += 1;
-                    position += length as i64;
+                    aligned += length as usize;
+                    position += i64::from(length);
                 }
                 0 | 7 | 8 => {
-                    aligned += length;
-                    position += length as i64;
+                    aligned += length as usize;
+                    position += i64::from(length);
                 }
-                3 => position += length as i64,
+                3 => position += i64::from(length),
                 _ => {}
             }
         }
+        spans.push((record.tid(), start, position));
     }
-    let rate = indels as f64 / aligned.max(1) as f64;
+    let mut lengths: Vec<i64> = spans.iter().map(|&(_, a, b)| b - a).collect();
+    lengths.sort_unstable();
+    let median_aligned_length = lengths.get(lengths.len() / 2).copied().unwrap_or(0);
+    // Reads spanning a position: those starting at or before it less those ending at or before it.
+    let mut starts: Vec<(i32, i64)> = spans.iter().map(|&(t, a, _)| (t, a)).collect();
+    let mut ends: Vec<(i32, i64)> = spans.iter().map(|&(t, _, b)| (t, b)).collect();
+    starts.sort_unstable();
+    ends.sort_unstable();
+    let spanning = |tid: i32, p: i64| {
+        starts.partition_point(|&x| x <= (tid, p)) - ends.partition_point(|&x| x <= (tid, p))
+    };
+    let mut at_position: std::collections::HashMap<(i32, i64, bool), usize> = Default::default();
+    for (&(tid, p, deletion, _), &n) in &alleles {
+        if 2 * n < spanning(tid, p) {
+            *at_position.entry((tid, p, deletion)).or_default() += n;
+        }
+    }
+    let errors: usize = at_position.values().sum();
+    let rate = errors as f64 / aligned.max(1) as f64;
+    // Errors are spread over the reference, real minor indels recur at a few positions.
     let mut counts: Vec<usize> = at_position.into_values().collect();
     counts.sort_unstable_by(|a, b| b.cmp(a));
-    let recurring: usize = counts.iter().take(RECURRING_POSITIONS).sum();
-    let spread = recurring * 2 < indels;
-    Ok(
-        if seen > 0 && ((rate >= LONG_READ_INDELS_PER_BASE && spread) || nanopore_preset) {
-            ReadKind::Long
-        } else {
-            ReadKind::Short
+    let spread = 2 * counts.iter().take(RECURRING_POSITIONS).sum::<usize>() < errors;
+    let error_rate = rate >= LONG_READ_INDELS_PER_BASE && spread;
+    let rg_platforms: std::collections::BTreeSet<String> = header
+        .get("RG")
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group.get("PL"))
+        .map(|pl| pl.to_ascii_uppercase())
+        .collect();
+    let read_group = match rg_platforms.iter().next() {
+        Some(pl) if rg_platforms.len() == 1 => match pl.as_str() {
+            "ONT" => Some(Platform::Nanopore),
+            "PACBIO" => Some(Platform::HiFi),
+            "ILLUMINA" => Some(Platform::Illumina),
+            _ => None,
         },
-    )
+        _ => None,
+    };
+    let preset = header.get("PG").and_then(|programs| {
+        programs.iter().find_map(|program| {
+            let command = program.get("CL")?;
+            [
+                ("map-ont", Platform::Nanopore),
+                ("lr:hq", Platform::Nanopore),
+                ("map-hifi", Platform::HiFi),
+                ("map-pb", Platform::HiFi),
+            ]
+            .into_iter()
+            .find(|(name, _)| command.contains(name))
+        })
+    });
+    let rate_per_kb = 1000.0 * rate;
+    let (platform, evidence) = if let Some(platform) = forced {
+        (platform, "--platform".to_owned())
+    } else if paired {
+        (Platform::Illumina, "paired reads".to_owned())
+    } else if let Some(platform) = read_group {
+        let pl = rg_platforms.iter().next().map_or("", String::as_str);
+        (platform, format!("read-group PL:{pl}"))
+    } else if let Some((name, platform)) = preset {
+        (
+            platform,
+            format!("minimap2 preset {name} in the BAM header"),
+        )
+    } else if median_aligned_length > LONG_READ_MIN_MEDIAN {
+        (
+            Platform::Unknown,
+            format!("median aligned length over {LONG_READ_MIN_MEDIAN} bp"),
+        )
+    } else if error_rate {
+        (
+            Platform::Unknown,
+            format!(
+                "indel rate at or over {} per kb, spread over the reference",
+                1000.0 * LONG_READ_INDELS_PER_BASE
+            ),
+        )
+    } else {
+        (
+            Platform::Unknown,
+            format!(
+                "indel rate under {} per kb or at a few positions",
+                1000.0 * LONG_READ_INDELS_PER_BASE
+            ),
+        )
+    };
+    let reads = match platform {
+        Platform::Illumina => ReadKind::Short,
+        Platform::Nanopore | Platform::HiFi => ReadKind::Long,
+        Platform::Unknown if median_aligned_length > LONG_READ_MIN_MEDIAN || error_rate => {
+            ReadKind::Long
+        }
+        Platform::Unknown => ReadKind::Short,
+    };
+    Ok(ReadDetection {
+        reads,
+        platform,
+        evidence,
+        indels_per_kb: rate_per_kb,
+        median_aligned_length,
+        sampled_reads: spans.len(),
+    })
 }
 
 /// Insertions plus deletions per aligned base from which unpaired reads are taken as long reads.
 const LONG_READ_INDELS_PER_BASE: f64 = 0.002;
-/// How many of the most frequent indel positions are counted as recurring real indels.
+/// Median aligned length above which reads are long reads.
+const LONG_READ_MIN_MEDIAN: i64 = 1_000;
+/// How many of the most frequent indel positions are counted as recurring real indels: when they
+/// hold half of the counted indels, the rate says nothing about the platform.
 const RECURRING_POSITIONS: usize = 20;
 
 /// Median reference span of the first primary alignments of `bam_path`.
@@ -195,17 +332,6 @@ pub fn median_aligned_length(bam_path: &Path) -> Result<i64> {
     }
     spans.sort_unstable();
     Ok(spans.get(spans.len() / 2).copied().unwrap_or(0))
-}
-
-/// Whether a `@PG` line of the header gives a nanopore preset of minimap2 on its command line.
-fn aligned_with_nanopore_preset(header: &bam::Header) -> bool {
-    header.to_hashmap().get("PG").is_some_and(|programs| {
-        programs.iter().any(|program| {
-            program
-                .get("CL")
-                .is_some_and(|command| command.contains("map-ont") || command.contains("lr:hq"))
-        })
-    })
 }
 
 /// Signs that the reads are amplicons, and of whether their primers were clipped.

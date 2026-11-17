@@ -249,14 +249,17 @@ pub(crate) fn write_header(
         writeln!(out, "##INFO=<ID=CAD,Number=A,Type=Integer,Description=\"Molecules with the allele in that control\">")?;
         writeln!(out, "##FILTER=<ID=IN_CONTROL,Description=\"A control sample also shows the allele and may carry it at a comparable fraction\">")?;
     }
+    let long_indels = cfg.reads == ReadKind::Long && cfg.call_indels;
     for (id, description) in FILTERS {
-        writeln!(out, "##FILTER=<ID={id},Description=\"{description}\">")?;
-    }
-    if cfg.reads == ReadKind::Long && cfg.call_indels {
-        if cfg.controls.is_empty() {
-            writeln!(out, "##FILTER=<ID=SMALL_INDEL_NEEDS_CONTROL,Description=\"Long reads: an indel of one or two bases below 40% recurs at the same sites and is not called without a control (--control)\">")?;
+        if long_indels && *id == "STRAND_BIAS" {
+            writeln!(out, "##FILTER=<ID={id},Description=\"{description}. Long-read indels with fewer than {} molecules also: forward/reverse split against the strand ratio of all molecules at the site, two-sided binomial p below {}\">", crate::indel_caller::LONG_STRAND_MAX_COUNT, crate::indel_caller::LONG_STRAND_ALPHA)?;
+        } else {
+            writeln!(out, "##FILTER=<ID={id},Description=\"{description}\">")?;
         }
-        writeln!(out, "##FILTER=<ID=SHIFTED_ALLELE,Description=\"Long reads: an indel at a small fraction beside a dominant indel of the same kind, the same event placed a few bases apart\">")?;
+    }
+    if long_indels {
+        writeln!(out, "##FILTER=<ID=SMALL_INDEL_NEEDS_CONTROL,Description=\"Long reads: an indel of one or two bases below 40% recurs at the same sites; it passes only where a control (--control) is deep enough to clear it (CTRL=absent)\">")?;
+        writeln!(out, "##FILTER=<ID=SHIFTED_ALLELE,Description=\"Long reads: within 10 bases of an indel in at least 50% of the reads, of the same kind and length, a haplotype at most 2 bases apart, and at most a fifth of its share of the reads: the same event placed a few bases apart\">")?;
     }
     writeln!(
         out,

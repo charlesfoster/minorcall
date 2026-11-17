@@ -44,6 +44,8 @@ pub(crate) struct IndelCandidate {
     pub(crate) undecided: u64,
     /// The allele, left-aligned, and what the controls say about it.
     pub(crate) event: Event,
+    /// Long reads: a dominant indel nearby written a few bases away (`SHIFTED_ALLELE`).
+    pub(crate) shifted: bool,
     pub(crate) control: Option<control::Evidence>,
     pub(crate) filters: Vec<&'static str>,
     pub(crate) artifact_info: String,
@@ -153,17 +155,20 @@ pub(crate) fn finish_indels(
         }
         candidates.push(candidate);
     }
-    if cfg.reads == ReadKind::Long {
-        flag_shifted_alleles(&mut candidates);
-        if controls.is_empty() {
-            // One- and two-base indels recur at the same sites on long reads, at up to about 20%:
-            // below SMALL_INDEL_FREE_AF a control decides.
-            for c in candidates.iter_mut().filter(|c| {
-                c.event.bases().len() <= 2
-                    && (c.count as f64) < SMALL_INDEL_FREE_AF * c.depth as f64
-            }) {
-                c.filters.push("SMALL_INDEL_NEEDS_CONTROL");
-            }
+    let long_reads = cfg.reads == ReadKind::Long;
+    // One- and two-base indels recur at the same sites on long reads, at up to about 20%: below
+    // SMALL_INDEL_FREE_AF only a control decides.
+    let held = |c: &IndelCandidate| {
+        long_reads
+            && c.event.bases().len() <= 2
+            && (c.count as f64) < SMALL_INDEL_FREE_AF * c.depth as f64
+    };
+    for c in candidates.iter_mut() {
+        if long_reads && c.shifted {
+            c.filters.push("SHIFTED_ALLELE");
+        }
+        if controls.is_empty() && held(c) {
+            c.filters.push("SMALL_INDEL_NEEDS_CONTROL");
         }
     }
     if !controls.is_empty() {
@@ -187,8 +192,13 @@ pub(crate) fn finish_indels(
             let evidence =
                 control::assess(cfg, (candidate.depth, candidate.count), seen.into_iter());
             summary.tally_control(evidence.finding);
-            if evidence.finding == Finding::Present {
-                candidate.filters.push("IN_CONTROL");
+            match evidence.finding {
+                Finding::Present => candidate.filters.push("IN_CONTROL"),
+                // A held indel passes only where a control is deep enough to have shown it.
+                Finding::Unclear if held(candidate) => {
+                    candidate.filters.push("SMALL_INDEL_NEEDS_CONTROL")
+                }
+                _ => {}
             }
             candidate.control = Some(evidence);
         }
@@ -208,45 +218,5 @@ pub(crate) fn finish_indels(
     Ok(())
 }
 
-/// Long reads place one deletion or insertion a few bases apart, so a dominant indel gets a halo of
-/// the same kind and length of event nearby at a small fraction of the reads. An allele that is at most a
-/// fifth as common as a dominant indel of its kind and length within [`SHIFT_REACH`] bases is the same event
-/// written differently, not a separate minor variant.
-const SHIFT_REACH: usize = 10;
-/// Long reads without a control: one- and two-base indels at or above this allele fraction PASS.
+/// Long reads: one- and two-base indels at or above this allele fraction PASS without a control.
 const SMALL_INDEL_FREE_AF: f64 = 0.4;
-const SHIFT_DOMINANT_AF: f64 = 0.5;
-const SHIFT_RATIO: usize = 5;
-
-fn flag_shifted_alleles(candidates: &mut [IndelCandidate]) {
-    let dominant: Vec<(bool, usize, usize, usize, usize)> = candidates
-        .iter()
-        .filter(|c| c.count as f64 >= SHIFT_DOMINANT_AF * c.depth as f64)
-        .map(|c| {
-            (
-                c.event.is_insertion(),
-                c.event.bases().len(),
-                c.event.start,
-                c.event.end(),
-                c.count,
-            )
-        })
-        .collect();
-    if dominant.is_empty() {
-        return;
-    }
-    for c in candidates.iter_mut() {
-        let near = dominant
-            .iter()
-            .any(|&(insertion, length, start, end, count)| {
-                insertion == c.event.is_insertion()
-                    && length == c.event.bases().len()
-                    && c.count * SHIFT_RATIO <= count
-                    && c.event.start + SHIFT_REACH >= start
-                    && c.event.start <= end + SHIFT_REACH
-            });
-        if near {
-            c.filters.push("SHIFTED_ALLELE");
-        }
-    }
-}
