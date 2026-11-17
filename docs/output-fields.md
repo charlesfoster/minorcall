@@ -170,9 +170,11 @@ A tab-separated table, one row per haplotype in each block:
 
 Writes a primary haplotype table with the same columns as `minorcall haplotype` (without an `other` pooled row; `ci_low` and `ci_high` are 95% intervals from a Poisson bootstrap over molecules, and on long reads `frequency` weights each molecule by its informed sites). Multi-allelic SNVs sharing a reference position are constrained to at most one active alternate allele per haplotype, and skipped unsupported or conflicting alleles are reported in the stderr summary.
 
-With `--fasta PATH`, writes reconstructed haplotype sequences in FASTA format (80 bases per line), splicing each haplotype's alternate SNVs, deletions, and insertions into the reference slice covering its block (`[first_pos, last_pos]`). Each record header has the form:
+With `--fasta PATH`, writes reconstructed haplotype sequences in FASTA format (80 bases per line). The default is `--fasta-mode sites` on short reads and `--fasta-mode consensus` on long reads. `sites` splices each haplotype's called alternate SNVs, deletions, and insertions into the reference slice covering its block (`[first_pos, last_pos]`). Its record header has the form:
 
 `>b{block}_H{rank} contig={contig} span={first}..{last} frequency={freq} ci={lo}..{hi} molecules={mol} informative_molecules={inf} n_sites={n_sites}`
+
+`consensus` uses reads assigned to each haplotype, extends while depth is at least five, calls an unlisted difference when at least 80% of reads agree, and uses `N` for weak or missing support. Its header also includes `sites_span`, `assigned_reads`, `median_depth`, `n_ambig`, `uncalled_diffs`, and `conflicts`.
 
 With `--read-assignments PATH`, writes a tab-separated table with one row per molecule overlapping each reconstructed block (at least one informative site):
 
@@ -182,9 +184,9 @@ With `--read-assignments PATH`, writes a tab-separated table with one row per mo
 | `contig` | Reference contig name. |
 | `block` | 1-based block number matching the haplotype table. |
 | `haplotype` | Assigned haplotype (`H1`, `H2`, ... by decreasing frequency) or `unassigned`. |
-| `assignment` | Combined identifier `b{block}/H{rank}` when assigned, or `unassigned`. A molecule is assigned when the best haplotype has posterior at least `0.80`, margin at least `0.20` over the runner-up, and strictly higher likelihood (`ln_lik[h1] > ln_lik[h2] + 1e-12`). |
-| `posterior` | Highest posterior probability among the block's haplotypes under the fitted model and `--error-rate`. |
-| `margin` | Difference between the top two haplotype posteriors (`1.0` when the block has one haplotype). |
+| `assignment` | Combined identifier `b{block}/H{rank}` when assigned, or `unassigned`. A molecule is assigned when the best haplotype has posterior at least `0.80`, margin at least `0.20` over the runner-up or the “none of these” outcome, strictly higher likelihood than the runner-up haplotype, and mismatches at no more than 20% of informative sites. This is evaluated per block; a read spanning several blocks can have several rows. |
+| `posterior` | Probability of the best block haplotype under the fitted model and `--error-rate`, including a 1% prior for “none of these” with independent 50:50 states at informative sites. |
+| `margin` | Difference between the best haplotype posterior and the larger of the runner-up or “none of these” posterior. |
 | `informative_sites` | Number of block alleles where the molecule has an unambiguous `REF` or `ALT` state. |
 | `mismatches` | Number of mismatches between the molecule's informative states and the top haplotype. |
 

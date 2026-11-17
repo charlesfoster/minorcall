@@ -209,8 +209,8 @@ pub(crate) fn finish_indels(
 }
 
 /// Long reads place one deletion or insertion a few bases apart, so a dominant indel gets a halo of
-/// the same kind of event nearby at a small fraction of the reads. An allele that is at most a
-/// fifth as common as a dominant indel of its kind within [`SHIFT_REACH`] bases is the same event
+/// the same kind and length of event nearby at a small fraction of the reads. An allele that is at most a
+/// fifth as common as a dominant indel of its kind and length within [`SHIFT_REACH`] bases is the same event
 /// written differently, not a separate minor variant.
 const SHIFT_REACH: usize = 10;
 /// Long reads without a control: one- and two-base indels at or above this allele fraction PASS.
@@ -219,12 +219,13 @@ const SHIFT_DOMINANT_AF: f64 = 0.5;
 const SHIFT_RATIO: usize = 5;
 
 fn flag_shifted_alleles(candidates: &mut [IndelCandidate]) {
-    let dominant: Vec<(bool, usize, usize, usize)> = candidates
+    let dominant: Vec<(bool, usize, usize, usize, usize)> = candidates
         .iter()
         .filter(|c| c.count as f64 >= SHIFT_DOMINANT_AF * c.depth as f64)
         .map(|c| {
             (
                 c.event.is_insertion(),
+                c.event.bases().len(),
                 c.event.start,
                 c.event.end(),
                 c.count,
@@ -235,12 +236,15 @@ fn flag_shifted_alleles(candidates: &mut [IndelCandidate]) {
         return;
     }
     for c in candidates.iter_mut() {
-        let near = dominant.iter().any(|&(insertion, start, end, count)| {
-            insertion == c.event.is_insertion()
-                && c.count * SHIFT_RATIO <= count
-                && c.event.start + SHIFT_REACH >= start
-                && c.event.start <= end + SHIFT_REACH
-        });
+        let near = dominant
+            .iter()
+            .any(|&(insertion, length, start, end, count)| {
+                insertion == c.event.is_insertion()
+                    && length == c.event.bases().len()
+                    && c.count * SHIFT_RATIO <= count
+                    && c.event.start + SHIFT_REACH >= start
+                    && c.event.start <= end + SHIFT_REACH
+            });
         if near {
             c.filters.push("SHIFTED_ALLELE");
         }

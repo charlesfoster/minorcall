@@ -68,7 +68,7 @@ pub struct HaplotypeConfig {
 const NEAR_INDEL: i64 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Snv,
     Ins,
     Del,
@@ -81,9 +81,9 @@ pub(crate) struct Site {
     pub(crate) pos0: i64,
     pub(crate) reference: Vec<u8>,
     pub(crate) alt: Vec<u8>,
-    kind: Kind,
+    pub(crate) kind: Kind,
     /// Indels: left-aligned (position, bases) of the event on the reference.
-    event: (i64, Vec<u8>),
+    pub(crate) event: (i64, Vec<u8>),
     /// SNVs: the other alternate bases listed at this position; a read that shows one of them does
     /// not carry this allele. Empty unless multiallelic SNVs are kept.
     pub(crate) siblings: Vec<u8>,
@@ -103,7 +103,7 @@ pub struct HaplotypeSummary {
 
 /// Shift an indel event as far left as the reference allows (both insertions and
 /// deletions rotate the event bases), so equivalent placements compare equal.
-fn normalize_event(reference: &[u8], mut p: i64, mut bases: Vec<u8>) -> (i64, Vec<u8>) {
+pub(crate) fn normalize_event(reference: &[u8], mut p: i64, mut bases: Vec<u8>) -> (i64, Vec<u8>) {
     while p > 0 && !bases.is_empty() && reference[(p - 1) as usize] == *bases.last().unwrap() {
         let last = bases.pop().unwrap();
         bases.insert(0, last);
@@ -410,6 +410,7 @@ pub(crate) struct ReadCache {
 }
 
 impl ReadCache {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         bam: &mut bam::IndexedReader,
         tid: u32,

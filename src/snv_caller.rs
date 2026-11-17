@@ -362,7 +362,7 @@ impl SnvCaller {
             ref_rv: ref_count - ref_fw,
             site: &site,
         };
-        if depth >= ctx.cfg.min_depth && pos % sensitivity::LIMIT_SAMPLE_STRIDE == 0 {
+        if depth >= ctx.cfg.min_depth && pos.is_multiple_of(sensitivity::LIMIT_SAMPLE_STRIDE) {
             self.sample_limits(ctx, model, &counts, summary);
         }
         // Each ALT gets its own biallelic record so a low-support noise

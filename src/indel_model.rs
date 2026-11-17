@@ -872,8 +872,8 @@ mod tests {
         let mut counts = [[Counts::default(); CELLS]; 2];
         let (_, empty) = rates(&counts);
         assert!((empty[0][0] - 0.01).abs() < 0.02 && empty[1][NOVEL] > 0.005);
-        for cell in 0..CELLS {
-            counts[1][cell] = Counts {
+        for count in &mut counts[1] {
+            *count = Counts {
                 observations: 10_000_000,
                 events: 100,
                 sites: 5_000,
