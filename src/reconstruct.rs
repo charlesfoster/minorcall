@@ -35,6 +35,8 @@ const CANDIDATES: usize = 64;
 /// mismatches (a split of that haplotype into near-copies) on the bases around it.
 const MASK_WINDOW: i64 = 10;
 const MASK_DELETED: f64 = 0.25;
+/// Shortest PASS deletion kept despite the mask, when no other indel allele is within the window.
+const MASK_KEEP_DEL: usize = 3;
 /// A long-read haplotype set apart from another by fewer than this many independent events (differing sites within `EVENT_GAP` bp
 /// count as one: a misalignment or read end writes several mismatches at once) must reach `NEAR_COPY_FLOOR` of the molecules; below
 /// the systematic error of the platform it cannot be told from an error recurring at those sites.
@@ -1130,6 +1132,9 @@ const CONSENSUS_MIN_FRACTION: f64 = 0.80;
 
 /// Mask long-read sites within `MASK_WINDOW` bp of any reference position where at least
 /// `MASK_DELETED` of covering reads delete the base (requiring at least 10 covering reads).
+/// A PASS deletion of at least `MASK_KEEP_DEL` bases with no other indel allele within the window
+/// is kept: it can be frequent enough to make the mask itself. Shorter deletions are masked like
+/// substitutions, since per-read homopolymer noise there splits haplotypes into near-copies.
 fn mask_deleted_sites(
     bam: &mut bam::IndexedReader,
     sites: &mut Vec<Site>,
@@ -1168,76 +1173,97 @@ fn mask_deleted_sites(
             }
             coalesced.push((lo, hi));
         }
-        let mut deleted_pos = Vec::new();
-        for (lo, hi) in coalesced {
-            bam.fetch((tid, lo as i64, (hi + 1) as i64))?;
-            let mut counts = vec![(0u32, 0u32); hi - lo + 1];
-            for result in bam.records() {
-                let record = result?;
-                let flags = record.flags();
-                if flags & 0x904 != 0
-                    || record.mapq() < reads.min_mapq
-                    || (reads.exclude_duplicates && flags & 0x400 != 0)
-                {
-                    continue;
-                }
-                let mut pos = record.pos().max(0) as usize;
-                for op in record.cigar().iter() {
-                    match *op {
-                        Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
-                            let op_len = n as usize;
-                            let start = pos.max(lo);
-                            let end = (pos + op_len).min(hi + 1);
-                            if start < end {
-                                for c in &mut counts[start - lo..end - lo] {
-                                    c.1 += 1;
-                                }
-                            }
-                            pos += op_len;
-                            if pos > hi {
-                                break;
-                            }
-                        }
-                        Cigar::Del(n) => {
-                            let op_len = n as usize;
-                            let start = pos.max(lo);
-                            let end = (pos + op_len).min(hi + 1);
-                            if start < end {
-                                for c in &mut counts[start - lo..end - lo] {
-                                    c.0 += 1;
-                                    c.1 += 1;
-                                }
-                            }
-                            pos += op_len;
-                            if pos > hi {
-                                break;
-                            }
-                        }
-                        Cigar::RefSkip(n) => {
-                            pos += n as usize;
-                            if pos > hi {
-                                break;
-                            }
-                        }
-                        _ => {}
+        // One pass over the reads of the whole stretch, counting into difference arrays: a long read
+        // overlaps many intervals, and fetching each interval would decode it again every time.
+        let (first, last) = (coalesced[0].0, coalesced[coalesced.len() - 1].1);
+        let width = last - first + 2;
+        let (mut del_diff, mut depth_diff) = (vec![0i64; width], vec![0i64; width]);
+        let add = |diff: &mut [i64], start: usize, end: usize| {
+            let (s, e) = (start.max(first), end.min(last + 1));
+            if s < e {
+                diff[s - first] += 1;
+                diff[e - first] -= 1;
+            }
+        };
+        bam.fetch((tid, first as i64, (last + 1) as i64))?;
+        for result in bam.records() {
+            let record = result?;
+            let flags = record.flags();
+            if flags & 0x904 != 0
+                || record.mapq() < reads.min_mapq
+                || (reads.exclude_duplicates && flags & 0x400 != 0)
+            {
+                continue;
+            }
+            let mut pos = record.pos().max(0) as usize;
+            for op in record.cigar().iter() {
+                match *op {
+                    Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
+                        add(&mut depth_diff, pos, pos + n as usize);
+                        pos += n as usize;
                     }
+                    Cigar::Del(n) => {
+                        add(&mut depth_diff, pos, pos + n as usize);
+                        add(&mut del_diff, pos, pos + n as usize);
+                        pos += n as usize;
+                    }
+                    Cigar::RefSkip(n) => pos += n as usize,
+                    _ => {}
+                }
+                if pos > last {
+                    break;
                 }
             }
-            for (offset, (d, n)) in counts.into_iter().enumerate() {
+        }
+        let mut deleted_pos = Vec::new();
+        let (mut d, mut n, mut at) = (0i64, 0i64, first);
+        for (lo, hi) in coalesced {
+            while at < lo {
+                d += del_diff[at - first];
+                n += depth_diff[at - first];
+                at += 1;
+            }
+            while at <= hi {
+                d += del_diff[at - first];
+                n += depth_diff[at - first];
                 if n >= 10 && (d as f32 / n as f32) >= MASK_DELETED as f32 {
-                    deleted_pos.push(lo + offset);
+                    deleted_pos.push(at);
                 }
+                at += 1;
             }
         }
         if !deleted_pos.is_empty() {
             masked_by_tid.insert(tid, deleted_pos);
         }
     }
+    // Reference span of each indel allele, extended by the mask window for deletions.
+    let indel_span = |s: &Site| (s.pos0, s.pos0 + s.reference.len().max(1) as i64 - 1);
+    let indels: Vec<(usize, &str, (i64, i64))> = sites
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.kind != haplotype::Kind::Snv)
+        .map(|(i, s)| (i, s.contig.as_str(), indel_span(s)))
+        .collect();
+    let keep: Vec<bool> = sites
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            if s.kind != haplotype::Kind::Del || s.event.1.len() < MASK_KEEP_DEL {
+                return false;
+            }
+            let (lo, hi) = indel_span(s);
+            let (lo, hi) = (lo - MASK_WINDOW, hi + MASK_WINDOW);
+            !indels
+                .iter()
+                .any(|&(j, c, (a, b))| j != i && c == s.contig && a <= hi && b >= lo)
+        })
+        .collect();
     let before = sites.len();
+    let mut index = 0;
     sites.retain(|s| {
-        // The mask describes uncertain bases around a gap, not the called gap itself.
-        // A real deletion can be frequent enough to create the mask.
-        if s.kind == haplotype::Kind::Del {
+        let kept = keep[index];
+        index += 1;
+        if kept {
             return true;
         }
         let Some(tid) = header.tid(s.contig.as_bytes()) else {
@@ -1291,17 +1317,69 @@ fn base_slot(b: u8) -> Option<usize> {
     }
 }
 
+/// Assigned-read pileup of one haplotype over the reference stretch its reads cover.
+#[derive(Default)]
 struct HapPileup {
+    /// Reference position of `counts[0]`.
+    offset: usize,
     counts: Vec<PosCounts>,
-    insertions: HashMap<(i64, Vec<u8>), u32>,
+    /// Normalized insertions by anchor position, with their read counts in first-seen order.
+    insertions: HashMap<i64, Vec<(Vec<u8>, u32)>>,
 }
 
 impl HapPileup {
-    fn new(contig_len: usize) -> Self {
-        Self {
-            counts: vec![PosCounts::default(); contig_len],
-            insertions: HashMap::new(),
+    /// Extends the pileup to hold the reference interval `[start, end)`, growing at least
+    /// geometrically so that reads arriving in any order cost amortized linear time.
+    fn cover(&mut self, start: usize, end: usize) {
+        if end <= start {
+            return;
         }
+        if self.counts.is_empty() {
+            self.offset = start;
+            self.counts = vec![PosCounts::default(); end - start];
+            return;
+        }
+        if start < self.offset {
+            let grow = (self.offset - start)
+                .max(self.counts.len())
+                .min(self.offset);
+            self.counts
+                .splice(0..0, std::iter::repeat_n(PosCounts::default(), grow));
+            self.offset -= grow;
+        }
+        let have_end = self.offset + self.counts.len();
+        if end > have_end {
+            let grow = (end - have_end).max(self.counts.len());
+            self.counts
+                .resize(self.counts.len() + grow, PosCounts::default());
+        }
+    }
+
+    /// Counts at `pos` (zero outside the reads' stretch).
+    fn at(&self, pos: usize) -> PosCounts {
+        pos.checked_sub(self.offset)
+            .and_then(|i| self.counts.get(i))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn at_mut(&mut self, pos: usize) -> &mut PosCounts {
+        &mut self.counts[pos - self.offset]
+    }
+
+    fn add_insertion(&mut self, event: (i64, Vec<u8>)) {
+        let list = self.insertions.entry(event.0).or_default();
+        match list.iter_mut().find(|(b, _)| *b == event.1) {
+            Some((_, n)) => *n += 1,
+            None => list.push((event.1, 1)),
+        }
+    }
+
+    fn insertion_count(&self, pos: i64, bases: &[u8]) -> u32 {
+        self.insertions
+            .get(&pos)
+            .and_then(|list| list.iter().find(|(b, _)| b == bases))
+            .map_or(0, |&(_, n)| n)
     }
 }
 
@@ -1349,12 +1427,20 @@ fn accumulate_read(
         segments.first().map_or(0, |x| x.0),
         segments.last().map_or(0, |x| x.1),
     );
+    let clamp = |p: i64| p.clamp(0, ref_seq.len() as i64) as usize;
+    pileup.cover(clamp(rec.pos()), clamp(r));
+    // Looked up once per read: these are tested at every base.
+    let primer_intervals = primers.of_contig(contig);
     let in_primer_at = |pos: i64| -> bool {
-        pos >= 0
-            && primers
-                .interval(contig, pos as u64)
-                .is_some_and(|p| crate::bam_io::from_primer(rec, p))
+        if pos < 0 || primer_intervals.is_empty() {
+            return false;
+        }
+        let i = primer_intervals.partition_point(|&(start, _)| start <= pos as u64);
+        i > 0
+            && (pos as u64) < primer_intervals[i - 1].1
+            && crate::bam_io::from_primer(rec, primer_intervals[i - 1])
     };
+    let beside_junction = crate::bam_io::junction_test(rec);
 
     for &(seg_s, seg_e, seg_qs) in &segments {
         let start = seg_s.max(0);
@@ -1367,13 +1453,13 @@ fn accumulate_read(
             let misaligned = cfg.long_reads
                 && ((seg_s != first_start && pos - seg_s < NEAR_INDEL)
                     || (seg_e != last_end && seg_e - 1 - pos < NEAR_INDEL)
-                    || crate::bam_io::beside_junction(rec, qi));
+                    || beside_junction(qi));
             if misaligned || qi >= qual.len() || qual[qi] < cfg.min_baseq {
                 continue;
             }
             let b = seq_bytes[qi].to_ascii_uppercase();
             if let Some(slot) = base_slot(b) {
-                let c = &mut pileup.counts[pos as usize];
+                let c = pileup.at_mut(pos as usize);
                 c.bases[slot] += 1;
                 c.depth += 1;
             }
@@ -1387,7 +1473,7 @@ fn accumulate_read(
             if in_primer_at(pos) {
                 continue;
             }
-            let c = &mut pileup.counts[pos as usize];
+            let c = pileup.at_mut(pos as usize);
             c.del += 1;
             c.depth += 1;
         }
@@ -1400,9 +1486,8 @@ fn accumulate_read(
         if in_primer_at(ins_r - 1) || in_primer_at(ins_r) {
             continue;
         }
-        let ok_qual = (qs..qe).all(|i| {
-            qual[i] >= cfg.min_baseq && (!cfg.long_reads || !crate::bam_io::beside_junction(rec, i))
-        });
+        let ok_qual =
+            (qs..qe).all(|i| qual[i] >= cfg.min_baseq && (!cfg.long_reads || !beside_junction(i)));
         if !ok_qual {
             continue;
         }
@@ -1410,8 +1495,7 @@ fn accumulate_read(
             .iter()
             .map(|b| b.to_ascii_uppercase())
             .collect();
-        let norm = haplotype::normalize_event(ref_seq, ins_r, bases);
-        *pileup.insertions.entry(norm).or_insert(0) += 1;
+        pileup.add_insertion(haplotype::normalize_event(ref_seq, ins_r, bases));
     }
 }
 
@@ -1446,18 +1530,15 @@ fn build_consensus_sequence(
         .min(ref_seq.len());
 
     let mut ext_start = site_first;
-    while ext_start > 0 && pileup.counts[ext_start - 1].depth as usize >= min_depth {
+    while ext_start > 0 && pileup.at(ext_start - 1).depth as usize >= min_depth {
         ext_start -= 1;
     }
     let mut ext_end = site_last_end;
-    while ext_end < ref_seq.len() && pileup.counts[ext_end].depth as usize >= min_depth {
+    while ext_end < ref_seq.len() && pileup.at(ext_end).depth as usize >= min_depth {
         ext_end += 1;
     }
 
-    let mut depths: Vec<u32> = pileup.counts[ext_start..ext_end]
-        .iter()
-        .map(|c| c.depth)
-        .collect();
+    let mut depths: Vec<u32> = (ext_start..ext_end).map(|p| pileup.at(p).depth).collect();
     depths.sort_unstable();
     let median_depth = if depths.is_empty() {
         0
@@ -1497,9 +1578,9 @@ fn build_consensus_sequence(
 
     let span_depth_at = |pos: usize| -> usize {
         if pos > 0 && pos < ref_seq.len() {
-            pileup.counts[pos - 1].depth.min(pileup.counts[pos].depth) as usize
+            pileup.at(pos - 1).depth.min(pileup.at(pos).depth) as usize
         } else if pos < ref_seq.len() {
-            pileup.counts[pos].depth as usize
+            pileup.at(pos).depth as usize
         } else {
             0
         }
@@ -1513,15 +1594,20 @@ fn build_consensus_sequence(
 
     // Track per-deletion-event conflict checks so a multi-base deletion counts at most once.
     let mut del_conflict_checked = vec![false; called_dels.len()];
+    // Called deletions by start, swept along the sequence: those holding the current position.
+    let mut del_order: Vec<usize> = (0..called_dels.len()).collect();
+    del_order.sort_by_key(|&di| called_dels[di].0);
+    let (mut next_del, mut open_dels) = (0usize, Vec::new());
 
     // A gap may be aligned to the right of its left-normalized VCF position in a repeat.
     // Recognize that observed run as the called event before treating it as a new deletion.
     let supported = |p: usize| {
-        let c = &pileup.counts[p];
+        let c = pileup.at(p);
         c.depth as usize >= min_depth && (c.del as f64 / c.depth as f64) >= min_frac
     };
     let mut observed_dels: HashSet<(i64, Vec<u8>)> = HashSet::new();
-    let mut observed_del_positions = vec![None; ref_seq.len()];
+    // Indexed from `ext_start`.
+    let mut observed_del_positions = vec![None; ext_end - ext_start];
     let mut observed_del_runs = Vec::new();
     let mut p = ext_start;
     while p < ext_end {
@@ -1532,7 +1618,7 @@ fn build_consensus_sequence(
         let start = p;
         let run_idx = observed_del_runs.len();
         while p < ext_end && supported(p) {
-            observed_del_positions[p] = Some(run_idx);
+            observed_del_positions[p - ext_start] = Some(run_idx);
             p += 1;
         }
         let event = haplotype::normalize_event(ref_seq, start as i64, ref_seq[start..p].to_vec());
@@ -1540,7 +1626,7 @@ fn build_consensus_sequence(
         observed_del_runs.push(event);
     }
     let equivalent_called_del = |pos: usize| {
-        observed_del_positions[pos].is_some_and(|idx| {
+        observed_del_positions[pos - ext_start].is_some_and(|idx| {
             let event = &observed_del_runs[idx];
             called_dels.iter().any(|&(ds, de, active)| {
                 active && event.0 == ds as i64 && event.1 == ref_seq[ds..de]
@@ -1552,11 +1638,7 @@ fn build_consensus_sequence(
         let sdepth = span_depth_at(pos);
         if let Some(c_ins_list) = called_ins.get(&pos) {
             for (ins_bases, active) in c_ins_list {
-                let obs = pileup
-                    .insertions
-                    .get(&(pos as i64, ins_bases.clone()))
-                    .copied()
-                    .unwrap_or(0) as usize;
+                let obs = pileup.insertion_count(pos as i64, ins_bases) as usize;
                 let supported = sdepth >= min_depth
                     && obs >= min_depth
                     && (obs as f64 / sdepth as f64) >= min_frac;
@@ -1573,10 +1655,9 @@ fn build_consensus_sequence(
         // Check uncalled insertions anchored at `pos`.
         if sdepth >= min_depth {
             let mut best_uncalled_ins: Option<(&[u8], u32)> = None;
-            for ((ip, bases), &cnt) in &pileup.insertions {
-                if *ip != pos as i64 {
-                    continue;
-                }
+            let observed = pileup.insertions.get(&(pos as i64));
+            for (bases, cnt) in observed.into_iter().flatten() {
+                let cnt = *cnt;
                 let is_called = called_ins
                     .get(&pos)
                     .is_some_and(|list| list.iter().any(|(b, _)| b == bases));
@@ -1596,32 +1677,35 @@ fn build_consensus_sequence(
             }
         }
 
-        let c = &pileup.counts[pos];
+        let c = pileup.at(pos);
         let depth = c.depth as usize;
         let del_supported = depth >= min_depth && (c.del as f64 / depth as f64) >= min_frac;
 
+        while next_del < del_order.len() && called_dels[del_order[next_del]].0 <= pos {
+            open_dels.push(del_order[next_del]);
+            next_del += 1;
+        }
+        open_dels.retain(|&di| pos < called_dels[di].1);
         let mut active_del = false;
-        for (di, &(ds, de, active)) in called_dels.iter().enumerate() {
-            if pos >= ds && pos < de {
-                if active {
-                    active_del = true;
-                    if !del_conflict_checked[di] && depth >= min_depth {
-                        let all_del = (ds..de).all(|p| {
-                            let dc = &pileup.counts[p];
-                            (dc.depth as usize) >= min_depth
-                                && (dc.del as f64 / dc.depth as f64) >= min_frac
-                        });
-                        let equivalent =
-                            observed_dels.contains(&(ds as i64, ref_seq[ds..de].to_vec()));
-                        if !all_del && !equivalent {
-                            conflicts += 1;
-                        }
-                        del_conflict_checked[di] = true;
+        for &di in &open_dels {
+            let (ds, de, active) = called_dels[di];
+            if active {
+                active_del = true;
+                if !del_conflict_checked[di] && depth >= min_depth {
+                    let all_del = (ds..de).all(|p| {
+                        let dc = pileup.at(p);
+                        (dc.depth as usize) >= min_depth
+                            && (dc.del as f64 / dc.depth as f64) >= min_frac
+                    });
+                    let equivalent = observed_dels.contains(&(ds as i64, ref_seq[ds..de].to_vec()));
+                    if !all_del && !equivalent {
+                        conflicts += 1;
                     }
-                } else if !del_conflict_checked[di] && del_supported {
-                    conflicts += 1;
                     del_conflict_checked[di] = true;
                 }
+            } else if !del_conflict_checked[di] && del_supported {
+                conflicts += 1;
+                del_conflict_checked[di] = true;
             }
         }
         if active_del {
@@ -1689,9 +1773,125 @@ fn write_fasta_record<W: Write>(out: &mut W, header: &str, seq: &[u8]) -> Result
     Ok(())
 }
 
+/// Reference interval `[lo, hi)` whose reads bear on each block's alleles.
+fn block_spans(sites: &[Site], blocks: &[Block]) -> Vec<(i64, i64)> {
+    blocks
+        .iter()
+        .map(|block| {
+            let lo = sites[block.sites[0]].pos0.max(0);
+            let hi = block
+                .sites
+                .iter()
+                .map(|&s| sites[s].pos0 + sites[s].reference.len() as i64 + 1)
+                .max()
+                .unwrap_or(lo + 1);
+            (lo, hi)
+        })
+        .collect()
+}
+
+/// Block indices by contig, in block order within each contig.
+fn contig_groups(blocks: &[Block]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    for (b, block) in blocks.iter().enumerate() {
+        let g = *index.entry(block.contig.as_str()).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(b);
+    }
+    groups
+}
+
+/// Whether an alignment over `[start, end)` overlaps `span`, as an indexed fetch of `span` decides
+/// (an alignment without reference length occupies its start).
+fn overlaps(start: i64, end: i64, span: (i64, i64)) -> bool {
+    start < span.1 && end.max(start + 1) > span.0
+}
+
+/// Whether haplotype `ha` of block `a` and `hb` of block `b` differ at more than
+/// `ASSIGN_MAX_MISMATCH_FRACTION` of the alleles the two blocks share (so cannot be one genome).
+fn haplotypes_contradict(a: &Block, ha: usize, b: &Block, hb: usize) -> bool {
+    let (pa, pb) = (&a.rows[ha].0, &b.rows[hb].0);
+    let (mut i, mut j, mut shared, mut differ) = (0, 0, 0usize, 0usize);
+    while i < a.sites.len() && j < b.sites.len() {
+        match a.sites[i].cmp(&b.sites[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                differ += usize::from(pa[i] != pb[j]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    differ > 0 && differ as f64 > ASSIGN_MAX_MISMATCH_FRACTION * shared as f64
+}
+
+/// One molecule scored against the haplotypes of one block where it informs at least one allele.
+struct ReadAssignment {
+    read: usize,
+    block_idx: usize,
+    hap: Option<usize>,
+    posterior: f64,
+    margin: f64,
+    informative: usize,
+    mismatches: usize,
+}
+
+/// Whether `new` should replace `old` as a molecule's primary row: an assigned row over an
+/// unassigned one, then more informative sites, then the larger margin; ties keep the earlier block.
+fn prefer_primary(new: &ReadAssignment, old: &ReadAssignment) -> bool {
+    if new.hap.is_some() != old.hap.is_some() {
+        return new.hap.is_some();
+    }
+    if new.informative != old.informative {
+        return new.informative > old.informative;
+    }
+    if new.margin != old.margin {
+        return new.margin > old.margin;
+    }
+    new.block_idx < old.block_idx
+}
+
+/// A molecule's informed alleles in one block: (index among the block's sites, state), by index.
+type SparseStates = Vec<(usize, u8)>;
+
+/// Adds one record's states to its molecule's, marking alleles where mates disagree `CONFLICT`.
+fn merge_states(into: &mut SparseStates, add: &[(usize, u8)]) {
+    if into.is_empty() {
+        into.extend_from_slice(add);
+        return;
+    }
+    let mut merged = Vec::with_capacity(into.len() + add.len());
+    let (mut a, mut b) = (0, 0);
+    while a < into.len() || b < add.len() {
+        if b == add.len() || (a < into.len() && into[a].0 < add[b].0) {
+            merged.push(into[a]);
+            a += 1;
+        } else if a == into.len() || add[b].0 < into[a].0 {
+            merged.push(add[b]);
+            b += 1;
+        } else {
+            let state = if into[a].1 == add[b].1 {
+                into[a].1
+            } else {
+                haplotype::CONFLICT
+            };
+            merged.push((into[a].0, state));
+            a += 1;
+            b += 1;
+        }
+    }
+    *into = merged;
+}
+
 /// Scores every molecule overlapping each reconstructed block against its haplotypes, optionally
-/// writing per-read assignments (`assign_path`) and/or assigned-read consensus FASTA sequences
-/// (`consensus_fasta_path`).
+/// writing per-read assignments (`assign_path`: one row per molecule and block it informs, with
+/// one primary row per molecule) and/or assigned-read consensus FASTA sequences
+/// (`consensus_fasta_path`: every molecule assigned in a block builds that block's consensus).
 #[allow(clippy::too_many_arguments)]
 fn assign_reads_and_consensus(
     bam: &mut bam::IndexedReader,
@@ -1708,108 +1908,160 @@ fn assign_reads_and_consensus(
     let eps = cfg.error_rate.clamp(1e-12, 1.0 - 1e-12);
     let ln_match = (1.0 - eps).ln();
     let ln_miss = eps.ln();
-    let mut assign_out = match assign_path {
-        Some(path) => {
-            let mut w = std::io::BufWriter::new(
-                std::fs::File::create(path)
-                    .with_context(|| format!("creating {}", path.display()))?,
-            );
-            writeln!(
-                w,
-                "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches"
-            )?;
-            Some(w)
+    let mut upper_reference: HashMap<&str, Vec<u8>> = HashMap::new();
+    for block in blocks {
+        if !upper_reference.contains_key(block.contig.as_str()) {
+            let Some(seq) = reference.get(&block.contig) else {
+                bail!(
+                    "VCF contig {} is absent from the reference FASTA",
+                    block.contig
+                );
+            };
+            upper_reference.insert(block.contig.as_str(), seq.to_ascii_uppercase());
         }
-        None => None,
-    };
-    let mut fasta_out = match consensus_fasta_path {
-        Some(path) => Some(std::io::BufWriter::new(
-            std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?,
-        )),
-        None => None,
-    };
-    let mut cached_contig: Option<(String, Vec<u8>)> = None;
-    for (block_idx, block) in blocks.iter().enumerate() {
-        let b_num = block_idx + 1;
-        let Some(tid) = header.tid(block.contig.as_bytes()) else {
-            bail!("VCF contig {} is absent from the BAM", block.contig);
+    }
+    // A read bears on alleles from this far left of its start up to just past its end, as when
+    // the haplotypes were fitted (`ReadCache`).
+    let max_ref = sites
+        .iter()
+        .map(|s| s.reference.len() as i64)
+        .max()
+        .unwrap_or(1);
+    let margin = cfg.reads.max_span + max_ref + 1;
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut ids: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut states: Vec<u8> = Vec::new();
+    let mut informed: SparseStates = Vec::new();
+    let spans = block_spans(sites, blocks);
+    let groups = contig_groups(blocks);
+    // Molecules of each block, in the order their first record comes in the BAM.
+    let mut block_molecules: Vec<Vec<(usize, SparseStates)>> = vec![Vec::new(); blocks.len()];
+    for group in &groups {
+        let contig = &blocks[group[0]].contig;
+        let Some(tid) = header.tid(contig.as_bytes()) else {
+            bail!("VCF contig {contig} is absent from the BAM");
         };
-        let seq = match &cached_contig {
-            Some((name, seq)) if name == &block.contig => seq,
-            _ => {
-                let upper = reference[&block.contig].to_ascii_uppercase();
-                cached_contig = Some((block.contig.clone(), upper));
-                &cached_contig.as_ref().expect("just set").1
-            }
-        };
-        let block_sites: Vec<Site> = block.sites.iter().map(|&s| sites[s].clone()).collect();
-        let lo = block_sites[0].pos0.max(0);
-        let hi = block_sites
+        let seq = &upper_reference[contig.as_str()];
+        // The contig's alleles from the group's first to last; each read's states are worked out
+        // once over them and handed to the blocks it overlaps.
+        let gmin = group
             .iter()
-            .map(|s| s.pos0 + s.reference.len() as i64 + 1)
+            .map(|&b| blocks[b].sites[0])
+            .min()
+            .expect("non-empty");
+        let gmax = group
+            .iter()
+            .flat_map(|&b| blocks[b].sites.last())
             .max()
-            .unwrap_or(lo + 1);
+            .copied()
+            .expect("non-empty");
+        let members: Vec<usize> = (gmin..=gmax)
+            .filter(|&i| sites[i].contig == *contig)
+            .collect();
+        let local: Vec<Site> = members.iter().map(|&i| sites[i].clone()).collect();
+        let block_local: Vec<Vec<usize>> = group
+            .iter()
+            .map(|&b| {
+                blocks[b]
+                    .sites
+                    .iter()
+                    .map(|s| members.binary_search(s).expect("block site on its contig"))
+                    .collect()
+            })
+            .collect();
+        let mut by_read: Vec<HashMap<usize, usize>> = vec![HashMap::new(); group.len()];
+        let lo = group.iter().map(|&b| spans[b].0).min().expect("non-empty");
+        let hi = group.iter().map(|&b| spans[b].1).max().expect("non-empty");
+        // One pass over the contig's reads; each is scored against the blocks it overlaps.
         bam.fetch((tid, lo, hi))?;
-        let mut molecules: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut by_name: HashMap<String, usize> = HashMap::new();
-        let mut states = vec![haplotype::NA; block_sites.len()];
         for result in bam.records() {
             let rec = result?;
             if crate::bam_io::is_unusable(&rec, cfg.reads.min_mapq, cfg.reads.exclude_duplicates) {
                 continue;
             }
-            states.fill(haplotype::NA);
-            haplotype::read_states(&rec, &block_sites, seq, &cfg.reads, primers, &mut states);
+            let (start, end) = (rec.pos(), rec.cigar().end_pos());
+            let first = local.partition_point(|s| s.pos0 < start - margin);
+            let stop = local.partition_point(|s| s.pos0 <= end + 2);
+            if first >= stop || !group.iter().any(|&b| overlaps(start, end, spans[b])) {
+                continue;
+            }
+            states.clear();
+            states.resize(stop - first, haplotype::NA);
+            haplotype::read_states(
+                &rec,
+                &local[first..stop],
+                seq,
+                &cfg.reads,
+                primers,
+                &mut states,
+            );
             if states
                 .iter()
                 .all(|&s| s != haplotype::REF && s != haplotype::ALT)
             {
                 continue;
             }
-            let name = String::from_utf8_lossy(rec.qname()).into_owned();
-            let entry = if let Some(&idx) = by_name.get(&name) {
-                &mut molecules[idx].1
-            } else {
-                let idx = molecules.len();
-                by_name.insert(name.clone(), idx);
-                molecules.push((name, vec![haplotype::NA; block_sites.len()]));
-                &mut molecules[idx].1
-            };
-            for (slot, &s) in entry.iter_mut().zip(&states) {
-                *slot = match (*slot, s) {
-                    (x, haplotype::NA) => x,
-                    (haplotype::NA, y) => y,
-                    (x, y) if x == y => x,
-                    _ => haplotype::CONFLICT,
-                };
+            let mut read: Option<usize> = None;
+            for (g, &b) in group.iter().enumerate() {
+                if !overlaps(start, end, spans[b]) {
+                    continue;
+                }
+                let bl = &block_local[g];
+                let from = bl.partition_point(|&l| l < first);
+                let to = bl.partition_point(|&l| l < stop);
+                informed.clear();
+                informed.extend((from..to).filter_map(|i| {
+                    let state = states[bl[i] - first];
+                    (state == haplotype::REF || state == haplotype::ALT).then_some((i, state))
+                }));
+                if informed.is_empty() {
+                    continue;
+                }
+                let read = *read.get_or_insert_with(|| match ids.get(rec.qname()) {
+                    Some(&id) => id,
+                    None => {
+                        let id = names.len();
+                        names.push(rec.qname().to_vec());
+                        ids.insert(rec.qname().to_vec(), id);
+                        id
+                    }
+                });
+                let molecules = &mut block_molecules[b];
+                match by_read[g].entry(read) {
+                    std::collections::hash_map::Entry::Occupied(slot) => {
+                        merge_states(&mut molecules[*slot.get()].1, &informed);
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(molecules.len());
+                        molecules.push((read, informed.clone()));
+                    }
+                }
             }
         }
+    }
+    let mut rows: Vec<ReadAssignment> = Vec::new();
+    for (block_idx, block) in blocks.iter().enumerate() {
         let k = block.rows.len();
         let mut ln_lik = vec![0.0; k];
         let mut terms = vec![0.0; k + 1]; // final term: none of the fitted haplotypes
         let mut mismatches = vec![0usize; k];
-        let mut assigned_qnames: HashMap<Vec<u8>, usize> = HashMap::new();
-        let mut assigned_counts = vec![0usize; k];
-        for (read_name, mol_states) in molecules {
+        for (read, mol_states) in std::mem::take(&mut block_molecules[block_idx]) {
             let informative = mol_states
                 .iter()
-                .filter(|&&s| s == haplotype::REF || s == haplotype::ALT)
+                .filter(|&&(_, s)| s == haplotype::REF || s == haplotype::ALT)
                 .count();
             if informative == 0 {
                 continue;
             }
             for (h, (bits, freq, _, _)) in block.rows.iter().enumerate() {
-                let mut mm = 0usize;
-                for (&ms, &hb) in mol_states.iter().zip(bits) {
-                    let allele = match ms {
-                        haplotype::REF => 0,
-                        haplotype::ALT => 1,
-                        _ => continue,
-                    };
-                    if allele != hb {
-                        mm += 1;
-                    }
-                }
+                let mm = mol_states
+                    .iter()
+                    .filter(|&&(i, s)| match s {
+                        haplotype::REF => bits[i] != 0,
+                        haplotype::ALT => bits[i] != 1,
+                        _ => false,
+                    })
+                    .count();
                 mismatches[h] = mm;
                 let matches = informative - mm;
                 let ll = matches as f64 * ln_match + mm as f64 * ln_miss;
@@ -1831,100 +2083,183 @@ fn assign_reads_and_consensus(
                 (p1 - p_none, true)
             };
             let fits = (mismatches[h1] as f64) <= ASSIGN_MAX_MISMATCH_FRACTION * informative as f64;
-            if fits && like_better && p1 >= ASSIGN_MIN_POSTERIOR && margin >= ASSIGN_MIN_MARGIN {
-                summary.assigned_reads += 1;
-                if fasta_out.is_some() {
-                    assigned_counts[h1] += 1;
-                    assigned_qnames.insert(read_name.as_bytes().to_vec(), h1);
+            let assigned =
+                fits && like_better && p1 >= ASSIGN_MIN_POSTERIOR && margin >= ASSIGN_MIN_MARGIN;
+            rows.push(ReadAssignment {
+                read,
+                block_idx,
+                hap: assigned.then_some(h1),
+                posterior: p1,
+                margin,
+                informative,
+                mismatches: mismatches[h1],
+            });
+        }
+    }
+
+    // One primary row per molecule; the summary counts molecules by it.
+    let mut primary: Vec<Option<usize>> = vec![None; names.len()];
+    for (i, row) in rows.iter().enumerate() {
+        let slot = &mut primary[row.read];
+        if slot.is_none_or(|j| prefer_primary(row, &rows[j])) {
+            *slot = Some(i);
+        }
+    }
+    // A molecule is one genome: an assignment in another block whose haplotype contradicts the
+    // primary one over the alleles both blocks hold is the weaker call (a close relative matching
+    // a block's only haplotype at the few alleles the read informs) and is withdrawn.
+    let mut contradicts: HashMap<(usize, usize, usize, usize), bool> = HashMap::new();
+    for i in 0..rows.len() {
+        let (Some(h), Some(p)) = (rows[i].hap, primary[rows[i].read]) else {
+            continue;
+        };
+        let (pb, ph) = (rows[p].block_idx, rows[p].hap.unwrap_or(usize::MAX));
+        if p == i || ph == usize::MAX {
+            continue;
+        }
+        let b = rows[i].block_idx;
+        let conflict = *contradicts
+            .entry((pb, ph, b, h))
+            .or_insert_with(|| haplotypes_contradict(&blocks[pb], ph, &blocks[b], h));
+        if conflict {
+            rows[i].hap = None;
+        }
+    }
+    let mut is_primary = vec![false; rows.len()];
+    for &i in primary.iter().flatten() {
+        is_primary[i] = true;
+        if rows[i].hap.is_some() {
+            summary.assigned_reads += 1;
+        } else {
+            summary.unassigned_reads += 1;
+        }
+    }
+    if let Some(path) = assign_path {
+        let mut w = std::io::BufWriter::new(
+            std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?,
+        );
+        writeln!(
+            w,
+            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches\tprimary"
+        )?;
+        for (row, &prim) in rows.iter().zip(&is_primary) {
+            let b_num = row.block_idx + 1;
+            let name = String::from_utf8_lossy(&names[row.read]);
+            let (hap, label) = match row.hap {
+                Some(h) => (format!("H{}", h + 1), format!("b{b_num}/H{}", h + 1)),
+                None => ("unassigned".to_owned(), "unassigned".to_owned()),
+            };
+            writeln!(
+                w,
+                "{name}\t{}\t{b_num}\t{hap}\t{label}\t{:.6}\t{:.6}\t{}\t{}\t{}",
+                blocks[row.block_idx].contig,
+                row.posterior,
+                row.margin,
+                row.informative,
+                row.mismatches,
+                u8::from(prim),
+            )?;
+        }
+        w.flush()?;
+    }
+
+    let Some(fasta_path) = consensus_fasta_path else {
+        return Ok(());
+    };
+    let mut w = std::io::BufWriter::new(
+        std::fs::File::create(fasta_path)
+            .with_context(|| format!("creating {}", fasta_path.display()))?,
+    );
+    // Every molecule assigned in a block builds that block's consensus.
+    let mut assigned_by_block: Vec<HashMap<usize, usize>> = vec![HashMap::new(); blocks.len()];
+    for row in &rows {
+        if let Some(h) = row.hap {
+            assigned_by_block[row.block_idx].insert(row.read, h);
+        }
+    }
+    let mut pileups: Vec<Vec<HapPileup>> = blocks
+        .iter()
+        .map(|b| (0..b.rows.len()).map(|_| HapPileup::default()).collect())
+        .collect();
+    for group in &groups {
+        let contig = &blocks[group[0]].contig;
+        let tid = header
+            .tid(contig.as_bytes())
+            .expect("checked while assigning");
+        let seq = &upper_reference[contig.as_str()];
+        let wanted: Vec<usize> = group
+            .iter()
+            .copied()
+            .filter(|&b| !assigned_by_block[b].is_empty())
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
+        let lo = wanted.iter().map(|&b| spans[b].0).min().expect("non-empty");
+        let hi = wanted.iter().map(|&b| spans[b].1).max().expect("non-empty");
+        bam.fetch((tid, lo, hi))?;
+        for result in bam.records() {
+            let rec = result?;
+            if crate::bam_io::is_unusable(&rec, cfg.reads.min_mapq, cfg.reads.exclude_duplicates) {
+                continue;
+            }
+            let Some(&read) = ids.get(rec.qname()) else {
+                continue;
+            };
+            let (start, end) = (rec.pos(), rec.cigar().end_pos());
+            for &b in &wanted {
+                if !overlaps(start, end, spans[b]) {
+                    continue;
                 }
-                if let Some(ref mut w) = assign_out {
-                    writeln!(
-                        w,
-                        "{read_name}\t{}\t{b_num}\tH{}\tb{b_num}/H{}\t{p1:.6}\t{margin:.6}\t{informative}\t{}",
-                        block.contig,
-                        h1 + 1,
-                        h1 + 1,
-                        mismatches[h1],
-                    )?;
-                }
-            } else {
-                summary.unassigned_reads += 1;
-                if let Some(ref mut w) = assign_out {
-                    writeln!(
-                        w,
-                        "{read_name}\t{}\t{b_num}\tunassigned\tunassigned\t{p1:.6}\t{margin:.6}\t{informative}\t{}",
-                        block.contig,
-                        mismatches[h1],
-                    )?;
+                if let Some(&h) = assigned_by_block[b].get(&read) {
+                    accumulate_read(&rec, seq, contig, &cfg.reads, primers, &mut pileups[b][h]);
                 }
             }
         }
-        if let Some(ref mut w) = fasta_out {
-            let mut pileups: Vec<HapPileup> = (0..k).map(|_| HapPileup::new(seq.len())).collect();
-            if !assigned_qnames.is_empty() {
-                bam.fetch((tid, lo, hi))?;
-                for result in bam.records() {
-                    let rec = result?;
-                    if crate::bam_io::is_unusable(
-                        &rec,
-                        cfg.reads.min_mapq,
-                        cfg.reads.exclude_duplicates,
-                    ) {
-                        continue;
-                    }
-                    if let Some(&h) = assigned_qnames.get(rec.qname()) {
-                        accumulate_read(
-                            &rec,
-                            seq,
-                            &block.contig,
-                            &cfg.reads,
-                            primers,
-                            &mut pileups[h],
-                        );
-                    }
-                }
-            }
-            let site_first = (block_sites[0].pos0.max(0) as usize).min(seq.len()) + 1;
-            let site_last = block_sites
-                .iter()
-                .map(|s| s.pos0.max(0) as usize + s.reference.len())
-                .max()
-                .unwrap_or(site_first)
-                .min(seq.len());
-            let inf = block.total.round() as usize;
-            let n_sites = block_sites.len();
-            for (rank, (bits, freq, rlo, rhi)) in block.rows.iter().enumerate() {
-                let rank_num = rank + 1;
-                let mol = (freq * block.total).round() as usize;
-                let cons = build_consensus_sequence(
-                    seq,
-                    &block_sites,
-                    bits,
-                    &pileups[rank],
-                    CONSENSUS_MIN_DEPTH,
-                    CONSENSUS_MIN_FRACTION,
-                );
-                let ext_first = cons.ext_start + 1;
-                let ext_last = cons.ext_end;
-                let hdr = format!(
-                    "b{b_num}_H{rank_num} contig={} span={ext_first}..{ext_last} sites_span={site_first}..{site_last} frequency={freq:.6} ci={rlo:.6}..{rhi:.6} molecules={mol} informative_molecules={inf} assigned_reads={} median_depth={} n_sites={n_sites} n_ambig={} uncalled_diffs={} conflicts={}",
-                    block.contig,
-                    assigned_counts[rank],
-                    cons.median_depth,
-                    cons.n_ambig,
-                    cons.uncalled_diffs,
-                    cons.conflicts,
-                );
-                write_fasta_record(w, &hdr, &cons.seq)?;
-            }
+    }
+    for (block_idx, block) in blocks.iter().enumerate() {
+        let b_num = block_idx + 1;
+        let seq = &upper_reference[block.contig.as_str()];
+        let block_sites: Vec<Site> = block.sites.iter().map(|&s| sites[s].clone()).collect();
+        let mut assigned_counts = vec![0usize; block.rows.len()];
+        for &h in assigned_by_block[block_idx].values() {
+            assigned_counts[h] += 1;
+        }
+        let site_first = (block_sites[0].pos0.max(0) as usize).min(seq.len()) + 1;
+        let site_last = block_sites
+            .iter()
+            .map(|s| s.pos0.max(0) as usize + s.reference.len())
+            .max()
+            .unwrap_or(site_first)
+            .min(seq.len());
+        let inf = block.total.round() as usize;
+        let n_sites = block_sites.len();
+        for (rank, (bits, freq, rlo, rhi)) in block.rows.iter().enumerate() {
+            let rank_num = rank + 1;
+            let mol = (freq * block.total).round() as usize;
+            let cons = build_consensus_sequence(
+                seq,
+                &block_sites,
+                bits,
+                &pileups[block_idx][rank],
+                CONSENSUS_MIN_DEPTH,
+                CONSENSUS_MIN_FRACTION,
+            );
+            let ext_first = cons.ext_start + 1;
+            let ext_last = cons.ext_end;
+            let hdr = format!(
+                "b{b_num}_H{rank_num} contig={} span={ext_first}..{ext_last} sites_span={site_first}..{site_last} frequency={freq:.6} ci={rlo:.6}..{rhi:.6} molecules={mol} informative_molecules={inf} assigned_reads={} median_depth={} n_sites={n_sites} n_ambig={} uncalled_diffs={} conflicts={}",
+                block.contig,
+                assigned_counts[rank],
+                cons.median_depth,
+                cons.n_ambig,
+                cons.uncalled_diffs,
+                cons.conflicts,
+            );
+            write_fasta_record(&mut w, &hdr, &cons.seq)?;
         }
     }
-    if let Some(ref mut w) = assign_out {
-        w.flush()?;
-    }
-    if let Some(ref mut w) = fasta_out {
-        w.flush()?;
-    }
+    w.flush()?;
     Ok(())
 }
 
@@ -2115,7 +2450,13 @@ pub fn run(
             );
             let component_sites: Vec<usize> = component.members.iter().map(|&s| i + s).collect();
             data.pos = component_sites.iter().map(|&s| sites[s].pos0).collect();
-            let mut sib_k = 0usize;
+            // Long reads only: on short reads the exclusion changed haplotypes at multi-allelic
+            // sites of the HIV mixture without improving the truth scores.
+            let mut sib_k = if cfg.reads.long_reads {
+                0
+            } else {
+                component_sites.len()
+            };
             while sib_k < component_sites.len() {
                 let pos0 = sites[component_sites[sib_k]].pos0;
                 let mut sib_end = sib_k + 1;
@@ -2943,7 +3284,7 @@ mod tests {
         let a_lines: Vec<&str> = assign.lines().collect();
         assert_eq!(
             a_lines[0],
-            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches"
+            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches\tprimary"
         );
         assert_eq!(a_lines.len(), 103);
         assert!(a_lines
@@ -3018,34 +3359,49 @@ mod tests {
         assert_eq!(cons_records[0].1.as_bytes(), exp_cons_h1.as_slice());
         assert_eq!(cons_records[1].1.as_bytes(), exp_cons_h2.as_slice());
 
-        // The nearby SNV is masked, but the PASS deletion causing the mask survives.
-        let mut mask_bam = bam::IndexedReader::from_path(&bam_path).unwrap();
-        let mut mask_sites = vec![
-            Site {
-                contig: contig.into(),
-                pos0: 30,
-                reference: vec![ref_seq[30]],
-                alt: vec![alt_base(ref_seq[30])],
-                kind: haplotype::Kind::Snv,
-                event: (0, Vec::new()),
-                siblings: Vec::new(),
-            },
-            Site {
-                contig: contig.into(),
-                pos0: 34,
-                reference: ref_seq[34..36].to_vec(),
-                alt: vec![ref_seq[34]],
-                kind: haplotype::Kind::Del,
-                event: (35, vec![ref_seq[35]]),
-                siblings: Vec::new(),
-            },
-        ];
+        // The nearby SNV is masked, and so is a 1-2 bp deletion beside the heavily deleted base; an
+        // isolated deletion of 3 bp or more survives unless another indel allele is near it.
+        let snv = Site {
+            contig: contig.into(),
+            pos0: 30,
+            reference: vec![ref_seq[30]],
+            alt: vec![alt_base(ref_seq[30])],
+            kind: haplotype::Kind::Snv,
+            event: (0, Vec::new()),
+            siblings: Vec::new(),
+        };
+        let del = |len: usize| Site {
+            contig: contig.into(),
+            pos0: 34,
+            reference: ref_seq[34..35 + len].to_vec(),
+            alt: vec![ref_seq[34]],
+            kind: haplotype::Kind::Del,
+            event: (35, ref_seq[35..35 + len].to_vec()),
+            siblings: Vec::new(),
+        };
+        let ins = Site {
+            contig: contig.into(),
+            pos0: 42,
+            reference: vec![ref_seq[42]],
+            alt: vec![ref_seq[42], b'T'],
+            kind: haplotype::Kind::Ins,
+            event: (43, b"T".to_vec()),
+            siblings: Vec::new(),
+        };
+        let mask = |mut sites: Vec<Site>| {
+            let mut mask_bam = bam::IndexedReader::from_path(&bam_path).unwrap();
+            mask_deleted_sites(&mut mask_bam, &mut sites, &c.reads).unwrap();
+            sites
+                .iter()
+                .map(|s| (s.kind, s.reference.len()))
+                .collect::<Vec<_>>()
+        };
+        assert!(mask(vec![snv.clone(), del(1)]).is_empty());
         assert_eq!(
-            mask_deleted_sites(&mut mask_bam, &mut mask_sites, &c.reads).unwrap(),
-            1
+            mask(vec![snv.clone(), del(3)]),
+            vec![(haplotype::Kind::Del, 4)]
         );
-        assert_eq!(mask_sites.len(), 1);
-        assert_eq!(mask_sites[0].kind, haplotype::Kind::Del);
+        assert!(mask(vec![snv.clone(), del(3), ins.clone()]).is_empty());
 
         // One fitted haplotype must not claim molecules with the opposite states.
         let single_sites: Vec<Site> = [80usize, 240]
@@ -3088,6 +3444,74 @@ mod tests {
         let single_rows = std::fs::read_to_string(&single_assign).unwrap();
         assert!(single_rows.contains("h1_00\tctg\t1\tH1\tb1/H1\t0.997"));
         assert!(single_rows.contains("h2_00\tctg\t1\tunassigned\tunassigned\t"));
+
+        // A read has a row in every block it informs; its primary row is the assigned one with
+        // the most informative sites, and every block's consensus uses the reads assigned in it.
+        // Block 2 cannot tell its two H1-like haplotypes apart, so H1 reads are primary in block 1.
+        let blocks = vec![
+            Block {
+                contig: contig.into(),
+                sites: vec![0],
+                rows: vec![(vec![0], 0.7, 0.7, 0.7), (vec![1], 0.3, 0.3, 0.3)],
+                total: 100.0,
+            },
+            Block {
+                contig: contig.into(),
+                sites: vec![0, 1],
+                rows: vec![
+                    (vec![0, 0], 0.35, 0.35, 0.35),
+                    (vec![0, 0], 0.35, 0.35, 0.35),
+                    (vec![1, 1], 0.3, 0.3, 0.3),
+                ],
+                total: 100.0,
+            },
+        ];
+        let multi_assign = dir.join("multi_assign.tsv");
+        let multi_fasta = dir.join("multi.fa");
+        let mut multi_bam = bam::IndexedReader::from_path(&bam_path).unwrap();
+        let mut multi_summary = ReconstructSummary::default();
+        assign_reads_and_consensus(
+            &mut multi_bam,
+            &single_ref,
+            &crate::reference::Intervals::default(),
+            &single_sites,
+            &blocks,
+            &c,
+            Some(&multi_assign),
+            Some(&multi_fasta),
+            &mut multi_summary,
+        )
+        .unwrap();
+        assert_eq!(multi_summary.assigned_reads, 100);
+        assert_eq!(multi_summary.unassigned_reads, 0);
+        let multi_rows = std::fs::read_to_string(&multi_assign).unwrap();
+        let fields: Vec<Vec<&str>> = multi_rows
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').collect())
+            .collect();
+        assert_eq!(fields.len(), 200);
+        let primary: Vec<&Vec<&str>> = fields.iter().filter(|f| f[9] == "1").collect();
+        assert_eq!(primary.len(), 100);
+        assert!(primary
+            .iter()
+            .all(|f| (f[0].starts_with("h1_") && f[4] == "b1/H1")
+                || (f[0].starts_with("h2_") && f[4] == "b2/H3")));
+        assert!(fields
+            .iter()
+            .any(|f| f[0] == "h1_00" && f[2] == "2" && f[4] == "unassigned" && f[9] == "0"));
+        let multi_fasta_text = std::fs::read_to_string(&multi_fasta).unwrap();
+        let headers: Vec<&str> = multi_fasta_text
+            .lines()
+            .filter(|l| l.starts_with('>'))
+            .collect();
+        assert_eq!(headers.len(), 5);
+        assert!(headers[0].starts_with(">b1_H1 ") && headers[0].contains("assigned_reads=70 "));
+        assert!(headers[1].starts_with(">b1_H2 ") && headers[1].contains("assigned_reads=30 "));
+        assert!(
+            headers[2].contains("assigned_reads=0 ") && headers[3].contains("assigned_reads=0 ")
+        );
+        assert!(headers[4].starts_with(">b2_H3 ") && headers[4].contains("assigned_reads=30 "));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3144,7 +3568,8 @@ mod tests {
     fn consensus_fasta_calls_supported_diffs_and_masks_uncertainty() {
         // 30 bp reference of 'A', with called SNV at pos0=10 (A>C) and pos0=20 (A>G).
         let ref_seq = vec![b'A'; 30];
-        let mut pileup = HapPileup::new(30);
+        let mut pileup = HapPileup::default();
+        pileup.cover(0, 30);
         // Reads extend contiguously from pos0=5..25 (depth 10), with pos0=0..5 at depth 4 (<5).
         for p in 0..5 {
             pileup.counts[p] = PosCounts {
@@ -3191,7 +3616,7 @@ mod tests {
             depth: 10,
         };
         // Uncalled 2 bp insertion "TT" at pos0=22: 9/10 -> inserted, uncalled_diffs += 1.
-        pileup.insertions.insert((22, b"TT".to_vec()), 9);
+        pileup.insertions.insert(22, vec![(b"TT".to_vec(), 9)]);
 
         let block_sites = vec![
             Site {
@@ -3231,7 +3656,8 @@ mod tests {
     #[test]
     fn shifted_called_deletion_is_applied_once() {
         let ref_seq = b"CAAAAAG";
-        let mut pileup = HapPileup::new(ref_seq.len());
+        let mut pileup = HapPileup::default();
+        pileup.cover(0, ref_seq.len());
         for (p, c) in pileup.counts.iter_mut().enumerate() {
             c.depth = 10;
             c.bases = match ref_seq[p] {
@@ -3266,5 +3692,68 @@ mod tests {
             let err = run(missing, missing, missing, missing, &c).unwrap_err();
             assert!(err.to_string().contains("--error-rate"));
         }
+    }
+
+    #[test]
+    fn primary_row_prefers_assigned_then_information_then_margin() {
+        let row = |block_idx, hap, margin, informative| ReadAssignment {
+            read: 0,
+            block_idx,
+            hap,
+            posterior: 0.9,
+            margin,
+            informative,
+            mismatches: 0,
+        };
+        assert!(prefer_primary(
+            &row(1, Some(0), 0.5, 2),
+            &row(0, None, 0.9, 9)
+        ));
+        assert!(!prefer_primary(
+            &row(1, None, 0.9, 9),
+            &row(0, Some(0), 0.5, 2)
+        ));
+        assert!(prefer_primary(
+            &row(1, Some(0), 0.5, 3),
+            &row(0, Some(1), 0.9, 2)
+        ));
+        assert!(prefer_primary(
+            &row(1, Some(0), 0.9, 2),
+            &row(0, Some(1), 0.5, 2)
+        ));
+        assert!(!prefer_primary(
+            &row(1, Some(0), 0.5, 2),
+            &row(0, Some(1), 0.5, 2)
+        ));
+        assert!(prefer_primary(&row(1, None, 0.5, 3), &row(0, None, 0.9, 2)));
+
+        // Haplotypes of two blocks contradict when they differ at over 20% of shared alleles.
+        let block = |sites: Vec<usize>, pattern: Vec<u8>| Block {
+            contig: "c".into(),
+            sites,
+            rows: vec![(pattern, 1.0, 1.0, 1.0)],
+            total: 10.0,
+        };
+        let wide = block((0..10).collect(), vec![0; 10]);
+        let mut near = vec![0u8; 11];
+        near[3] = 1;
+        near[7] = 1;
+        near[10] = 1; // site 20, not shared
+        let mut far = near.clone();
+        far[5] = 1;
+        let sites: Vec<usize> = (0..10).chain([20]).collect();
+        assert!(!haplotypes_contradict(
+            &wide,
+            0,
+            &block(sites.clone(), near),
+            0
+        ));
+        assert!(haplotypes_contradict(&wide, 0, &block(sites, far), 0));
+        assert!(!haplotypes_contradict(
+            &wide,
+            0,
+            &block(vec![30], vec![1]),
+            0
+        ));
     }
 }

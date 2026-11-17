@@ -92,6 +92,10 @@ impl Intervals {
     pub(crate) fn contains(&self, contig: &str, pos: u64) -> bool {
         self.interval(contig, pos).is_some()
     }
+    /// The (merged, sorted) intervals of one contig.
+    pub(crate) fn of_contig(&self, contig: &str) -> &[(u64, u64)] {
+        self.0.get(contig).map_or(&[], Vec::as_slice)
+    }
     /// The (merged) interval that holds `pos`.
     pub(crate) fn interval(&self, contig: &str, pos: u64) -> Option<(u64, u64)> {
         let intervals = self.0.get(contig)?;

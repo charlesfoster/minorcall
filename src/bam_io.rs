@@ -56,6 +56,36 @@ pub(crate) fn beside_junction(record: &Record, qpos: usize) -> bool {
         && record.aux(b"SA").is_ok()
 }
 
+/// [`beside_junction`] for every offset of one record, with the clips and the supplementary
+/// alignment looked up once (for walks over all bases of a long read).
+pub(crate) fn junction_test(record: &Record) -> impl Fn(usize) -> bool {
+    let cigar = record.raw_cigar();
+    let clip = |ops: &mut dyn Iterator<Item = &u32>| {
+        let (mut total, mut soft) = (0u32, 0u32);
+        for op in ops {
+            match op & 0xf {
+                4 => {
+                    total += op >> 4;
+                    soft += op >> 4;
+                }
+                5 => total += op >> 4,
+                _ => break,
+            }
+        }
+        (total, soft as usize)
+    };
+    let (lead, lead_soft) = clip(&mut cigar.iter());
+    let (trail, trail_soft) = clip(&mut cigar.iter().rev());
+    let split =
+        (lead >= JUNCTION_MIN_CLIP || trail >= JUNCTION_MIN_CLIP) && record.aux(b"SA").is_ok();
+    let len = record.seq_len();
+    move |qpos| {
+        split
+            && ((lead >= JUNCTION_MIN_CLIP && qpos < lead_soft + JUNCTION_MARGIN)
+                || (trail >= JUNCTION_MIN_CLIP && qpos + JUNCTION_MARGIN + trail_soft >= len))
+    }
+}
+
 /// An alignment that starts or ends this close outside a primer still counts
 /// as starting or ending in it (ragged ends, a base of adapter).
 const PRIMER_SLACK: u64 = 5;

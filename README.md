@@ -116,7 +116,7 @@ minorcall reconstruct --reference ref.fa --bam sample.bam --vcf calls.vcf \
   -o haplotypes.tsv --fasta haplotypes.fa --read-assignments read_haplotypes.tsv
 ```
 
-`--fasta` defaults to read-backed consensus on long reads and called-site sequences on short reads. Select either explicitly with `--fasta-mode consensus|sites`. Consensus uses assigned reads and marks weakly supported bases `N`; assignments are evaluated per block and a read can appear in more than one block.
+`--fasta` defaults to read-backed consensus on long reads and called-site sequences on short reads. Select either explicitly with `--fasta-mode consensus|sites`. Consensus uses the reads assigned in each block and marks weakly supported bases `N`; the assignment table has a row for every block a read informs, with `primary` = `1` on one row per read (the assigned row with the most informative sites).
 
 `haplotype` is the model-free alternative for direct physical linkage: it joins PASS alleles into blocks only while enough single molecules span all of them end-to-end (`--min-molecules`, `--max-span`) and counts those exact spanning patterns with 95% Wilson intervals (pooling rare patterns and errors into `other`, without window chaining). Use it to inspect raw molecule support, *cis* vs. *trans* evidence without mixture-model assumptions, or local noise enrichment (`other`).
 

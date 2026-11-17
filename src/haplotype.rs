@@ -266,8 +266,11 @@ pub(crate) fn read_states(
     primers: &crate::reference::Intervals,
     out: &mut [u8],
 ) {
+    // Indexed base by base: `Seq::as_bytes` decodes the whole read on every call.
     let seq = rec.seq();
     let qual = rec.qual();
+    let want_ins = sites.iter().any(|s| s.kind == Kind::Ins);
+    let want_del = sites.iter().any(|s| s.kind == Kind::Del);
     let mut segments: Vec<(i64, i64, usize)> = Vec::new(); // ref start, ref end, query start
     let mut inserts: Vec<(i64, Vec<u8>)> = Vec::new();
     let mut del_events: Vec<(i64, Vec<u8>)> = Vec::new();
@@ -280,17 +283,21 @@ pub(crate) fn read_states(
                 q += n as usize;
             }
             Cigar::Ins(n) => {
-                let bases: Vec<u8> = (q..q + n as usize)
-                    .map(|i| seq.as_bytes().get(i).copied().unwrap_or(b'N'))
-                    .map(|b| b.to_ascii_uppercase())
-                    .collect();
-                inserts.push(normalize_event(reference, r, bases));
+                if want_ins {
+                    let bases: Vec<u8> = (q..q + n as usize)
+                        .map(|i| if i < seq.len() { seq[i] } else { b'N' })
+                        .map(|b| b.to_ascii_uppercase())
+                        .collect();
+                    inserts.push(normalize_event(reference, r, bases));
+                }
                 q += n as usize;
             }
             Cigar::Del(n) => {
-                let end = ((r + i64::from(n)) as usize).min(reference.len());
-                let bases = reference[(r as usize).min(end)..end].to_ascii_uppercase();
-                del_events.push(normalize_event(reference, r, bases));
+                if want_del {
+                    let end = ((r + i64::from(n)) as usize).min(reference.len());
+                    let bases = reference[(r as usize).min(end)..end].to_ascii_uppercase();
+                    del_events.push(normalize_event(reference, r, bases));
+                }
                 r += i64::from(n);
             }
             Cigar::RefSkip(n) => r += i64::from(n),
@@ -298,7 +305,13 @@ pub(crate) fn read_states(
             Cigar::HardClip(_) | Cigar::Pad(_) => {}
         }
     }
-    let covers = |a: i64, b: i64| segments.iter().any(|&(s, e, _)| s <= a && b < e);
+    // Segments are disjoint and in reference order, so the one holding a position is found by
+    // binary search: long reads have hundreds of segments and blocks hundreds of sites.
+    let holding = |a: i64| {
+        let i = segments.partition_point(|&(_, e, _)| e <= a);
+        segments.get(i).filter(|&&(s, _, _)| s <= a)
+    };
+    let covers = |a: i64, b: i64| holding(a).is_some_and(|&(_, e, _)| b < e);
     let (first_start, last_end) = (
         segments.first().map_or(0, |x| x.0),
         segments.last().map_or(0, |x| x.1),
@@ -311,9 +324,7 @@ pub(crate) fn read_states(
             NA
         } else {
             match site.kind {
-                Kind::Snv => segments
-                    .iter()
-                    .find(|&&(s, e, _)| s <= site.pos0 && site.pos0 < e)
+                Kind::Snv => holding(site.pos0)
                     .and_then(|&(s, e, qs)| {
                         let qi = qs + (site.pos0 - s) as usize;
                         // Long reads: the aligned ends beside an indel of the read, and the bases
@@ -323,7 +334,7 @@ pub(crate) fn read_states(
                                 || (e != last_end && e - 1 - site.pos0 < NEAR_INDEL)
                                 || crate::bam_io::beside_junction(rec, qi));
                         (!misaligned && qi < qual.len() && qual[qi] >= cfg.min_baseq)
-                            .then(|| seq.as_bytes()[qi].to_ascii_uppercase())
+                            .then(|| seq[qi].to_ascii_uppercase())
                     })
                     .map_or(NA, |b| {
                         if b == site.reference[0] || site.siblings.contains(&b) {
