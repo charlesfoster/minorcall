@@ -258,7 +258,8 @@ pub(crate) fn write_header(
         }
     }
     if long_indels {
-        writeln!(out, "##FILTER=<ID=SMALL_INDEL_NEEDS_CONTROL,Description=\"Long reads: an indel of one or two bases below 40% recurs at the same sites; it passes only where a control (--control) is deep enough to clear it (CTRL=absent)\">")?;
+        writeln!(out, "##FILTER=<ID=SMALL_INDEL_NEEDS_CONTROL,Description=\"Long reads: an indel of one or two bases below 40% recurs at the same sites; it passes only where a control (--control) is deep enough to clear it (CTRL=absent), or where its reads are those of one haplotype (HLINK)\">")?;
+        writeln!(out, "##INFO=<ID=HLINK,Number=1,Type=String,Description=\"Long reads: an indel of one or two bases below 40% that passed by linkage to a haplotype instead of a control. PARTNER:a/b:c/d:r:p, where PARTNER is the partner allele (one-based position, then a base, or +/- and the bases of a partner indel, after ~ when the group is the reads without that indel), a of the b reads of that group carry the indel, c of the d other reads at the partner carry it and r of them fit the reference at the indel, and p is the one-sided Fisher p corrected for the partners examined and the candidate indels of one or two bases\">")?;
         writeln!(out, "##FILTER=<ID=SHIFTED_ALLELE,Description=\"Long reads: within 10 bases of an indel in at least 50% of the reads, of the same kind and length, a haplotype at most 2 bases apart, and at most a fifth of its share of the reads: the same event placed a few bases apart\">")?;
     }
     writeln!(

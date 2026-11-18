@@ -391,6 +391,21 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             ],
         ));
     }
+    if report.call_indels && s.haplotype_linkage_rescued_indels > 0 {
+        notices.push((
+            format!(
+                "{} {} of one or two bases passed by linkage to a haplotype",
+                style.info(),
+                plural(s.haplotype_linkage_rescued_indels, "indel", "indels")
+            ),
+            vec![
+                format!(
+                    "Long reads: the reads of one haplotype, marked by a variant elsewhere on them, carry the indel and the other reads seldom do ({} tested); see HLINK in INFO.",
+                    s.haplotype_linkage_tested_indels
+                ),
+            ],
+        ));
+    }
     let mut note = |glyph: String, headline: String, detail: Vec<String>| {
         notices.push((format!("{glyph} {headline}"), detail));
     };
@@ -398,7 +413,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
         note(
             style.info(),
             if report.small_indels_held {
-                "Long reads: indels of one or two bases below 40% need --control to PASS".to_owned()
+                "Long reads: indels of one or two bases below 40% need --control or haplotype linkage to PASS".to_owned()
             } else {
                 "Long reads".to_owned()
             },
@@ -407,7 +422,8 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
                 "and the default --min-baseq is 20. --platform illumina overrides the detection.".to_owned(),
                 "Indels of one or two bases recur at the same sites at 5-20% (homopolymer slippage), too often to".to_owned(),
                 "call from one sample; below 40% they are filtered SMALL_INDEL_NEEDS_CONTROL unless a --control".to_owned(),
-                "is deep enough at the site to have shown the allele at half its fraction (CTRL=absent).".to_owned(),
+                "is deep enough at the site to have shown the allele at half its fraction (CTRL=absent), or the".to_owned(),
+                "reads carrying the indel are those of one haplotype, marked by a variant elsewhere on them (HLINK).".to_owned(),
             ],
         );
     }

@@ -50,6 +50,10 @@ pub struct CallSummary {
     /// Indels the error test rejected that were tested for linkage to nearby SNVs, and those it rescued.
     pub linkage_tested_indels: u64,
     pub linkage_rescued_indels: u64,
+    /// Long reads: indels of one or two bases held for a control that were tested for linkage to
+    /// a haplotype's alleles on the same reads, and those that passed by it.
+    pub haplotype_linkage_tested_indels: u64,
+    pub haplotype_linkage_rescued_indels: u64,
     /// With `--control`: passing alleles counted in the controls, those filtered `IN_CONTROL`,
     /// and those the controls were too shallow to judge.
     pub control_tested_alleles: u64,
@@ -96,6 +100,8 @@ impl CallSummary {
         self.control_filtered_alleles += other.control_filtered_alleles;
         self.control_unclear_alleles += other.control_unclear_alleles;
         self.linkage_rescued_indels += other.linkage_rescued_indels;
+        self.haplotype_linkage_tested_indels += other.haplotype_linkage_tested_indels;
+        self.haplotype_linkage_rescued_indels += other.haplotype_linkage_rescued_indels;
         self.candidate_alleles += other.candidate_alleles;
         self.pass_alleles += other.pass_alleles;
         self.skipped_quality_observations += other.skipped_quality_observations;

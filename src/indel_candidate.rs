@@ -6,7 +6,9 @@ use crate::control::{self, Finding};
 use crate::indel::Event;
 use crate::indel_caller::control_counts;
 use crate::indel_caller::Tested;
-use crate::linkage::{linkage_eligible, linkage_evidence};
+use crate::linkage::{
+    haplotype_linkage, haplotype_linkage_eligible, linkage_eligible, linkage_evidence, HapLink,
+};
 use crate::site_test::{self, filter_fields, tally_artifact_filters};
 use crate::snv_caller::RecordLine;
 use crate::summary::CallSummary;
@@ -51,6 +53,8 @@ pub(crate) struct IndelCandidate {
     pub(crate) artifact_info: String,
     /// Set when the linkage rescue passed this allele.
     pub(crate) link: Option<String>,
+    /// Long reads: set when linkage to a haplotype's alleles passed this held small indel.
+    pub(crate) haplotype_link: Option<HapLink>,
 }
 
 /// Allele fraction below which a one-base indel in a homopolymer run is reported as slippage-like.
@@ -88,6 +92,10 @@ impl IndelCandidate {
         );
         let info = match &self.link {
             Some(link) => format!("{info};LINK={link}"),
+            None => info,
+        };
+        let info = match &self.haplotype_link {
+            Some(h) => format!("{info};HLINK={}", h.info()),
             None => info,
         };
         let info = match &self.control {
@@ -137,14 +145,14 @@ pub(crate) fn finish_indels(
         );
         candidate.filters.sort_unstable();
         candidate.filters.dedup();
-        if let Some(carriers) = carriers.filter(|_| linkage_eligible(&candidate)) {
+        if let Some(carriers) = carriers.as_ref().filter(|_| linkage_eligible(&candidate)) {
             summary.linkage_tested_indels += 1;
             if let Some(link) = linkage_evidence(
                 bam,
                 chunk.tid,
                 chunk.seq,
                 &candidate,
-                &carriers,
+                carriers,
                 cfg,
                 ctx.indel_tests,
             )? {
@@ -153,17 +161,17 @@ pub(crate) fn finish_indels(
                 summary.linkage_rescued_indels += 1;
             }
         }
-        candidates.push(candidate);
+        candidates.push((candidate, carriers));
     }
     let long_reads = cfg.reads == ReadKind::Long;
     // One- and two-base indels recur at the same sites on long reads, at up to about 20%: below
-    // SMALL_INDEL_FREE_AF only a control decides.
+    // SMALL_INDEL_FREE_AF only a control, or linkage to a haplotype, decides.
     let held = |c: &IndelCandidate| {
         long_reads
             && c.event.bases().len() <= 2
             && (c.count as f64) < SMALL_INDEL_FREE_AF * c.depth as f64
     };
-    for c in candidates.iter_mut() {
+    for (c, _) in candidates.iter_mut() {
         if long_reads && c.shifted {
             c.filters.push("SHIFTED_ALLELE");
         }
@@ -173,11 +181,11 @@ pub(crate) fn finish_indels(
     }
     if !controls.is_empty() {
         let model = ctx.indel_model;
-        candidates.sort_by(|a, b| a.event.cmp(&b.event));
+        candidates.sort_by(|a, b| a.0.event.cmp(&b.0.event));
         let passing: Vec<usize> = (0..candidates.len())
-            .filter(|&i| candidates[i].filters.is_empty())
+            .filter(|&i| candidates[i].0.filters.is_empty())
             .collect();
-        let events: Vec<&Event> = passing.iter().map(|&i| &candidates[i].event).collect();
+        let events: Vec<&Event> = passing.iter().map(|&i| &candidates[i].0.event).collect();
         let mut seen = vec![Vec::new(); passing.len()];
         for control in controls.iter_mut() {
             for (k, counts) in control_counts(control, ctx, model, &events)?
@@ -188,7 +196,7 @@ pub(crate) fn finish_indels(
             }
         }
         for (i, seen) in passing.into_iter().zip(seen) {
-            let candidate = &mut candidates[i];
+            let candidate = &mut candidates[i].0;
             let evidence =
                 control::assess(cfg, (candidate.depth, candidate.count), seen.into_iter());
             summary.tally_control(evidence.finding);
@@ -203,7 +211,25 @@ pub(crate) fn finish_indels(
             candidate.control = Some(evidence);
         }
     }
-    for candidate in candidates {
+    for (mut candidate, carriers) in candidates {
+        // Long reads: a held indel whose reads are those of one haplotype passes without a control.
+        if let Some(carriers) = carriers.filter(|_| haplotype_linkage_eligible(&candidate)) {
+            summary.haplotype_linkage_tested_indels += 1;
+            let evidence = haplotype_linkage(
+                bam,
+                chunk.tid,
+                chunk.seq,
+                &candidate,
+                &carriers,
+                ctx.indel_model,
+                cfg,
+            )?;
+            if let Some(evidence) = evidence {
+                candidate.filters.clear();
+                candidate.haplotype_link = Some(evidence);
+                summary.haplotype_linkage_rescued_indels += 1;
+            }
+        }
         tally_artifact_filters(summary, &candidate.filters);
         if candidate.filters.is_empty() {
             summary.indel_pass_alleles += 1;

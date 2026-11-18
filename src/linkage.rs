@@ -2,8 +2,10 @@
 
 use crate::bam_io;
 use crate::config::CallerConfig;
-use crate::indel_caller::INDEL_WIDENING_MAX_AF;
+use crate::indel::{cigar_events, left_aligned, Event};
+use crate::indel_caller::{Shows, INDEL_WIDENING_MAX_AF};
 use crate::indel_candidate::IndelCandidate;
+use crate::indel_model::IndelModel;
 use crate::read_identity::{molecule_key, KeyMap};
 use crate::stats;
 use anyhow::Result;
@@ -39,15 +41,15 @@ pub(crate) fn linkage_eligible(c: &IndelCandidate) -> bool {
 /// carrying that base (one-sided Fisher exact test). The best partner counts,
 /// corrected for the partners examined and for the number of indel tests in the
 /// genome. Partners come from the reads themselves, so the result does not
-/// depend on how the genome is cut into chunks. `carriers` says, for each
-/// molecule counted at the indel, whether it carries it. Returns the LINK annotation
+/// depend on how the genome is cut into chunks. `carriers` says what each
+/// molecule counted at the indel shows there. Returns the LINK annotation
 /// when the indel is rescued; absent or weak linkage never removes a call.
 pub(crate) fn linkage_evidence(
     bam: &mut bam::IndexedReader,
     tid: u32,
     seq: &[u8],
     c: &IndelCandidate,
-    carriers: &KeyMap<bool>,
+    carriers: &KeyMap<Shows>,
     cfg: &CallerConfig,
     indel_tests: u64,
 ) -> Result<Option<String>> {
@@ -78,9 +80,10 @@ pub(crate) fn linkage_evidence(
             continue;
         }
         let key = molecule_key(&mut scratch, &rec);
-        let Some(&carrier) = carriers.get(&key) else {
+        let Some(&shows) = carriers.get(&key) else {
             continue;
         };
+        let carrier = shows == Shows::Allele;
         let read_seq = rec.seq();
         let qualities = rec.qual();
         let (mut ref_pos, mut query_pos) = (rec.pos(), 0usize);
@@ -192,4 +195,327 @@ pub(crate) fn linkage_evidence(
         t[2],
         t[2] + t[3]
     )))
+}
+
+/// Long reads: a partner allele needs this many reads, and so do the other reads at its position.
+const HAP_MIN_READS: usize = 5;
+/// Long reads: the share of the partner allele's reads that carry the indel must be at least this
+/// fraction of the share of the other reads that fit the reference there. A read fits the allele
+/// of its own haplotype about as often as the others fit theirs (the rest show another indel
+/// error at the site or cannot be told), so a real indel gives nearly the same share, and an
+/// error only its own rate.
+const HAP_MIN_CARRIED: f64 = 0.5;
+/// Long reads: the indel's share among reads without the partner allele, at most this fraction
+/// of its share among reads with it.
+const HAP_MAX_OUTSIDE: f64 = 0.2;
+/// Long reads: positions this close to the indel's homopolymer run (or its span) change the
+/// context the indel error rate depends on; they are checked but never used as partners.
+const HAP_CONTEXT_REACH: usize = 3;
+/// Long reads: partners lie at least this far from the run, beyond where an aligner writes one
+/// error as an indel and a compensating change beside it.
+const HAP_MIN_DISTANCE: usize = 20;
+/// Long reads: uncorrected p below which a variant beside the run counts as linked to the indel.
+const HAP_CONTEXT_ALPHA: f64 = 1e-3;
+/// Long reads: the same fraction when a variant beside the run is linked to the indel (the
+/// haplotype has another run there, with its own error rate).
+const HAP_CONTEXT_MIN_CARRIED: f64 = 0.8;
+/// Long reads: no partner is sought farther than this from the indel.
+const HAP_MAX_REACH: usize = 50_000;
+/// Long reads: a read must cover this many bases on each side of a partner indel to say whether
+/// it carries it (the aligner leaves out indels beside a clip or the read end).
+const HAP_INDEL_MARGIN: i64 = 10;
+
+/// Long-read linkage evidence for a held small indel (see [`haplotype_linkage`]).
+pub(crate) struct HapLink {
+    /// The partner allele: one-based position, then the base, or `+`/`-` and the bases of an
+    /// indel, with `~` before them when the partner group is the reads without that indel.
+    pub(crate) partner: String,
+    /// Reads with the partner allele that carry the indel, and all reads with it.
+    pub(crate) with: (usize, usize),
+    /// The same among the other reads at the partner's position.
+    pub(crate) without: (usize, usize),
+    /// Those other reads that fit the reference at the indel.
+    pub(crate) without_reference: usize,
+    pub(crate) corrected: f64,
+}
+
+impl HapLink {
+    pub(crate) fn info(&self) -> String {
+        format!(
+            "{}:{}/{}:{}/{}:{}:{:.2e}",
+            self.partner,
+            self.with.0,
+            self.with.1,
+            self.without.0,
+            self.without.1,
+            self.without_reference,
+            self.corrected
+        )
+    }
+}
+
+/// A long-read indel of one or two bases that only the control rule holds back.
+pub(crate) fn haplotype_linkage_eligible(c: &IndelCandidate) -> bool {
+    c.filters.len() == 1 && c.filters[0] == "SMALL_INDEL_NEEDS_CONTROL"
+}
+
+/// Whether reads with the partner allele carry the indel more often than the others.
+fn enriched(with: (usize, usize), without: (usize, usize)) -> bool {
+    with.0 * without.1 > without.0 * with.1
+}
+
+fn fisher(with: (usize, usize), without: (usize, usize)) -> f64 {
+    stats::fisher_upper(with.0, with.1 - with.0, without.0, without.1 - without.0)
+}
+
+/// One way of splitting the reads at a partner: those with the allele, and the others.
+struct Split {
+    pos: usize,
+    allele: String,
+    with: (usize, usize),
+    without: (usize, usize),
+    without_reference: usize,
+}
+
+/// Long reads: an error indel is scattered over the reads of every haplotype, a real one sits on
+/// the reads of one haplotype, which carry that haplotype's other alleles too, often kilobases
+/// away. Partners are the substitutions common in the sample (at least 3 reads and 1% at a
+/// position) and the other candidate indels, at least [`HAP_MIN_DISTANCE`] bases from the indel,
+/// on the reads over it. Each is tested as its allele (the reads with that base, or with or
+/// without that indel: a haplotype, or the reference side of one) against the other reads at its
+/// position, for carrying the indel (one-sided Fisher exact test, corrected for the partners
+/// examined and for the candidate indels of one or two bases in the genome, any of which could
+/// be tested). The best significant partner rescues the indel if its reads carry the indel
+/// nearly as often as the other reads fit the reference ([`HAP_MIN_CARRIED`]) and the indel is at
+/// most a fifth as common among those other reads. A variant beside the indel's homopolymer run
+/// changes the run on its haplotype, and with it the error rate there: such positions are never
+/// partners, and when one of them is linked to the indel the carried share must be higher
+/// ([`HAP_CONTEXT_MIN_CARRIED`]). An indel that is the only difference of its haplotype over
+/// more than a read length has no partner and stays held. Returns the evidence when it rescues.
+// The chunk's reader and reference, as for the short-read linkage test.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn haplotype_linkage(
+    bam: &mut bam::IndexedReader,
+    tid: u32,
+    seq: &[u8],
+    c: &IndelCandidate,
+    carriers: &KeyMap<Shows>,
+    model: &IndelModel,
+    cfg: &CallerConfig,
+) -> Result<Option<HapLink>> {
+    let anchor = c.pos as usize - 1;
+    let af = c.count as f64 / c.depth as f64;
+    // The indel's run, or its span; the reach around it where a variant changes the context;
+    // and the stretch inside which no partner is taken.
+    let run_end = anchor + 1 + c.hrun.1.max(c.reference.len().max(c.alternate.len()) - 1);
+    let context = (
+        anchor.saturating_sub(HAP_CONTEXT_REACH),
+        run_end + HAP_CONTEXT_REACH,
+    );
+    let in_context = |p: usize| p >= context.0 && p < context.1;
+    let excluded = (
+        anchor.saturating_sub(HAP_MIN_DISTANCE),
+        run_end + HAP_MIN_DISTANCE,
+    );
+    let band = |share: f64| share >= 0.5 * af && share <= (2.0 * af).min(0.95);
+    let (lo, hi) = (
+        anchor.saturating_sub(HAP_MAX_REACH),
+        run_end + HAP_MAX_REACH,
+    );
+    // The partner allele may be the reference base, at a position where the substitution is
+    // common, so every listed position is read; inside the context reach, for the context check.
+    let mut positions: Vec<usize> = model
+        .common_between(tid, lo as u32, hi as u32)
+        .iter()
+        .map(|e| e.0 as usize)
+        .filter(|&p| in_context(p) || p < excluded.0 || p >= excluded.1)
+        .collect();
+    positions.dedup();
+    let indels: Vec<&Event> = model
+        .candidates(tid)
+        .iter()
+        .filter(|o| {
+            o.event.start >= lo
+                && o.event.start < hi
+                && (o.span_end < excluded.0 || o.event.start >= excluded.1)
+                && !o.shifted
+                && o.raw as usize >= HAP_MIN_READS
+        })
+        .map(|o| &o.event)
+        .collect();
+    if positions.is_empty() && indels.is_empty() {
+        return Ok(None);
+    }
+    // Per position: reads by base (A, C, G, T) and by what they show at the indel (reference,
+    // the indel, something else); per partner indel: reads without and with it, the same way.
+    let mut tally = vec![[[0usize; 3]; 4]; positions.len()];
+    let mut indel_tally = vec![[[0usize; 3]; 2]; indels.len()];
+    let code = |b: u8| match b.to_ascii_uppercase() {
+        b'A' => Some(0usize),
+        b'C' => Some(1),
+        b'G' => Some(2),
+        b'T' => Some(3),
+        _ => None,
+    };
+    bam.fetch((tid, anchor as i64, run_end as i64))?;
+    let mut scratch = Vec::new();
+    let mut seen: KeyMap<()> = KeyMap::default();
+    let mut events: Vec<Event> = Vec::new();
+    for rec in bam.records() {
+        let rec = rec?;
+        if bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
+            continue;
+        }
+        let key = molecule_key(&mut scratch, &rec);
+        let Some(&shows) = carriers.get(&key) else {
+            continue;
+        };
+        let state = match shows {
+            Shows::Reference => 0,
+            Shows::Allele => 1,
+            _ => 2,
+        };
+        // A molecule counts once, through its first alignment over the indel.
+        if seen.insert(key, ()).is_some() {
+            continue;
+        }
+        let (read_seq, qualities) = (rec.seq(), rec.qual());
+        let (mut ref_pos, mut query_pos) = (rec.pos(), 0usize);
+        for op in rec.cigar().iter() {
+            match *op {
+                Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
+                    let (start, end) = (ref_pos as usize, (ref_pos + i64::from(n)) as usize);
+                    let from = positions.partition_point(|&p| p < start);
+                    for (i, &p) in positions.iter().enumerate().skip(from) {
+                        if p >= end {
+                            break;
+                        }
+                        let q = query_pos + (p - start);
+                        if q < qualities.len() && qualities[q] >= cfg.min_baseq {
+                            if let Some(b) = code(read_seq[q]) {
+                                tally[i][b][state] += 1;
+                            }
+                        }
+                    }
+                    ref_pos += i64::from(n);
+                    query_pos += n as usize;
+                }
+                Cigar::Del(n) | Cigar::RefSkip(n) => ref_pos += i64::from(n),
+                Cigar::Ins(n) | Cigar::SoftClip(n) => query_pos += n as usize,
+                Cigar::HardClip(_) | Cigar::Pad(_) => {}
+            }
+        }
+        // Partner indels the read reaches across, with a margin on both sides.
+        let (first, last) = (rec.pos() + HAP_INDEL_MARGIN, ref_pos - HAP_INDEL_MARGIN);
+        let from = indels.partition_point(|e| (e.start as i64) < first);
+        if indels.get(from).is_some_and(|e| (e.start as i64) < last) {
+            events.clear();
+            cigar_events(&rec, seq, cfg.max_indel_len, &mut 0, |e| {
+                events.extend(left_aligned(&e, seq));
+            });
+            events.sort_unstable();
+            for (k, e) in indels.iter().enumerate().skip(from) {
+                if e.start as i64 >= last {
+                    break;
+                }
+                if (e.end() as i64) < last {
+                    let shows = events.binary_search(e).is_ok();
+                    indel_tally[k][usize::from(shows)][state] += 1;
+                }
+            }
+        }
+    }
+    let mut splits: Vec<Split> = Vec::new();
+    // A group of reads split off at a partner, against the rest there.
+    let split = |pos: usize, allele: String, group: &[usize; 3], all: &[usize; 3]| Split {
+        pos,
+        allele,
+        with: (group[1], group.iter().sum()),
+        without: (
+            all[1] - group[1],
+            all.iter().sum::<usize>() - group.iter().sum::<usize>(),
+        ),
+        without_reference: all[0] - group[0],
+    };
+    let total = |t: &[[usize; 3]]| {
+        t.iter().fold([0usize; 3], |mut a, x| {
+            (0..3).for_each(|k| a[k] += x[k]);
+            a
+        })
+    };
+    for (&p, t) in positions.iter().zip(&tally) {
+        let all = total(t);
+        for (b, x) in t.iter().enumerate() {
+            splits.push(split(p, (b"ACGT"[b] as char).to_string(), x, &all));
+        }
+    }
+    for (e, t) in indels.iter().zip(&indel_tally) {
+        let bases = String::from_utf8_lossy(e.bases()).into_owned();
+        let sign = if e.is_insertion() { '+' } else { '-' };
+        let all = total(t);
+        splits.push(split(e.start, format!("{sign}{bases}"), &t[1], &all));
+        splits.push(split(e.start, format!("~{sign}{bases}"), &t[0], &all));
+    }
+    let meets = |s: &Split, min_carried: f64| {
+        let carried = s.with.0 as f64 / s.with.1 as f64;
+        let outside = s.without.0 as f64 / s.without.1 as f64;
+        let fit = s.without_reference as f64 / s.without.1 as f64;
+        carried >= min_carried * fit && outside <= HAP_MAX_OUTSIDE * carried
+    };
+    let mut examined = 0u64;
+    let mut linked_context = false;
+    // The best partner of all, and the best that meets the carrier conditions, by p.
+    let mut best: Option<(f64, &Split)> = None;
+    let mut best_meeting: Option<(f64, &Split)> = None;
+    for s in &splits {
+        let (with, without) = (s.with, s.without);
+        if with.1 < HAP_MIN_READS || without.1 < HAP_MIN_READS {
+            continue;
+        }
+        let share = with.1 as f64 / (with.1 + without.1) as f64;
+        if in_context(s.pos) {
+            // A variant beside the run: is its haplotype the one that shows the indel?
+            if share >= 0.5 * af
+                && share <= 0.95
+                && enriched(with, without)
+                && fisher(with, without) < HAP_CONTEXT_ALPHA
+            {
+                linked_context = true;
+            }
+            continue;
+        }
+        if !band(share) {
+            continue;
+        }
+        examined += 1;
+        if !enriched(with, without) {
+            continue;
+        }
+        let p_value = fisher(with, without);
+        if best.is_none_or(|x| p_value < x.0) {
+            best = Some((p_value, s));
+        }
+        if meets(s, HAP_MIN_CARRIED) && best_meeting.is_none_or(|x| p_value < x.0) {
+            best_meeting = Some((p_value, s));
+        }
+    }
+    let min_carried = if linked_context {
+        HAP_CONTEXT_MIN_CARRIED
+    } else {
+        HAP_MIN_CARRIED
+    };
+    let Some((p, s)) = best_meeting.or(best) else {
+        return Ok(None);
+    };
+    let corrected = (p * examined as f64 * model.small_candidates.max(1) as f64).min(1.0);
+    if corrected > cfg.alpha || !meets(s, min_carried) {
+        return Ok(None);
+    }
+    Ok(Some(HapLink {
+        partner: format!("{}{}", s.pos + 1, s.allele),
+        with: s.with,
+        without: s.without,
+        without_reference: s.without_reference,
+        corrected,
+    }))
 }

@@ -329,6 +329,9 @@ pub(crate) struct IndelModel {
     pub(crate) summary: IndelModelSummary,
     /// Callable reference bases with at least `--min-depth` reads: the sites that are tested.
     pub(crate) tested_bases: u64,
+    /// Candidate alleles of one or two bases over all contigs: on long reads, the indels the
+    /// haplotype linkage test may be asked about.
+    pub(crate) small_candidates: u64,
     /// Stretches inside covered sequence where the depth collapses.
     pub(crate) dropouts: Vec<crate::coverage::Dropout>,
 }
@@ -349,6 +352,14 @@ impl IndelModel {
                 caps
             })
             .collect()
+    }
+
+    /// Common substitutions of a contig at positions `[lo, hi)`, sorted by position.
+    pub(crate) fn common_between(&self, tid: u32, lo: u32, hi: u32) -> &[(u32, u8, u8)] {
+        let common = self.common.get(tid as usize).map_or(&[][..], Vec::as_slice);
+        let from = common.partition_point(|c| c.0 < lo);
+        let to = common.partition_point(|c| c.0 < hi);
+        &common[from..to]
     }
 
     /// Whether reference `[lo, hi)` touches a stretch beside an indel of some frequency.
@@ -655,6 +666,7 @@ pub(crate) fn train(
     let mut sequences: Vec<&[u8]> = vec![&[]; contigs];
     let mut summary = IndelModelSummary::default();
     let mut tested_bases = 0u64;
+    let mut small_candidates = 0u64;
     for (chunk, scan) in chunks.iter().zip(scans) {
         let tid = chunk.tid as usize;
         sequences[tid] = chunk.seq;
@@ -752,6 +764,7 @@ pub(crate) fn train(
         }
         beside.push(stretches);
         summary.candidate_alleles += list.len() as u64;
+        small_candidates += list.iter().filter(|c| c.event.bases().len() <= 2).count() as u64;
         candidates.push(list);
         for (p, &n) in depth.iter().enumerate() {
             if n == 0 || !is_acgt(seq[p]) {
@@ -855,6 +868,7 @@ pub(crate) fn train(
         beside,
         summary,
         tested_bases,
+        small_candidates,
         dropouts,
     })
 }

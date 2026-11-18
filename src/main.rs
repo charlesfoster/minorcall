@@ -406,8 +406,8 @@ struct CallArgs {
     /// sample and that a control also carries at a comparable fraction are filtered IN_CONTROL.
     /// Repeat for several controls. Never use a related sample: variants it shares with the sample
     /// would be removed. On long reads, indels of one or two bases below 40% PASS only where a
-    /// control is deep enough to clear them (CTRL=absent); otherwise they are filtered
-    /// SMALL_INDEL_NEEDS_CONTROL.
+    /// control is deep enough to clear them (CTRL=absent) or their reads are those of one
+    /// haplotype (HLINK); otherwise they are filtered SMALL_INDEL_NEEDS_CONTROL.
     #[arg(long, value_name = "BAM", help_heading = "Control samples")]
     control: Vec<PathBuf>,
     /// Minimum mapping quality.

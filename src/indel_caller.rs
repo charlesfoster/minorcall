@@ -74,7 +74,7 @@ pub(crate) const LONG_STRAND_MAX_COUNT: usize = 30;
 pub(crate) const LONG_STRAND_ALPHA: f64 = 0.05;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shows {
+pub(crate) enum Shows {
     Reference,
     Allele,
     /// Fits neither: another allele, or several.
@@ -471,7 +471,7 @@ fn within_callable(ctx: &ChunkContext, start: usize, len: usize) -> bool {
 }
 
 /// A tested allele and, when the linkage rescue may want them, which molecules carry it.
-pub(crate) type Tested = (IndelCandidate, Option<KeyMap<bool>>);
+pub(crate) type Tested = (IndelCandidate, Option<KeyMap<Shows>>);
 
 /// Test one allele on the molecules gathered for it.
 fn judge(
@@ -593,12 +593,18 @@ fn judge(
         filters,
         artifact_info,
         link: None,
+        haplotype_link: None,
     };
-    let carriers = (cfg.linkage_rescue && crate::linkage::linkage_eligible(&tested)).then(|| {
+    // Long reads: a small indel that may be held for a control may pass by linkage instead.
+    let may_be_held = cfg.reads == crate::config::ReadKind::Long
+        && tested.filters.is_empty()
+        && tested.event.bases().len() <= 2;
+    let wanted = crate::linkage::linkage_eligible(&tested) || may_be_held;
+    let carriers = (cfg.linkage_rescue && wanted).then(|| {
         gathered
             .iter()
             .filter(|(_, m)| m.shows != Shows::Discordant)
-            .map(|(&key, m)| (key, m.shows == Shows::Allele))
+            .map(|(&key, m)| (key, m.shows))
             .collect()
     });
     Ok(Some((tested, carriers)))
