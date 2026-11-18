@@ -412,6 +412,7 @@ struct CachedRead {
 pub(crate) struct ReadCache {
     pub(crate) contig: String,
     /// Starts `[from, to)` whose windows this cache can answer.
+    pub(crate) from: usize,
     pub(crate) to: usize,
     /// Sorted by start.
     reads: Vec<CachedRead>,
@@ -516,6 +517,7 @@ impl ReadCache {
         let max_len = reads.iter().map(|r| r.end - r.start).max().unwrap_or(0);
         Ok(Self {
             contig,
+            from,
             to,
             reads,
             arena,
