@@ -84,6 +84,8 @@ pub struct ReconstructSummary {
     pub kept_local: bool,
     /// Alleles left out because reads delete or misplace the bases around them (long reads).
     pub masked: usize,
+    /// One- and two-base indels not used for phasing (long reads).
+    pub small_indels: usize,
     pub assigned_reads: usize,
     pub unassigned_reads: usize,
 }
@@ -2859,8 +2861,19 @@ pub fn run(
     } else {
         0
     };
+    // Long reads write one- and two-base indels inconsistently from read to read (homopolymer
+    // run lengths), so as phasing sites they split true haplotypes into false near-copies. They
+    // stay in the consensus FASTA, which is built from the reads.
+    let small_indels = if cfg.reads.long_reads {
+        let before = sites.len();
+        sites.retain(|s| s.kind == haplotype::Kind::Snv || s.event.1.len() > 2);
+        before - sites.len()
+    } else {
+        0
+    };
     let mut summary = ReconstructSummary {
         masked,
+        small_indels,
         sites: sites.len(),
         unsupported: hap_summary.unsupported,
         conflicting: hap_summary.multiallelic,
@@ -3283,6 +3296,12 @@ pub fn render_summary(s: &ReconstructSummary) -> String {
         notes.push(format!(
             "{} beside heavily deleted bases left out",
             s.masked
+        ));
+    }
+    if s.small_indels > 0 {
+        notes.push(format!(
+            "{} one- or two-base indels not used for phasing (long reads)",
+            s.small_indels
         ));
     }
     let excluded = if notes.is_empty() {
