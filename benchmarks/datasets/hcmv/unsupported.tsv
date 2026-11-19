@@ -1,0 +1,107 @@
+sample	chrom	pos	ref	alt	reason
+TA-1-10	pHB5	17084	C	CCCG	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	18808	ACG	A	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	21954	G	GG	not minor: no read has the reference allele, both strains carry it
+TA-1-10	pHB5	22002	C	CG	not minor: no read has the reference allele, both strains carry it
+TA-1-10	pHB5	112258	CGCCGCCGCCCCGTCTGACGTG	C	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	112284	CCCCGTCTGACGCGGT	C	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	120267	G	GGC	not minor: no read has the reference allele, both strains carry it
+TA-1-10	pHB5	123147	AG	A	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	182900	C	CAA	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	184227	G	GTGGT	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	185074	G	GG	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	185104	TA	T	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	189372	G	GT	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	189375	CG	C	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	190442	CGG	C	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	190448	T	TC	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	190458	TGGTAC	T	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	190473	GC	G	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	190499	TTCCCAG	T	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	194344	T	TTTACATAGAATAGTACAGG	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	217349	C	CG	not minor: no read has the reference allele, both strains carry it
+TA-1-10	pHB5	225908	T	TG	not minor: no read has the reference allele, both strains carry it
+TA-1-10	pHB5	231879	G	GG	no read carries the truth or the assembly haplotype
+TA-1-10	pHB5	231893	C	CT	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	17084	C	CCCG	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	18808	ACG	A	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	21954	G	GG	not minor: no read has the reference allele, both strains carry it
+TA-1-50	pHB5	22002	C	CG	not minor: no read has the reference allele, both strains carry it
+TA-1-50	pHB5	83038	TC	T	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	120267	G	GGC	not minor: no read has the reference allele, both strains carry it
+TA-1-50	pHB5	182900	C	CAA	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	184227	G	GTGGT	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	185074	G	GG	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	185104	TA	T	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	189372	G	GT	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	189375	CG	C	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	190442	CGG	C	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	190448	T	TC	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	190458	TGGTAC	T	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	190473	GC	G	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	190476	CGTCT	C	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	190499	TTCCCAG	T	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	194344	T	TTTACATAGAATAGTACAGG	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	217349	C	CG	not minor: no read has the reference allele, both strains carry it
+TA-1-50	pHB5	225908	T	TG	not minor: no read has the reference allele, both strains carry it
+TA-1-50	pHB5	231879	G	GG	no read carries the truth or the assembly haplotype
+TA-1-50	pHB5	231893	C	CT	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	104	G	GGTG	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	108	G	GGGTGTGG	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	115	T	TGGGACGGC	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	118	G	GCGCGG	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	119	T	TGGC	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	188	T	TATTCCCCGGGGAAAAGAGGA	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	242	C	CAG	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	1054	G	GGTGCGGGGA	not minor: no read has the reference allele, both strains carry it
+TM-1-10	Merlin_1555	1065	G	GCACGG	not minor: no read has the reference allele, both strains carry it
+TM-1-10	Merlin_1555	1095	T	TG	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	1101	G	GAGACGGGGA	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	1102	G	GGGGAGT	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	5670	G	GC	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	18843	G	GCA	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	25787	A	AG	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	25945	A	AA	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	123472	AG	A	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	184183	GTCTACCTCTTAGGCC	G	not minor: no read has the reference allele, both strains carry it
+TM-1-10	Merlin_1555	188029	GTA	G	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	195814	G	GAACG	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	195821	C	CC	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	225378	AT	A	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	234448	CCT	C	no read carries the truth or the assembly haplotype
+TM-1-10	Merlin_1555	234470	CA	C	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	104	G	GGTG	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	108	G	GGGTGTGG	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	115	T	TGGGACGGC	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	118	G	GCGCGG	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	119	T	TGGC	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	188	T	TATTCCCCGGGGAAAAGAGGA	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	242	C	CAG	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	1055	T	TGGGGGGTGT	not minor: no read has the reference allele, both strains carry it
+TM-1-50	Merlin_1555	1057	G	GG	not minor: no read has the reference allele, both strains carry it
+TM-1-50	Merlin_1555	1065	G	GCACGG	not minor: no read has the reference allele, both strains carry it
+TM-1-50	Merlin_1555	1094	C	CTTTGCGGCGGGGACGGGG	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	1095	T	TG	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	1101	G	GAGACGGGGA	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	1102	G	GGGGAGT	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	5670	G	GC	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	18843	G	GCA	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	25787	A	AG	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	25948	A	AA	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	27720	AC	A	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	123472	AG	A	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	184183	GTCTACCTCTTAGGCC	G	not minor: no read has the reference allele, both strains carry it
+TM-1-50	Merlin_1555	184201	ATCTAGG	A	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	184208	AG	A	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	184210	CATAGGTAAT	C	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	188029	GTA	G	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	193563	C	CGAG	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	195779	C	CTC	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	195798	C	CCC	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	195814	G	GAACG	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	195821	C	CC	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	195823	C	CCAAA	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	195826	C	CC	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	225378	AT	A	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	234448	CCT	C	no read carries the truth or the assembly haplotype
+TM-1-50	Merlin_1555	234470	CA	C	no read carries the truth or the assembly haplotype

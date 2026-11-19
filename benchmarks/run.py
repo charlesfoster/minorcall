@@ -40,6 +40,12 @@ def main():
     p.add_argument("--label", help="name of this minorcall build; its calls go to minorcall-<label> "
                    "(default: the commit in `minorcall --version`). Scoring covers every minorcall-* "
                    "folder unless --label is given")
+    p.add_argument("--indel-match", help="comma list of exact, hap, event (default: exact,hap, plus event for datasets "
+                   "that define events): how indels are matched to the truth; see README, Matching rule")
+    p.add_argument("--split-mapq", action="store_true", help="also score unique and low-MAPQ (repeat) regions "
+                   "separately: a position is repeat when fewer than half of its reads have MAPQ >= 20 "
+                   "(samtools depth on the sample BAM, cached in <dataset>/cache/)")
+    p.add_argument("--results-dir", help="write the score tables here instead of the dataset's results/ folder")
     p.add_argument("--threads", type=int, default=4, help=f"threads per tool (at most {MAX_THREADS})")
     p.add_argument("--jobs", type=int, default=1, help="(sample, caller) jobs run at once")
     a = p.parse_args()
@@ -88,10 +94,13 @@ def main():
         if failed:
             log(f"{failed} jobs failed")
     if "score" in stages:
-        score(ds, samples, callers + ([] if a.callers else ["minorcall_control"]), a.label)
+        modes = a.indel_match.split(",") if a.indel_match else ["exact", "hap"] + (["event"] if ds.has_events() else [])
+        if set(modes) - {"exact", "hap", "event"}:
+            p.error("--indel-match takes exact, hap, event")
+        score(ds, samples, callers + ([] if a.callers else ["minorcall_control"]), a.label, modes, a.results_dir, a.split_mapq)
 
 
-def score(ds, samples, callers, label):
+def score(ds, samples, callers, label, modes, results_dir=None, split_mapq=False):
     """Score every caller folder found; "minorcall" and "minorcall_control" mean all builds found (or just --label's)."""
     calls_dir = ds.dir / "calls_suite"
     def folders(c):     # minorcall configurations: one folder per build label
@@ -99,9 +108,9 @@ def score(ds, samples, callers, label):
             return [c]
         return [f"{c}-{label}"] if label else sorted({p.name for p in calls_dir.glob(f"*/{c}-*")})
     names = [n for c in callers for n in folders(c)]
-    modes = ["exact", "event"] if ds.has_events() else ["exact"]
     results = []
     for s in samples:
+        region = S.LowMapq(ds.bam(s), ds.dir / "cache" / f"{s['sample']}.lowmq.tsv") if split_mapq else None
         calls = {}
         for c in names:
             if (ds.calls(s, c) / "provenance.json").exists():
@@ -111,10 +120,11 @@ def score(ds, samples, callers, label):
         for mode in modes:
             truth, _ = ds.truth_and_seqs(s, mode)
             for c, rows in calls.items():
-                for r in S.score_sample(rows, truth, ds.cap(s)):
+                for r in S.score_sample(rows, truth, ds.cap(s), region=region):
                     results.append(dict(dataset=ds.name, sample=s["sample"], group=s["group"], caller=c,
                                         indel_match=mode, **r))
-    out = ds.dir / "results"
+    out = pathlib.Path(results_dir) if results_dir else ds.dir / "results"
+    out.mkdir(parents=True, exist_ok=True)
     S.write_tsv(out / f"{ds.name}.tsv", results)
     S.write_markdown(out / f"{ds.name}.md", ds.name, f"{ds.design} Truth: {ds.truth_desc}", results)
     log(f"wrote {out / (ds.name + '.md')}")

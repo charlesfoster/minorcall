@@ -74,7 +74,7 @@ def minorcall_control(job):
     return minorcall(job, control=True)
 
 
-def _lofreq(job, name, orphan=False, viterbi=False):
+def _lofreq(job, name, orphan=False, viterbi=False, no_baq=False):
     cmds, out = [], job.out
     ref, bam = job.ref, job.bam
     for p in out.glob(f"{name}.*"):      # leftovers of an interrupted run (lofreq will not overwrite)
@@ -90,7 +90,7 @@ def _lofreq(job, name, orphan=False, viterbi=False):
     steps.append(f"lofreq indelqual --dindel -f {ref} -o {prepared} {bam}")
     steps.append(f"samtools index {prepared}")
     prep = sh(" && ".join(steps), cmds, timed=True)
-    use = " --use-orphan" if orphan else ""
+    use = (" --use-orphan" if orphan else "") + (" -B" if no_baq else "")
 
     def call(extra, vcf, timed=False):
         # call-parallel joins its chunks with `bcftools concat`, which fails when every chunk is
@@ -125,13 +125,22 @@ def lofreq_orphan(job):
     return _lofreq(job, "lofreq_orphan", orphan=True)
 
 
+def lofreq_B(job):
+    """LoFreq as the devider authors run it: `lofreq call -B` (no BAQ), otherwise as `lofreq`."""
+    return _lofreq(job, "lofreq_B", no_baq=True)
+
+
 def lofreq_viterbi(job):
     return _lofreq(job, "lofreq_viterbi", orphan=True, viterbi=True)
 
 
-def ivar(job):
-    cmds, prefix = [], job.out / "ivar"
-    timing = sh(f"samtools mpileup -aa -A -d 0 -B -Q 0 --reference {job.ref} {job.bam} | "
+MPILEUP = "samtools mpileup -aa -A -d 0 -B -Q 0"   # the pileup of ivar and varscan: no MAPQ filter
+MPILEUP_MQ = MPILEUP + " -q 1"                      # `_mq` configurations: MAPQ-0 reads excluded
+
+
+def ivar(job, mq=False):
+    cmds, prefix = [], job.out / ("ivar_mq" if mq else "ivar")
+    timing = sh(f"{MPILEUP_MQ if mq else MPILEUP} --reference {job.ref} {job.bam} | "
                 f"ivar variants -p {prefix} -q 20 -t {IVAR_FLOOR_AF} -m 1 -r {job.ref}",
                 cmds, timed=True)
     lines = pathlib.Path(f"{prefix}.tsv").read_text().splitlines()
@@ -151,6 +160,11 @@ def ivar(job):
     return rows, cmds, timing
 
 
+def ivar_mq(job):
+    """`ivar` with MAPQ-0 reads left out of the pileup (`samtools mpileup -q 1`)."""
+    return ivar(job, mq=True)
+
+
 def freebayes(job):
     cmds, vcf = [], job.out / "freebayes.vcf"
     timing = sh(f"freebayes -f {job.ref} --ploidy 1 --pooled-continuous "
@@ -166,8 +180,8 @@ def freebayes(job):
     return rows, cmds, timing
 
 
-def _varscan_run(job, cmds, vcf, args):
-    return sh(f"samtools mpileup -aa -A -d 0 -B -Q 0 -f {job.ref} {job.bam} | "
+def _varscan_run(job, cmds, vcf, args, mq=False):
+    return sh(f"{MPILEUP_MQ if mq else MPILEUP} -f {job.ref} {job.bam} | "
               f"varscan mpileup2cns {args} --variants 1 --output-vcf 1 > {vcf} 2>/dev/null",
               cmds, timed=True)
 
@@ -178,14 +192,14 @@ def _varscan_records(vcf):
         yield chrom, pos, ref, alts[0], float(s["FREQ"].rstrip("%")) / 100, float(s["PVAL"]), int(s["DP"])
 
 
-def varscan(job):
+def varscan(job, mq=False):
     cmds = []
     recipe, default = job.out / "varscan.recipe.vcf", job.out / "varscan.default.vcf"
     # the usual low-frequency recipe gives the candidates; VarScan's own defaults
     # (min-var-freq 0.01, p-value 0.99, min-reads2 2, min-avg-qual 15, strand filter) give `default`
     timing = _varscan_run(job, cmds, recipe,
-                          f"--min-var-freq {LOW_FREQ} --min-reads2 2 --p-value 0.05 --strand-filter 1")
-    timing["wall_s"] += _varscan_run(job, cmds, default, f"--min-var-freq {DEFAULT_MIN_AF}")["wall_s"]
+                          f"--min-var-freq {LOW_FREQ} --min-reads2 2 --p-value 0.05 --strand-filter 1", mq)
+    timing["wall_s"] += _varscan_run(job, cmds, default, f"--min-var-freq {DEFAULT_MIN_AF}", mq)["wall_s"]
     defaults = {r[:4] for r in _varscan_records(default)}
     rows = {}
     for src in (recipe, default):
@@ -193,6 +207,12 @@ def varscan(job):
             rows[(chrom, pos, ref, alt)] = row(chrom, pos, ref, alt, -math.log10(max(pval, 1e-300)),
                                                (chrom, pos, ref, alt) in defaults, af, dp)
     return list(rows.values()), cmds, timing
+
+
+def varscan_mq(job):
+    """`varscan` with MAPQ-0 reads left out of the pileup (`samtools mpileup -q 1`), as VarScan's
+    somatic-workflow documentation recommends."""
+    return varscan(job, mq=True)
 
 
 def vardict(job):
@@ -221,7 +241,9 @@ def vardict(job):
 
 
 CALLERS = {f.__name__: f for f in (minorcall, minorcall_control, lofreq, lofreq_orphan, lofreq_viterbi, ivar,
-                                   freebayes, varscan, vardict)}
+                                   freebayes, varscan, vardict, lofreq_B, ivar_mq, varscan_mq)}
+# named comparator variants: only run when asked for with --callers, never in a dataset's default set
+VARIANTS = ("lofreq_B", "ivar_mq", "varscan_mq")
 
 
 def tool_versions(job):

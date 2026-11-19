@@ -6,6 +6,9 @@ A dataset is a folder `benchmarks/datasets/<name>/` with
   events.tsv   id, chrom, start, end, kind, size   optional: truth judged by event, not by allele
   ignore.tsv   chrom, start, end, ref, alt         optional: alleles/sites/regions that are neither
                                                    truth nor errors (`*` in ref/alt = any allele)
+  unsupported.tsv  sample, chrom, pos, ref, alt, reason
+                                                   optional: truth indels no read carries or that are
+                                                   not minor; kept in the truth, counted separately
 plus the reference FASTA and primer BED it needs (a file missing there is looked up in
 `benchmarks/datasets/`), and one `add(Dataset(...))` call below. Data live under
 $MINORCALL_BENCH_DATA/<dir>/{fq,bam,ref,calls_suite,results}.
@@ -25,7 +28,7 @@ from .util import index_reference, log, md5, read_fasta, sh
 
 BENCH = pathlib.Path(__file__).resolve().parent.parent
 TRACKED = BENCH / "datasets"
-ALL_CALLERS = list(callers_mod.CALLERS)
+ALL_CALLERS = [c for c in callers_mod.CALLERS if c not in callers_mod.VARIANTS]
 ENA = ("https://www.ebi.ac.uk/ena/portal/api/filereport?accession={}&result=read_run"
        "&fields=fastq_ftp,fastq_bytes,fastq_md5&format=tsv")
 
@@ -97,7 +100,8 @@ class Dataset:
         optional = lambda f: self.tracked(f) if (TRACKED / self.name / f).exists() else None
         has_truth = s["truth"] != "-"
         truth = Truth(seqs, self.tracked(s["truth"]) if has_truth else None, optional("ignore.tsv"),
-                      optional("events.tsv") if has_truth else None, indel_match)
+                      optional("events.tsv") if has_truth else None, indel_match,
+                      optional("unsupported.tsv") if has_truth else None, s["sample"])
         return truth, seqs
 
     def prepare(self):

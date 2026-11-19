@@ -1,0 +1,5 @@
+sample	chrom	pos	ref	alt	reason
+vf1_1	NC_045512.2	29749	ACGATCGAGTG	A	no spanning read carries it (reads carry it in 0 of 377 alignments)
+vf1_2	NC_045512.2	29749	ACGATCGAGTG	A	no spanning read carries it (reads carry it in 0 of 344 alignments)
+vf2_5_1	NC_045512.2	29749	ACGATCGAGTG	A	no spanning read carries it (reads carry it in 0 of 373 alignments)
+vf2_5_2	NC_045512.2	29749	ACGATCGAGTG	A	no spanning read carries it (reads carry it in 0 of 368 alignments)
