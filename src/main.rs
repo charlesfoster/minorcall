@@ -406,8 +406,9 @@ struct CallArgs {
     /// sample and that a control also carries at a comparable fraction are filtered IN_CONTROL.
     /// Repeat for several controls. Never use a related sample: variants it shares with the sample
     /// would be removed. On long reads, indels of one or two bases below 40% PASS only where a
-    /// control is deep enough to clear them (CTRL=absent) or their reads are those of one
-    /// haplotype (HLINK); otherwise they are filtered SMALL_INDEL_NEEDS_CONTROL.
+    /// control is deep enough to clear them (CTRL=absent), their reads are those of one
+    /// haplotype (HLINK), or in a homopolymer run the run lengths all reads show carry them
+    /// (RLAF); otherwise they are filtered SMALL_INDEL_NEEDS_CONTROL.
     #[arg(long, value_name = "BAM", help_heading = "Control samples")]
     control: Vec<PathBuf>,
     /// Minimum mapping quality.
@@ -571,6 +572,11 @@ fn long_reads(platform: &PlatformArg, bam: &std::path::Path, quiet: bool) -> Res
     let detection = detect(platform, bam)?;
     if !quiet {
         eprintln!("  Reads: {}", detection.describe());
+        if detection.reads == ReadKind::Long {
+            for line in detection.provenance.describe_lines() {
+                eprintln!("         {line}");
+            }
+        }
     }
     Ok(detection.reads == ReadKind::Long)
 }
@@ -876,6 +882,7 @@ fn run_call(args: CallArgs) -> Result<()> {
                 "indels_per_kb": detection.indels_per_kb,
                 "median_aligned_length": detection.median_aligned_length,
                 "sampled_reads": detection.sampled_reads,
+                "provenance": detection.provenance,
             },
             "settings": {
                 "reads": format!("{:?}", cfg.reads).to_lowercase(), "min_mapq": cfg.min_mapq, "min_baseq": cfg.min_baseq,
@@ -909,6 +916,11 @@ fn run_call(args: CallArgs) -> Result<()> {
                 summary: &summary,
                 long_reads: cfg.reads == ReadKind::Long,
                 platform: detection.describe(),
+                provenance: if cfg.reads == ReadKind::Long {
+                    detection.provenance.describe_lines()
+                } else {
+                    Vec::new()
+                },
                 hifi: detection.platform == Platform::HiFi,
                 small_indels_held: cfg.reads == ReadKind::Long
                     && cfg.call_indels

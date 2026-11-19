@@ -9,6 +9,7 @@ use crate::indel_caller::Tested;
 use crate::linkage::{
     haplotype_linkage, haplotype_linkage_eligible, linkage_eligible, linkage_evidence, HapLink,
 };
+use crate::run_length::RunEvidence;
 use crate::site_test::{self, filter_fields, tally_artifact_filters};
 use crate::snv_caller::RecordLine;
 use crate::summary::CallSummary;
@@ -48,6 +49,8 @@ pub(crate) struct IndelCandidate {
     pub(crate) event: Event,
     /// Long reads: a dominant indel nearby written a few bases away (`SHIFTED_ALLELE`).
     pub(crate) shifted: bool,
+    /// Long reads, one- or two-base homopolymer indels: the run-length model's estimate.
+    pub(crate) run: Option<RunEvidence>,
     pub(crate) control: Option<control::Evidence>,
     pub(crate) filters: Vec<&'static str>,
     pub(crate) artifact_info: String,
@@ -92,6 +95,13 @@ impl IndelCandidate {
         );
         let info = match &self.link {
             Some(link) => format!("{info};LINK={link}"),
+            None => info,
+        };
+        let info = match &self.run {
+            Some(r) => format!(
+                "{info};RLAF={:.4};RLLR={:.2};RLMIN={:.4}",
+                r.af, r.lr, r.minor_af
+            ),
             None => info,
         };
         let info = match &self.haplotype_link {
@@ -165,11 +175,13 @@ pub(crate) fn finish_indels(
     }
     let long_reads = cfg.reads == ReadKind::Long;
     // One- and two-base indels recur at the same sites on long reads, at up to about 20%: below
-    // SMALL_INDEL_FREE_AF only a control, or linkage to a haplotype, decides.
+    // SMALL_INDEL_FREE_AF only a control, linkage to a haplotype, or in a homopolymer run the
+    // lengths all reads show there (crate::run_length), decides.
     let held = |c: &IndelCandidate| {
         long_reads
             && c.event.bases().len() <= 2
             && (c.count as f64) < SMALL_INDEL_FREE_AF * c.depth as f64
+            && !c.run.is_some_and(|r| r.carries())
     };
     for (c, _) in candidates.iter_mut() {
         if long_reads && c.shifted {

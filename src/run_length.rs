@@ -1,0 +1,504 @@
+//! Long reads: how the length of a homopolymer run reads back, learned from the sample.
+//!
+//! Nanopore reads often show a run one or two bases shorter or longer than it is, so a real indel
+//! in a run is shown exactly by only some of its reads (badread R9.4.1: about a third of the reads
+//! of a run of five that gained a base show six), and the read comparison measures it low. For
+//! each base and run length, the sample's runs that do not look variant give the distribution of
+//! the length the reads show (the kernel), cross-fitted over reference blocks so that no run sets
+//! its own. At a run with a candidate, the shares of the true lengths L-2..L+2 among the molecules
+//! are estimated by EM from every read spanning the run, each read's length being a draw from the
+//! kernel of its molecule's true length. A read's length at a run is the number of the run's base
+//! it shows between the reference bases either side, where it shows those exactly; the same way at
+//! the runs that train the kernel and at the candidates. The estimate gives the allele fraction a
+//! homopolymer indel has once the reads' length errors are accounted for (a fixed insertion that
+//! only 27% of the reads show exactly measures about 0.6 to 1.0), and a likelihood ratio against
+//! that length having no molecules.
+
+use crate::error_model::{fold_of, FOLDS};
+use crate::indel::Event;
+
+/// Length changes counted, up to this many bases either way.
+const MAX_SLIP: usize = 6;
+const BINS: usize = 2 * MAX_SLIP + 1;
+/// Kernels are fitted for runs of 1 to this many bases; longer true lengths use the last.
+const MAX_RUN: usize = 12;
+/// Reference bases either side of a run that a read must show exactly, besides the run's own
+/// neighbours, for its length there to count: a substitution beside a run (a real one turns the
+/// end of a run into another base) or an error there leaves the length unclear.
+const EDGE: usize = 2;
+/// A run is modelled only where the length can be read on at least this share of the reads
+/// spanning it, relative to the median share over the sample's runs. Where a substitution the
+/// sample carries lies in or beside the run, only reads with an error there show it cleanly, and
+/// those mostly show it shorter (a fixed SNV in a run of two: 22 of 500 reads, most of them one
+/// base short).
+const MIN_READ_SHARE: f64 = 0.6;
+/// Shortest reference run a candidate is measured at.
+const MIN_RUN: usize = 2;
+/// True lengths considered: the reference length and this many bases either side.
+const SPREAD: usize = 2;
+const COMPONENTS: usize = 2 * SPREAD + 1;
+/// Smallest probability of a length change the kernel allows.
+const FLOOR: f64 = 1e-5;
+/// A run is left out of the kernel where some length change is shown by this much more of its reads
+/// than the pooled kernel predicts: it may carry a real indel.
+const EXCLUDE_EXCESS: f64 = 0.2;
+/// A class's kernel is pulled towards its parent with the weight of this many runs at its depth.
+const PRIOR_SITES: f64 = 20.0;
+const PRIOR_READS: f64 = 200.0;
+
+/// Reads spanning one run, by the length change they show (index `MAX_SLIP + change`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RunReads {
+    counts: [u32; BINS],
+}
+
+impl RunReads {
+    fn total(&self) -> u64 {
+        self.counts.iter().map(|&n| u64::from(n)).sum()
+    }
+}
+
+pub(crate) struct Run {
+    start: usize,
+    base: usize,
+    len: usize,
+    reads: RunReads,
+    /// Reads whose alignment spans the run with flanks, whether or not their length was read.
+    spanning: u32,
+}
+
+/// Kernel per base and run length: probability of each length change.
+type Kernels = Vec<[[f64; BINS]; MAX_RUN + 1]>;
+
+/// What the run-length model says about one candidate.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RunEvidence {
+    /// Estimated share of molecules with the candidate's run length.
+    pub(crate) af: f64,
+    /// Twice the log-likelihood gain from letting that length have molecules.
+    pub(crate) lr: f64,
+    /// The most common true length other than the candidate's: its estimated share and its change
+    /// from the reference length (0 for the reference).
+    pub(crate) dominant: (f64, i32),
+    /// The share a minor allele of this length change needs at a run of this length.
+    pub(crate) minor_af: f64,
+}
+
+impl RunEvidence {
+    /// Whether the reads' run lengths alone carry the allele: the run-length estimate puts most
+    /// molecules at its length, or a share well beyond what runs of the reference length stray to.
+    pub(crate) fn carries(&self) -> bool {
+        self.lr >= MIN_LR && (self.af >= MAJOR_AF || self.af >= self.minor_af)
+    }
+}
+
+pub(crate) struct RunLengthModel {
+    /// Per fold, fitted on the other folds.
+    kernels: Vec<Kernels>,
+    /// Runs of each contig, sorted by start, and at each the estimated shares of the true lengths
+    /// with the log-likelihood.
+    runs: Vec<Vec<Run>>,
+    shares: Vec<Vec<([f64; COMPONENTS], f64)>>,
+    /// Per length change and run-length class, the [`NULL_QUANTILE`] of its estimated share at runs
+    /// whose molecules mostly have the reference length (1 where too few runs say).
+    tails: [[f64; LENGTH_CLASSES]; COMPONENTS],
+}
+
+/// Run-length classes of the spread: 2, 3, and 4 or more bases.
+const LENGTH_CLASSES: usize = 3;
+
+fn length_class(len: usize) -> usize {
+    len.clamp(MIN_RUN, MIN_RUN + LENGTH_CLASSES - 1) - MIN_RUN
+}
+
+/// The spread of a class is measured over at least this many runs.
+const MIN_NULL_RUNS: usize = 50;
+pub(crate) const NULL_QUANTILE: f64 = 0.99;
+/// Without a control, a one- or two-base indel in a run passes on the run-length estimate when the
+/// candidate's length has at least [`MAJOR_AF`] of the molecules, or [`MINOR_AF`] and
+/// [`TAIL_FACTOR`] times the spread of its class in a run of at most [`MINOR_MAX_RUN`] bases, with
+/// a likelihood ratio of at least [`MIN_LR`]. Chosen on the tuning sets and pure runs so that the
+/// pure runs gain no false pass bar one 33% insertion in both halves of the Twist wild type.
+pub(crate) const MAJOR_AF: f64 = 0.5;
+pub(crate) const MINOR_AF: f64 = 0.15;
+pub(crate) const TAIL_FACTOR: f64 = 2.5;
+pub(crate) const MIN_LR: f64 = 60.0;
+/// Longer runs stutter more than the spread of their class (4 or more bases) shows: there only
+/// [`MAJOR_AF`] passes.
+pub(crate) const MINOR_MAX_RUN: usize = 6;
+
+fn base_of(b: u8) -> Option<usize> {
+    match b.to_ascii_uppercase() {
+        b'A' => Some(0),
+        b'C' => Some(1),
+        b'G' => Some(2),
+        b'T' => Some(3),
+        _ => None,
+    }
+}
+
+fn base_letter(i: usize) -> u8 {
+    b"ACGT"[i]
+}
+
+/// The run of one base starting at `start` (the first base of its run), and its length.
+fn run_at(seq: &[u8], start: usize) -> Option<(usize, usize)> {
+    let base = base_of(*seq.get(start)?)?;
+    if start > 0 && base_of(seq[start - 1]) == Some(base) {
+        return None;
+    }
+    let len = seq[start..]
+        .iter()
+        .take_while(|&&b| base_of(b) == Some(base))
+        .count();
+    Some((base, len))
+}
+
+/// The run a left-aligned one- or two-base homopolymer indel changes, and the change. A deletion of
+/// a whole run is not a change of its length.
+fn run_change(event: &Event, seq: &[u8]) -> Option<(usize, usize, i32)> {
+    let bases = event.bases();
+    if bases.is_empty()
+        || bases.len() > 2
+        || bases.iter().any(|&b| !b.eq_ignore_ascii_case(&bases[0]))
+    {
+        return None;
+    }
+    let (base, len) = run_at(seq, event.start)?;
+    if base_of(bases[0]) != Some(base) || !(MIN_RUN..=MAX_RUN).contains(&len) {
+        return None;
+    }
+    if !event.is_insertion() && len <= bases.len() {
+        return None;
+    }
+    let k = bases.len() as i32;
+    Some((base, len, if event.is_insertion() { k } else { -k }))
+}
+
+/// Shift a kernel to a run of `len` (no run loses more bases than it has) and normalise it.
+fn fitted_to(mut k: [f64; BINS], len: usize) -> [f64; BINS] {
+    for (i, v) in k.iter_mut().enumerate() {
+        let change = i as i64 - MAX_SLIP as i64;
+        if change < -(len as i64) {
+            *v = 0.0;
+        } else {
+            *v = v.max(FLOOR);
+        }
+    }
+    let sum: f64 = k.iter().sum();
+    k.map(|v| v / sum)
+}
+
+/// Shrink counts towards a prior kernel, with the weight of [`PRIOR_SITES`] runs at their depth.
+fn shrunk(counts: &[f64; BINS], sites: u64, prior: &[f64; BINS], len: usize) -> [f64; BINS] {
+    let reads: f64 = counts.iter().sum();
+    let weight = PRIOR_READS.max(PRIOR_SITES * reads / sites.max(1) as f64);
+    let mut k = [0.0; BINS];
+    for i in 0..BINS {
+        k[i] = counts[i] + weight * prior[i];
+    }
+    fitted_to(k, len)
+}
+
+fn kernels(counts: &[[[f64; BINS]; MAX_RUN + 1]; 4], sites: &[[u64; MAX_RUN + 1]; 4]) -> Kernels {
+    let mut prior = [0.0; BINS];
+    prior[MAX_SLIP] = 0.98;
+    prior[MAX_SLIP - 1] = 0.01;
+    prior[MAX_SLIP + 1] = 0.01;
+    let mut out = vec![[[0.0; BINS]; MAX_RUN + 1]; 4];
+    for len in 1..=MAX_RUN {
+        let mut pooled = [0.0; BINS];
+        let mut pooled_sites = 0;
+        for base in 0..4 {
+            for i in 0..BINS {
+                pooled[i] += counts[base][len][i];
+            }
+            pooled_sites += sites[base][len];
+        }
+        let parent = shrunk(&pooled, pooled_sites, &fitted_to(prior, len), len);
+        for base in 0..4 {
+            out[base][len] = shrunk(&counts[base][len], sites[base][len], &parent, len);
+        }
+        prior = parent;
+    }
+    out
+}
+
+impl RunReads {
+    fn add_to(&self, target: &mut [f64; BINS]) {
+        for (t, &n) in target.iter_mut().zip(&self.counts) {
+            *t += f64::from(n);
+        }
+    }
+}
+
+/// Probability that a molecule with a run of `truth` bases shows `shown` bases.
+fn kernel_at(k: &[[f64; BINS]; MAX_RUN + 1], truth: usize, shown: i64) -> f64 {
+    let change = shown - truth as i64;
+    if change.unsigned_abs() as usize > MAX_SLIP || shown < 0 {
+        return FLOOR * FLOOR;
+    }
+    k[truth.min(MAX_RUN)][(MAX_SLIP as i64 + change) as usize].max(FLOOR * FLOOR)
+}
+
+/// Shares of the true lengths `len - SPREAD ..= len + SPREAD` (none below one base, and none for
+/// `without`) that best explain the reads, and the log-likelihood.
+fn mixture(
+    k: &[[f64; BINS]; MAX_RUN + 1],
+    len: usize,
+    reads: &RunReads,
+    without: Option<usize>,
+) -> ([f64; COMPONENTS], f64) {
+    let allowed: Vec<bool> = (0..COMPONENTS)
+        .map(|j| len + j > SPREAD && Some(j) != without)
+        .collect();
+    // Probability of each shown length under each true length.
+    let mut lik = [[0.0; COMPONENTS]; BINS];
+    for (i, row) in lik.iter_mut().enumerate() {
+        let shown = len as i64 + i as i64 - MAX_SLIP as i64;
+        for j in 0..COMPONENTS {
+            if allowed[j] {
+                row[j] = kernel_at(k, len + j - SPREAD, shown);
+            }
+        }
+    }
+    let n: Vec<f64> = reads.counts.iter().map(|&c| f64::from(c)).collect();
+    let total: f64 = n.iter().sum();
+    let mut pi = [0.0; COMPONENTS];
+    let free = allowed.iter().filter(|&&a| a).count() as f64;
+    for j in 0..COMPONENTS {
+        if allowed[j] {
+            pi[j] = if j == SPREAD || !allowed[SPREAD] {
+                0.5
+            } else {
+                0.5 / free
+            };
+        }
+    }
+    let norm: f64 = pi.iter().sum();
+    pi.iter_mut().for_each(|p| *p /= norm);
+    if total <= 0.0 {
+        return (pi, 0.0);
+    }
+    for _ in 0..2000 {
+        let mut next = [0.0; COMPONENTS];
+        for i in 0..BINS {
+            if n[i] == 0.0 {
+                continue;
+            }
+            let mix: f64 = (0..COMPONENTS).map(|j| pi[j] * lik[i][j]).sum();
+            for j in 0..COMPONENTS {
+                next[j] += n[i] * pi[j] * lik[i][j] / mix;
+            }
+        }
+        next.iter_mut().for_each(|p| *p /= total);
+        let change = (0..COMPONENTS)
+            .map(|j| (next[j] - pi[j]).abs())
+            .fold(0.0, f64::max);
+        pi = next;
+        if change < 1e-7 {
+            break;
+        }
+    }
+    let ll = (0..BINS)
+        .filter(|&i| n[i] > 0.0)
+        .map(|i| n[i] * (0..COMPONENTS).map(|j| pi[j] * lik[i][j]).sum::<f64>().ln())
+        .sum();
+    (pi, ll)
+}
+
+/// The runs of a chunk that start in `[start, end)`, with no reads counted yet.
+pub(crate) fn chunk_runs(seq: &[u8], start: usize, end: usize) -> Vec<Run> {
+    let mut runs = Vec::new();
+    let mut p = start;
+    while p < end.min(seq.len()) {
+        let Some((base, len)) = run_at(seq, p) else {
+            p += 1;
+            continue;
+        };
+        if len <= MAX_RUN {
+            runs.push(Run {
+                start: p,
+                base,
+                len,
+                reads: RunReads::default(),
+                spanning: 0,
+            });
+        }
+        p += len;
+    }
+    runs
+}
+
+/// Count, at each of `runs` (sorted) that the read's alignment spans with `flank` aligned bases
+/// either side, how many bases of the run's base the read shows between the reference bases on
+/// either side of the run, when both are aligned and match and only the run's base lies between.
+pub(crate) fn observe(
+    runs: &mut [Run],
+    record: &rust_htslib::bam::Record,
+    seq: &[u8],
+    flank: usize,
+    query_at: &mut Vec<u32>,
+) {
+    let first = record.pos().max(0) as usize;
+    query_at.clear();
+    let mut query = 0u32;
+    for &op in record.raw_cigar() {
+        let len = op >> 4;
+        match op & 0xf {
+            0 | 7 | 8 => {
+                query_at.extend(query..query + len);
+                query += len;
+            }
+            2 | 3 => query_at.extend(std::iter::repeat_n(u32::MAX, len as usize)),
+            1 | 4 => query += len,
+            _ => (),
+        }
+    }
+    let end = first + query_at.len();
+    let bases = record.seq();
+    let from = runs.partition_point(|r| r.start < first + flank.max(EDGE + 1));
+    for run in &mut runs[from..] {
+        if run.start + run.len + flank > end {
+            break;
+        }
+        run.spanning += 1;
+        let (left, right) = (run.start - 1 - EDGE, run.start + run.len + EDGE);
+        let (ql, qr) = (query_at[left - first], query_at[right - first]);
+        if ql == u32::MAX || qr == u32::MAX || (qr as usize) < ql as usize + 2 * EDGE + 1 {
+            continue;
+        }
+        let (ql, qr) = (ql as usize, qr as usize);
+        let same = |q: usize, p: usize| bases[q].eq_ignore_ascii_case(&seq[p]);
+        let letter = base_letter(run.base);
+        if !(0..=EDGE).all(|i| same(ql + i, left + i) && same(qr - i, right - i))
+            || !(ql + EDGE + 1..qr - EDGE).all(|q| bases[q].eq_ignore_ascii_case(&letter))
+        {
+            continue;
+        }
+        let shown = qr - ql - 1 - 2 * EDGE;
+        let change = shown as i64 - run.len as i64;
+        if change.unsigned_abs() as usize <= MAX_SLIP {
+            run.reads.counts[(MAX_SLIP as i64 + change) as usize] += 1;
+        }
+    }
+}
+
+impl RunLengthModel {
+    /// Fit the kernels from the runs of each contig (sorted by start) and the reads counted at them.
+    pub(crate) fn fit(runs: Vec<Vec<Run>>, min_depth: usize) -> Self {
+        let share = |r: &Run| r.reads.total() as f64 / f64::from(r.spanning.max(1));
+        let mut shares: Vec<f64> = runs
+            .iter()
+            .flatten()
+            .filter(|r| r.spanning as usize >= min_depth)
+            .map(share)
+            .collect();
+        shares.sort_by(f64::total_cmp);
+        let typical = shares.get(shares.len() / 2).copied().unwrap_or(0.0);
+        let runs: Vec<Vec<Run>> = runs
+            .into_iter()
+            .map(|list| {
+                list.into_iter()
+                    .filter(|r| {
+                        r.reads.total() >= min_depth as u64 && share(r) >= MIN_READ_SHARE * typical
+                    })
+                    .collect()
+            })
+            .collect();
+        let tally = |leave_out: Option<usize>, keep: &dyn Fn(u32, &Run) -> bool| {
+            let mut counts = [[[0.0; BINS]; MAX_RUN + 1]; 4];
+            let mut sites = [[0u64; MAX_RUN + 1]; 4];
+            for (tid, list) in runs.iter().enumerate() {
+                for run in list {
+                    if Some(fold_of(tid as u32, run.start as u64)) == leave_out
+                        || !keep(tid as u32, run)
+                    {
+                        continue;
+                    }
+                    run.reads.add_to(&mut counts[run.base][run.len]);
+                    sites[run.base][run.len] += 1;
+                }
+            }
+            kernels(&counts, &sites)
+        };
+        // First every run, then without the runs that look variant against that first fit.
+        let first = tally(None, &|_, _| true);
+        let plain = |_: u32, run: &Run| {
+            let total = run.reads.total() as f64;
+            let k = &first[run.base][run.len];
+            (0..BINS).all(|i| {
+                i == MAX_SLIP || f64::from(run.reads.counts[i]) <= (k[i] + EXCLUDE_EXCESS) * total
+            })
+        };
+        let kernels: Vec<Kernels> = (0..FOLDS).map(|f| tally(Some(f), &plain)).collect();
+        // How far the estimated share of each length change strays at runs whose molecules have
+        // the reference length: the site-to-site spread of the kernel, plus sampling noise.
+        let mut strays: [[Vec<f64>; LENGTH_CLASSES]; 2 * SPREAD + 1] = Default::default();
+        let mut shares = Vec::with_capacity(runs.len());
+        for (tid, list) in runs.iter().enumerate() {
+            let mut of_contig = Vec::with_capacity(list.len());
+            for run in list {
+                if run.len < MIN_RUN {
+                    of_contig.push(([0.0; COMPONENTS], 0.0));
+                    continue;
+                }
+                let k = &kernels[fold_of(tid as u32, run.start as u64)][run.base];
+                let (pi, ll) = mixture(k, run.len, &run.reads, None);
+                if pi[SPREAD] >= 0.5 {
+                    for j in (0..COMPONENTS).filter(|&j| j != SPREAD) {
+                        strays[j][length_class(run.len)].push(pi[j]);
+                    }
+                }
+                of_contig.push((pi, ll));
+            }
+            shares.push(of_contig);
+        }
+        let mut tails = [[1.0; LENGTH_CLASSES]; COMPONENTS];
+        for (j, classes) in strays.iter_mut().enumerate() {
+            for (c, values) in classes.iter_mut().enumerate() {
+                if values.len() >= MIN_NULL_RUNS {
+                    values.sort_by(f64::total_cmp);
+                    let at = ((values.len() as f64 * NULL_QUANTILE) as usize).min(values.len() - 1);
+                    tails[j][c] = values[at];
+                }
+            }
+        }
+        Self {
+            kernels,
+            runs,
+            shares,
+            tails,
+        }
+    }
+
+    /// The model's view of a one- or two-base homopolymer indel, if it is one at a modelled run.
+    pub(crate) fn evidence(&self, tid: u32, event: &Event, seq: &[u8]) -> Option<RunEvidence> {
+        let (_, _, change) = run_change(event, seq)?;
+        let list = self.runs.get(tid as usize)?;
+        let i = list.binary_search_by_key(&event.start, |r| r.start).ok()?;
+        Some(self.assess(tid, i, change))
+    }
+
+    fn assess(&self, tid: u32, i: usize, change: i32) -> RunEvidence {
+        let run = &self.runs[tid as usize][i];
+        let k = &self.kernels[fold_of(tid, run.start as u64)][run.base];
+        let j = (SPREAD as i32 + change) as usize;
+        let (pi, ll) = self.shares[tid as usize][i];
+        let (_, ll0) = mixture(k, run.len, &run.reads, Some(j));
+        let dominant = (0..COMPONENTS)
+            .filter(|&o| o != j)
+            .map(|o| (pi[o], o as i32 - SPREAD as i32))
+            .fold((0.0, 0), |a, b| if b.0 > a.0 { b } else { a });
+        RunEvidence {
+            af: pi[j],
+            lr: (2.0 * (ll - ll0)).max(0.0),
+            dominant,
+            minor_af: if run.len <= MINOR_MAX_RUN {
+                MINOR_AF.max(TAIL_FACTOR * self.tails[j][length_class(run.len)])
+            } else {
+                MAJOR_AF
+            },
+        }
+    }
+}

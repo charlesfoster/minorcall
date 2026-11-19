@@ -4,8 +4,9 @@
 //! gap. For each read near it, the bases running from a trusted aligned
 //! position on one side, across the allele and the stretch of reference it can
 //! slide over, are compared with the sequence the reference predicts and with
-//! the sequence the allele predicts (alone, and together with other candidate
-//! alleles beside it). The read counts for whichever fits clearly better, so
+//! the sequence the allele predicts (alone, together with other candidate
+//! alleles beside it, and in the combinations with its neighbours that the reads'
+//! alignments show together). The read counts for whichever fits clearly better, so
 //! equivalent gap placements, gaps written as mismatches or clipped off at a
 //! read's end, and several alleles at one site are all counted the same way.
 //! The allele's molecule count is then tested against the sample's own error
@@ -17,7 +18,7 @@ use crate::chunk::ChunkContext;
 use crate::error_model;
 use crate::indel::{self, cigar_events, haplotype, left_aligned, mapping_error, Event};
 use crate::indel_candidate::IndelCandidate;
-use crate::indel_model::{Candidate, IndelModel};
+use crate::indel_model::{Candidate, IndelModel, SPAN_FLANK};
 use crate::read_identity::{molecule_key, KeyMap};
 use crate::reference::{base_index, is_acgt};
 use crate::site_test::{self, artifact_info, candidate_test, lperr_from_ln, statistical_filters};
@@ -26,6 +27,7 @@ use crate::summary::CallSummary;
 use anyhow::{Context, Result};
 use rust_htslib::bam::{self, Read, Record};
 use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 
 /// Reference bases between the anchor and the allele's stretch.
 const FLANK: usize = 5;
@@ -66,12 +68,16 @@ const MAX_NEIGHBOURS: usize = 4;
 /// to pass, which cost a third of the true indels at 10% or more in the HCMV
 /// strain mixtures (docs/validation.md).
 pub(crate) const INDEL_WIDENING_MAX_AF: f64 = 0.10;
-/// Long reads: an allele with fewer than this many molecules is filtered `STRAND_BIAS` when its
-/// forward and reverse split departs from the strand ratio of all molecules at the site with a
-/// two-sided binomial p below [`LONG_STRAND_ALPHA`]. A systematic pore error usually lies on one
-/// strand; the Fisher test at `--strand-alpha` cannot see that at such counts.
+/// Long reads: an allele is filtered `STRAND_BIAS` when its forward and reverse split departs from
+/// the strand ratio of all molecules at the site with a two-sided binomial p below
+/// [`LONG_STRAND_ALPHA`]; from this many molecules on, the split must also be large, one strand
+/// holding under [`LONG_STRAND_MIN_SHARE`] of the molecules the site's ratio predicts (at high
+/// counts the test alone flags small departures that real alleles show). A systematic pore error
+/// usually lies on one strand; the Fisher test at `--strand-alpha` with the strand odds ratio
+/// cannot see that at such counts, and let a 9:30 split at 8% pass (Delta 24242).
 pub(crate) const LONG_STRAND_MAX_COUNT: usize = 30;
 pub(crate) const LONG_STRAND_ALPHA: f64 = 0.05;
+pub(crate) const LONG_STRAND_MIN_SHARE: f64 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shows {
@@ -127,6 +133,59 @@ struct Locus<'a> {
     molecules: KeyMap<Molecule>,
     /// Reads that cover the locus but fit both readings about equally.
     undecided: u64,
+    /// Stretch in which other candidate alleles are considered with this one.
+    reach: (usize, usize),
+    /// Candidates (indices into the contig's list) whose combinations the reads may carry: this
+    /// allele first, then the common candidates in reach. Empty for an isolated allele.
+    tracked: Vec<usize>,
+    /// Combinations of `tracked` (as indices into it) that reads spanning `reach` show in their
+    /// alignments, and how many such reads there are.
+    combinations: HashMap<Vec<u8>, u32>,
+    spanning: u32,
+    /// The neighbours (indices) whose single readings are among the readings.
+    near: Vec<usize>,
+}
+
+/// The sequence `events` (sorted, compatible) predict over `[lo, hi)`, read forwards from `lo`
+/// or backwards from `hi`. Every sequence covers the same number of read bases, so their costs
+/// compare: one with a deletion takes that many more reference bases.
+fn reading(
+    reference: &[u8],
+    caps: &dyn Fn(&[u32]) -> Vec<[u8; 4]>,
+    (lo, hi): (usize, usize),
+    events: &[&Event],
+    carries: bool,
+    backward: bool,
+) -> Hypothesis {
+    let deleted: usize = events.iter().map(|e| e.deleted.len()).sum();
+    let (mut bases, mut positions) = if backward {
+        let (mut bases, mut positions) =
+            haplotype(reference, lo.saturating_sub(deleted), hi, events);
+        bases.reverse();
+        positions.reverse();
+        (bases, positions)
+    } else {
+        haplotype(reference, lo, (hi + deleted).min(reference.len()), events)
+    };
+    bases.truncate(hi - lo);
+    positions.truncate(hi - lo);
+    Hypothesis {
+        carries,
+        indels: events.len() as u32,
+        bases,
+        caps: caps(&positions),
+    }
+}
+
+/// Add a reading unless one already spells the same sequence. A combination that spells what
+/// a reading already there spells is explained by that reading; one that carries the allele
+/// the same way may lower its prior.
+fn add_reading(out: &mut Vec<Hypothesis>, h: Hypothesis) {
+    match out.iter_mut().find(|o| o.bases == h.bases) {
+        Some(o) if o.carries == h.carries => o.indels = o.indels.min(h.indels),
+        Some(_) => (),
+        None => out.push(h),
+    }
 }
 
 fn hypotheses(
@@ -137,27 +196,8 @@ fn hypotheses(
     neighbours: &[&Event],
     backward: bool,
 ) -> Vec<Hypothesis> {
-    // Every sequence covers the same number of read bases, so their costs
-    // compare: one with a deletion takes that many more reference bases.
     let build = |events: &[&Event], carries: bool| {
-        let deleted: usize = events.iter().map(|e| e.deleted.len()).sum();
-        let (mut bases, mut positions) = if backward {
-            let (mut bases, mut positions) =
-                haplotype(reference, lo.saturating_sub(deleted), hi, events);
-            bases.reverse();
-            positions.reverse();
-            (bases, positions)
-        } else {
-            haplotype(reference, lo, (hi + deleted).min(reference.len()), events)
-        };
-        bases.truncate(hi - lo);
-        positions.truncate(hi - lo);
-        Hypothesis {
-            carries,
-            indels: events.len() as u32,
-            bases,
-            caps: caps(&positions),
-        }
+        reading(reference, caps, (lo, hi), events, carries, backward)
     };
     let inside: Vec<&Event> = neighbours
         .iter()
@@ -181,28 +221,98 @@ fn hypotheses(
     out
 }
 
+/// A candidate common enough that the reads' combinations of it with its neighbours become
+/// readings: carried by at least this share of the reads that span it.
+const COMMON_SHARE: f64 = 0.02;
+/// A combination of nearby candidates becomes a reading when at least this many reads, and
+/// [`COMMON_SHARE`] of the reads spanning the stretch, show it together.
+const COMBINATION_MIN_READS: u32 = 2;
+/// Combinations taken per locus, the most frequent first.
+const MAX_COMBINATIONS: usize = 8;
+/// Aligned bases a read needs beyond the stretch on each side for its combination to count.
+const COMBINATION_FLANK: usize = 20;
+/// Candidates followed per locus for combinations (this allele included).
+const MAX_TRACKED: usize = 8;
+
+fn common(c: &Candidate) -> bool {
+    c.raw >= COMBINATION_MIN_READS
+        && f64::from(c.raw_spanning) >= COMMON_SHARE * f64::from(c.spanning.max(1))
+}
+
 impl<'a> Locus<'a> {
     fn new(
         reference: &[u8],
-        candidate: &'a Candidate,
+        index: usize,
         all: &'a [Candidate],
         caps: &dyn Fn(&[u32]) -> Vec<[u8; 4]>,
+        avoid: &[usize],
     ) -> Option<Self> {
+        let candidate = &all[index];
         let event = &candidate.event;
         let vcf = indel::vcf_alleles(event, reference)?;
         let (s, e, len) = (event.start, candidate.span_end, reference.len());
-        let left = s.checked_sub(FLANK + 1);
-        let right = Some(e + FLANK).filter(|&b| b < len);
-        let reach = (s.saturating_sub(TAIL), (e + TAIL).min(len));
+        let mut left = s.checked_sub(FLANK + 1);
+        let mut right = Some(e + FLANK).filter(|&b| b < len);
+        // No neighbour that reads carry together with the allele may lie where the anchor can
+        // sit: a read carrying it would have its anchor moved onto it, past where the readings
+        // begin. Common neighbours in general are not avoided: on R9.4.1 reads error indels at a
+        // few percent lie near most alleles, and the longer comparison then fits fewer reads.
+        for _ in 0..8 {
+            let Some(a) = left else { break };
+            let lo = a.saturating_sub(ANCHOR_SLACK);
+            match avoid
+                .iter()
+                .map(|&i| &all[i])
+                .find(|c| c.event.start <= a && c.span_end > lo)
+            {
+                Some(c) => left = c.event.start.checked_sub(1),
+                None => break,
+            }
+        }
+        for _ in 0..8 {
+            let Some(b) = right else { break };
+            let hi = b + ANCHOR_SLACK;
+            match avoid
+                .iter()
+                .map(|&i| &all[i])
+                .filter(|c| c.event.start <= hi && c.span_end >= b)
+                .max_by_key(|c| c.span_end)
+            {
+                Some(c) => right = Some(c.span_end + 1).filter(|&b| b < len),
+                None => break,
+            }
+        }
+        let mut reach = (s.saturating_sub(TAIL), (e + TAIL).min(len));
+        if let Some(a) = left {
+            reach.0 = reach.0.min(a.saturating_sub(ANCHOR_SLACK));
+        }
+        if let Some(b) = right {
+            reach.1 = reach.1.max((b + ANCHOR_SLACK + 1).min(len));
+        }
         let from = all.partition_point(|c| c.event.start < reach.0);
-        let mut near: Vec<&Candidate> = all[from..]
-            .iter()
-            .take_while(|c| c.event.start <= reach.1)
-            .filter(|c| c.event != *event && c.event.end() <= reach.1)
+        let in_reach: Vec<usize> = (from..all.len())
+            .take_while(|&i| all[i].event.start <= reach.1)
+            .filter(|&i| i != index && all[i].event.end() <= reach.1)
             .collect();
-        near.sort_by(|a, b| b.raw.cmp(&a.raw).then_with(|| a.event.cmp(&b.event)));
+        let mut near: Vec<usize> = in_reach.clone();
+        near.sort_by(|&a, &b| {
+            all[b]
+                .raw
+                .cmp(&all[a].raw)
+                .then_with(|| all[a].event.cmp(&all[b].event))
+        });
         near.truncate(MAX_NEIGHBOURS);
-        let neighbours: Vec<&Event> = near.iter().map(|c| &c.event).collect();
+        let neighbours: Vec<&Event> = near.iter().map(|&i| &all[i].event).collect();
+        // The common neighbours whose combinations with the allele the reads are asked about;
+        // none for an isolated allele, which keeps the single-allele readings only.
+        let mut others: Vec<usize> = in_reach.into_iter().filter(|&i| common(&all[i])).collect();
+        others.sort_by(|&a, &b| all[b].raw.cmp(&all[a].raw).then(a.cmp(&b)));
+        others.truncate(MAX_TRACKED - 1);
+        let tracked = if others.is_empty() {
+            Vec::new()
+        } else {
+            std::iter::once(index).chain(others).collect()
+        };
         // Sequences start one base inside the outermost anchor position, so
         // every allowed anchor has the bases beyond it.
         let forward_from = left.map_or(0, |a| a.saturating_sub(ANCHOR_SLACK) + 1);
@@ -254,8 +364,147 @@ impl<'a> Locus<'a> {
             last: right.map_or(len as i64, |b| (b + ANCHOR_SLACK) as i64),
             molecules: KeyMap::default(),
             undecided: 0,
+            reach,
+            tracked,
+            combinations: HashMap::new(),
+            spanning: 0,
+            near,
         })
     }
+
+    /// The combinations of this allele with its neighbours that the reads showed often enough,
+    /// as sorted candidate indices, fewest events first.
+    fn chosen_combinations(&mut self, all: &[Candidate]) -> Vec<Vec<usize>> {
+        let counts = std::mem::take(&mut self.combinations);
+        let need =
+            COMBINATION_MIN_READS.max((COMMON_SHARE * f64::from(self.spanning)).ceil() as u32);
+        let mut chosen: Vec<(Vec<u8>, u32)> = counts
+            .into_iter()
+            .filter(|(combo, n)| *n >= need && combo.len() >= 2 && combo[0] == 0)
+            .collect();
+        chosen.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        chosen.truncate(MAX_COMBINATIONS);
+        chosen.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then(b.1.cmp(&a.1)));
+        chosen
+            .into_iter()
+            .map(|(combo, _)| {
+                let mut ids: Vec<usize> = combo.iter().map(|&k| self.tracked[k as usize]).collect();
+                ids.sort_by(|&x, &y| all[x].event.cmp(&all[y].event));
+                ids
+            })
+            .filter(|ids| {
+                ids.windows(2)
+                    .all(|w| all[w[0]].event.compatible(&all[w[1]].event))
+            })
+            // Insertions and deletions that add up to no change of length spell a block of
+            // substitutions, which an aligner may write with gaps (HCMV strain differences:
+            // five substitutions written as a 3-base insertion and a 3-base deletion); counted
+            // through them, both indels passed where the substitutions are the one haplotype.
+            .filter(|ids| {
+                ids.iter()
+                    .map(|&i| {
+                        all[i].event.inserted.len() as i64 - all[i].event.deleted.len() as i64
+                    })
+                    .sum::<i64>()
+                    != 0
+            })
+            .collect()
+    }
+
+    /// The readings a combination (carrying the allele) gives, forwards and backwards.
+    fn combination_readings(
+        &self,
+        reference: &[u8],
+        all: &[Candidate],
+        caps: &dyn Fn(&[u32]) -> Vec<[u8; 4]>,
+        combo: &[usize],
+    ) -> (Option<Hypothesis>, Option<Hypothesis>) {
+        let events: Vec<&Event> = combo.iter().map(|&i| &all[i].event).collect();
+        let forward = self.left.map(|a| {
+            let ahead: Vec<&Event> = events.iter().copied().filter(|n| n.start > a).collect();
+            let range = (self.forward_from, self.reach.1);
+            reading(reference, caps, range, &ahead, true, false)
+        });
+        let backward = self.right.map(|b| {
+            let behind: Vec<&Event> = events
+                .iter()
+                .copied()
+                .filter(|n| n.end() < b && n.start >= self.reach.0)
+                .collect();
+            let range = (self.reach.0, self.backward_to);
+            reading(reference, caps, range, &behind, true, true)
+        });
+        (forward, backward)
+    }
+
+    /// Whether a combination spells what a reading without the allele spells, give or take one
+    /// base: it is then that reading with a slip (on long reads, a dominant deletion written as
+    /// two deletions around a homopolymer run that lost a base), not evidence for this allele.
+    fn slipped(
+        &self,
+        reference: &[u8],
+        all: &[Candidate],
+        caps: &dyn Fn(&[u32]) -> Vec<[u8; 4]>,
+        combo: &[usize],
+    ) -> bool {
+        let (forward, backward) = self.combination_readings(reference, all, caps, combo);
+        let close = |h: &Option<Hypothesis>, o: &Option<Hypothesis>| match (h, o) {
+            (Some(h), Some(o)) => within_one_slip(&o.bases, &h.bases),
+            _ => false,
+        };
+        // The reference, and each neighbour reading that is not part of the combination (a
+        // combination is always one indel from the same combination without one of its events).
+        std::iter::once(&[][..])
+            .chain(
+                self.near
+                    .iter()
+                    .filter(|i| !combo.contains(i))
+                    .map(std::slice::from_ref),
+            )
+            .any(|other| {
+                let (f, b) = self.combination_readings(reference, all, caps, other);
+                close(&forward, &f) || close(&backward, &b)
+            })
+    }
+
+    /// Add combinations (each carrying the allele) as readings. Each costs one supposed indel,
+    /// since a haplotype that many reads carry is no rarer an explanation of a read than one
+    /// indel; charged per indel, three deletions within twenty bases would lose to a junk tail.
+    /// Combinations without the allele are not added: on R9.4.1 reads, error indels a few bases
+    /// apart co-occur at a few percent, and reads fitting such a pair best were then counted as
+    /// showing another allele rather than the reference.
+    fn add_combinations(
+        &mut self,
+        reference: &[u8],
+        all: &[Candidate],
+        caps: &dyn Fn(&[u32]) -> Vec<[u8; 4]>,
+        combinations: &[Vec<usize>],
+    ) {
+        for combo in combinations {
+            let (forward, backward) = self.combination_readings(reference, all, caps, combo);
+            if let Some(h) = forward {
+                add_reading(&mut self.forward, Hypothesis { indels: 1, ..h });
+            }
+            if let Some(h) = backward {
+                add_reading(&mut self.backward, Hypothesis { indels: 1, ..h });
+            }
+        }
+    }
+}
+
+/// Whether two sequences of the same length are equal, or equal once one base is taken out of
+/// either (the sequence then runs one base further).
+fn within_one_slip(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    let n = a.len().min(b.len());
+    let same = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    if same >= n {
+        return true;
+    }
+    let tail = n - 1;
+    same < tail && (a[same + 1..n] == b[same..tail] || b[same + 1..n] == a[same..tail])
 }
 
 /// One read, decoded once for all the loci it bears on.
@@ -266,11 +515,18 @@ struct ReadView {
     qualities: Vec<u8>,
     /// Query range of the aligned bases (inside any soft clips).
     aligned: (usize, usize),
+    /// Query range of the bases a comparison may use: the whole read, less clipped bases that
+    /// are not this stretch of the template (any clip of a long read; the clip where a split
+    /// read leaves this alignment).
+    usable: (usize, usize),
+    /// Long reads: the reference stretch the aligned bases cover, which must contain an allele's
+    /// stretch with [`SPAN_FLANK`] bases either side for the read to count there.
+    spans: Option<(usize, usize)>,
     events: Option<Vec<Event>>,
 }
 
 impl ReadView {
-    fn new(record: &Record) -> Self {
+    fn new(record: &Record, long_reads: bool) -> Self {
         let mut blocks = Vec::new();
         let (mut ref_pos, mut query_pos) = (record.pos().max(0) as usize, 0usize);
         let mut aligned = (usize::MAX, 0);
@@ -290,11 +546,27 @@ impl ReadView {
         }
         let mut bases = record.seq().as_bytes();
         bases.make_ascii_uppercase();
+        let mut usable = (0, bases.len());
+        if aligned.0 <= aligned.1 {
+            let junction = crate::bam_io::junction_test(record);
+            if long_reads || (aligned.0 > 0 && junction(0)) {
+                usable.0 = aligned.0;
+            }
+            if long_reads || (aligned.1 < bases.len() && junction(bases.len() - 1)) {
+                usable.1 = aligned.1;
+            }
+        }
+        let spans = long_reads.then(|| {
+            let first = blocks.first().map_or(0, |b| b.0);
+            (first, blocks.last().map_or(first, |b| b.0 + b.2))
+        });
         Self {
             blocks,
             bases,
             qualities: record.qual().to_vec(),
             aligned,
+            usable,
+            spans,
             events: None,
         }
     }
@@ -327,6 +599,16 @@ struct Verdict {
 /// What a read shows at a locus, or `None` when it has no trusted anchor or
 /// fits the allele and its absence about equally.
 fn classify(read: &ReadView, locus: &Locus, undecided: &mut u64) -> Option<Verdict> {
+    // A long read is counted where it spans the allele, as for the candidate gate: the last bases
+    // of an amplicon read are its primer, which shows the reference whatever the template, and a
+    // split read ends at the join with the next molecule.
+    if let Some((first, end)) = read.spans {
+        let c = locus.candidate;
+        if first + SPAN_FLANK > c.event.start || end < c.span_end + SPAN_FLANK {
+            *undecided += 1;
+            return None;
+        }
+    }
     let anchor = |target: Option<usize>, outward: i64| {
         let target = target?;
         (0..=ANCHOR_SLACK as i64)
@@ -344,7 +626,7 @@ fn classify(read: &ReadView, locus: &Locus, undecided: &mut u64) -> Option<Verdi
     };
     let (hypotheses, differs, offset, available, anchor_q) = if forward {
         let (p, q) = left?;
-        let available = read.bases.len() - q - 1;
+        let available = read.usable.1.saturating_sub(q + 1);
         (
             &locus.forward,
             locus.forward_differs,
@@ -358,7 +640,7 @@ fn classify(read: &ReadView, locus: &Locus, undecided: &mut u64) -> Option<Verdi
             &locus.backward,
             locus.backward_differs,
             locus.backward_to - p,
-            q,
+            q.saturating_sub(read.usable.0),
             q,
         )
     };
@@ -537,15 +819,16 @@ fn judge(
     let lperr = lperr_from_ln(ln_p, p);
     let corrected = (p * ctx.indel_tests as f64).min(1.0);
     let mut filters = statistical_filters(cfg, depth, count, method, corrected, strand_p, sor);
-    // Long reads: a few molecules that lean to one strand more than the site's reads do are a
-    // systematic error of the pore, which the Fisher test at --strand-alpha cannot call at such
-    // counts.
-    if cfg.reads == crate::config::ReadKind::Long
-        && count < LONG_STRAND_MAX_COUNT
-        && !filters.contains(&"STRAND_BIAS")
-    {
+    // Long reads: molecules that lean to one strand more than the site's reads do are a
+    // systematic error of the pore (see LONG_STRAND_MAX_COUNT).
+    if cfg.reads == crate::config::ReadKind::Long && !filters.contains(&"STRAND_BIAS") {
         let site_forward = (forward + other_forward) as f64 / depth as f64;
-        if stats::binomial_two_sided(forward, count, site_forward) < LONG_STRAND_ALPHA {
+        let expected = count as f64 * site_forward;
+        let large = (forward as f64) < LONG_STRAND_MIN_SHARE * expected
+            || (reverse as f64) < LONG_STRAND_MIN_SHARE * (count as f64 - expected);
+        if (count < LONG_STRAND_MAX_COUNT || large)
+            && stats::binomial_two_sided(forward, count, site_forward) < LONG_STRAND_ALPHA
+        {
             filters.push("STRAND_BIAS");
         }
     }
@@ -589,6 +872,7 @@ fn judge(
         undecided: locus.undecided + discordant,
         event: candidate.event.clone(),
         shifted: candidate.shifted,
+        run: candidate.run,
         control: None,
         filters,
         artifact_info,
@@ -640,9 +924,12 @@ fn gather(
     };
     bam.fetch((chunk.tid, lo.max(0), (hi + 1).min(chunk.seq.len() as i64)))
         .with_context(|| format!("fetching reads for indels of {}", chunk.id))?;
+    let mut order: Vec<usize> = (0..loci.len()).collect();
+    order.sort_by_key(|&i| loci[i].first);
     let (mut next, mut active): (usize, Vec<usize>) = (0, Vec::new());
     let mut record = Record::new();
     let mut scratch = Vec::new();
+    let long_reads = cfg.reads == crate::config::ReadKind::Long;
     while let Some(result) = bam.read(&mut record) {
         result?;
         let pos = record.pos();
@@ -659,8 +946,8 @@ fn gather(
             continue;
         }
         let end = reference_end(&record);
-        while next < loci.len() && loci[next].first < end {
-            active.push(next);
+        while next < order.len() && loci[order[next]].first < end {
+            active.push(order[next]);
             next += 1;
         }
         let mut view: Option<ReadView> = None;
@@ -670,7 +957,7 @@ fn gather(
             if locus.first >= end || pos > locus.last {
                 continue;
             }
-            let read = view.get_or_insert_with(|| ReadView::new(&record));
+            let read = view.get_or_insert_with(|| ReadView::new(&record, long_reads));
             let mut undecided = 0;
             let verdict = classify(read, locus, &mut undecided);
             locus.undecided += undecided;
@@ -720,6 +1007,99 @@ fn gather(
     Ok(())
 }
 
+/// Count, for each locus that follows combinations, which of its tracked candidates the
+/// alignments of the reads spanning its reach show together, then add the common combinations
+/// as readings.
+fn observe_combinations<'a>(
+    bam: &mut bam::IndexedReader,
+    ctx: &ChunkContext,
+    all: &'a [Candidate],
+    loci: &mut [Locus<'a>],
+    caps: &dyn Fn(&[u32]) -> Vec<[u8; 4]>,
+) -> Result<()> {
+    let (chunk, cfg) = (ctx.chunk, ctx.cfg);
+    let mut wanted: Vec<usize> = (0..loci.len())
+        .filter(|&i| !loci[i].tracked.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    wanted.sort_by_key(|&i| loci[i].reach.0);
+    let lo = loci[wanted[0]].reach.0;
+    let hi = wanted.iter().map(|&i| loci[i].reach.1).max().unwrap_or(lo);
+    bam.fetch((chunk.tid, lo as i64, (hi + 1).min(chunk.seq.len()) as i64))
+        .with_context(|| format!("fetching reads for indel combinations of {}", chunk.id))?;
+    let mut record = Record::new();
+    let mut shown: Vec<usize> = Vec::new();
+    while let Some(result) = bam.read(&mut record) {
+        result?;
+        if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates) {
+            continue;
+        }
+        let (pos, end) = (
+            record.pos().max(0) as usize,
+            reference_end(&record) as usize,
+        );
+        // Only reads with aligned bases well beyond the stretch on both sides: within a primer's
+        // length of where amplicon reads start, the aligner writes a primer that differs from
+        // the reference as a run of indels that every such read shows together.
+        let (pos, end) = (
+            pos + COMBINATION_FLANK,
+            end.saturating_sub(COMBINATION_FLANK),
+        );
+        let from = wanted.partition_point(|&i| loci[i].reach.0 < pos);
+        let mut decoded = false;
+        for &i in &wanted[from..] {
+            let locus = &mut loci[i];
+            if locus.reach.0 > end {
+                break;
+            }
+            if locus.reach.1 > end {
+                continue;
+            }
+            if !decoded {
+                decoded = true;
+                shown.clear();
+                cigar_events(&record, chunk.seq, cfg.max_indel_len, &mut 0, |e| {
+                    if let Some(e) = left_aligned(&e, chunk.seq) {
+                        if let Ok(k) = all.binary_search_by(|c| c.event.cmp(&e)) {
+                            shown.push(k);
+                        }
+                    }
+                });
+            }
+            locus.spanning += 1;
+            let combo: Vec<u8> = (0..locus.tracked.len() as u8)
+                .filter(|&k| shown.contains(&locus.tracked[k as usize]))
+                .collect();
+            if combo.len() >= 2 && combo[0] == 0 {
+                *locus.combinations.entry(combo).or_insert(0) += 1;
+            }
+        }
+    }
+    for &i in &wanted {
+        let index = loci[i].tracked[0];
+        let mut combinations = loci[i].chosen_combinations(all);
+        // Each combination is judged with the anchors moved off its own events.
+        combinations.retain(|combo| {
+            Locus::new(chunk.seq, index, all, caps, combo)
+                .is_some_and(|l| !l.slipped(chunk.seq, all, caps, combo))
+        });
+        if combinations.is_empty() {
+            continue;
+        }
+        let mut avoid: Vec<usize> = combinations.iter().flatten().copied().collect();
+        avoid.sort_unstable();
+        avoid.dedup();
+        if let Some(mut moved) = Locus::new(chunk.seq, index, all, caps, &avoid) {
+            moved.tracked = std::mem::take(&mut loci[i].tracked);
+            loci[i] = moved;
+        }
+        loci[i].add_combinations(chunk.seq, all, caps, &combinations);
+    }
+    Ok(())
+}
+
 /// Test every candidate allele the chunk owns (by its VCF position).
 pub(crate) fn call_indels(
     bam: &mut bam::IndexedReader,
@@ -732,12 +1112,12 @@ pub(crate) fn call_indels(
     let caps = |positions: &[u32]| model.mismatch_caps(chunk.tid, positions, MISMATCH_CAP);
     let owned = |c: &Candidate| c.event.start.saturating_sub(1) as u64;
     let from = all.partition_point(|c| owned(c) < chunk.start);
-    let mut loci: Vec<Locus> = all[from..]
-        .iter()
-        .take_while(|c| owned(c) < chunk.end)
-        .filter_map(|c| Locus::new(chunk.seq, c, all, &caps))
+    let mut loci: Vec<Locus> = (from..all.len())
+        .take_while(|&i| owned(&all[i]) < chunk.end)
+        .filter_map(|i| Locus::new(chunk.seq, i, all, &caps, &[]))
         .filter(|l| within_callable(ctx, l.vcf.pos - 1, l.vcf.reference.len()))
         .collect();
+    observe_combinations(bam, ctx, all, &mut loci, &caps)?;
     let mut tested = Vec::new();
     // A locus is judged as soon as the reads have moved past it, which frees its molecules.
     gather(bam, ctx, &mut loci, |_, locus| {
@@ -761,9 +1141,10 @@ pub(crate) fn control_counts(
         .iter()
         .filter_map(|event| {
             let i = all.binary_search_by(|c| c.event.cmp(event)).ok()?;
-            Locus::new(ctx.chunk.seq, &all[i], all, &caps)
+            Locus::new(ctx.chunk.seq, i, all, &caps, &[])
         })
         .collect();
+    observe_combinations(control, ctx, all, &mut loci, &caps)?;
     let mut counts = vec![(0, 0); loci.len()];
     gather(control, ctx, &mut loci, |i, locus| {
         let molecules = std::mem::take(&mut locus.molecules);
@@ -791,12 +1172,12 @@ mod tests {
             &vec![35; bases.len()],
         );
         record.set_pos(pos);
-        ReadView::new(&record)
+        ReadView::new(&record, false)
     }
 
     fn locus(candidates: &[Candidate], i: usize) -> Locus<'_> {
         let caps = |positions: &[u32]| vec![[MISMATCH_CAP; 4]; positions.len()];
-        Locus::new(REFERENCE, &candidates[i], candidates, &caps).unwrap()
+        Locus::new(REFERENCE, i, candidates, &caps, &[]).unwrap()
     }
 
     fn candidate(event: Event) -> Vec<Candidate> {
@@ -854,6 +1235,56 @@ mod tests {
             shows(&read(4, matched, plain), &locus),
             Some(Shows::Reference)
         );
+    }
+
+    /// Three one-base deletions three bases apart (C 30, A 34, T 38): a read carrying all three
+    /// fits no single allele or pair, and counts for each once the reads' combination is a reading.
+    #[test]
+    fn a_read_carrying_three_nearby_deletions_counts_for_each_through_their_combination() {
+        let del = |start: usize| Event {
+            start,
+            deleted: REFERENCE[start..start + 1].to_vec(),
+            inserted: vec![],
+        };
+        let candidates: Vec<Candidate> = [30, 34, 38]
+            .into_iter()
+            .map(|p| {
+                let e = left_aligned(&del(p), REFERENCE).unwrap();
+                crate::indel_model::tests_support::candidate(e, REFERENCE)
+            })
+            .collect();
+        let carrier = [
+            &REFERENCE[2..30],
+            &REFERENCE[31..34],
+            &REFERENCE[35..38],
+            &REFERENCE[39..56],
+        ]
+        .concat();
+        let cigar = vec![Cigar::Match(carrier.len() as u32)];
+        let caps = |positions: &[u32]| vec![[MISMATCH_CAP; 4]; positions.len()];
+        for i in 0..3 {
+            let mut locus = Locus::new(REFERENCE, i, &candidates, &caps, &[]).unwrap();
+            assert_eq!(locus.tracked.len(), 3);
+            assert_ne!(
+                shows(&read(2, cigar.clone(), &carrier), &locus),
+                Some(Shows::Allele)
+            );
+            locus.combinations.insert(vec![0, 1, 2], 40);
+            locus.spanning = 100;
+            let combinations = locus.chosen_combinations(&candidates);
+            let mut locus = Locus::new(REFERENCE, i, &candidates, &caps, &[0, 1, 2]).unwrap();
+            locus.add_combinations(REFERENCE, &candidates, &caps, &combinations);
+            assert_eq!(
+                shows(&read(2, cigar.clone(), &carrier), &locus),
+                Some(Shows::Allele)
+            );
+            let plain = &REFERENCE[2..56];
+            let matched = vec![Cigar::Match(plain.len() as u32)];
+            assert_eq!(
+                shows(&read(2, matched, plain), &locus),
+                Some(Shows::Reference)
+            );
+        }
     }
 
     #[test]

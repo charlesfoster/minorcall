@@ -16,8 +16,9 @@ use crate::bam_io;
 use crate::chunk::Chunk;
 use crate::config::{CallerConfig, ReadKind};
 use crate::error_model::{estimate_dispersion_censored, fold_of, Censoring, FOLDS};
-use crate::indel::{cigar_events, left_aligned, Event};
+use crate::indel::{cigar_events, haplotype, left_aligned, Event};
 use crate::reference::{base_index, is_acgt, Intervals};
+use crate::run_length::{self, Run, RunEvidence, RunLengthModel};
 use anyhow::{Context, Result};
 use rust_htslib::{bam, bam::Read};
 use serde::Serialize;
@@ -268,9 +269,15 @@ pub(crate) struct Candidate {
     pub(crate) span_end: usize,
     /// Reads whose alignment shows it.
     pub(crate) raw: u32,
+    /// Reads whose alignment spans it with [`SPAN_FLANK`] bases either side, and those of them
+    /// that show it.
+    pub(crate) spanning: u32,
+    pub(crate) raw_spanning: u32,
     /// Long reads: the same event as a dominant indel nearby, written a few bases away
     /// (see [`flag_shifted`]).
     pub(crate) shifted: bool,
+    /// Long reads, one- or two-base homopolymer indels: what the run-length model says.
+    pub(crate) run: Option<RunEvidence>,
     kind: usize,
     cell: usize,
 }
@@ -386,10 +393,30 @@ impl IndelModel {
 
 struct Scan {
     depth: Vec<u32>,
+    /// Alignments ending at each position (exclusive reference end).
+    ends: Vec<u32>,
     /// Reads showing each base other than the reference's, per position.
     other: Vec<[u32; 4]>,
-    events: HashMap<Event, u32>,
+    /// Reads showing each event, and those of them spanning it with [`SPAN_FLANK`] bases.
+    events: HashMap<Event, (u32, u32)>,
     too_long: u64,
+    /// Long reads: the homopolymer runs starting in the chunk and the lengths reads show there.
+    runs: Vec<Run>,
+}
+
+/// Aligned bases a read needs on both sides of an event's stretch to count as spanning it.
+pub(crate) const SPAN_FLANK: usize = 8;
+
+/// Reads covering all of `[a, b)`: those covering `a` less those of them that end before `b`
+/// (a read lying wholly inside the stretch is subtracted too, which only errs low).
+fn spanning(depth: &[u32], ends: &[u32], a: usize, b: usize) -> u32 {
+    let Some(&at) = depth.get(a) else {
+        return 0;
+    };
+    let ended: u32 = ends
+        .get(a + 1..b.min(ends.len()))
+        .map_or(0, |e| e.iter().sum());
+    at.saturating_sub(ended)
 }
 
 /// Read depth over the chunk and the indels whose aligned position lies in it.
@@ -398,10 +425,17 @@ fn scan_chunk(reader: &mut bam::IndexedReader, chunk: &Chunk, cfg: &CallerConfig
     let mut steps = vec![0i32; end - start + 1];
     let mut scan = Scan {
         depth: Vec::new(),
+        ends: vec![0; end - start],
         other: vec![[0; 4]; end - start],
         events: HashMap::new(),
         too_long: 0,
+        runs: Vec::new(),
     };
+    let long_reads = cfg.reads == ReadKind::Long;
+    if long_reads {
+        scan.runs = run_length::chunk_runs(chunk.seq, start, end);
+    }
+    let mut query_at = Vec::new();
     reader
         .fetch((chunk.tid, chunk.start as i64, chunk.end as i64))
         .with_context(|| format!("fetching {}:{}-{}", chunk.id, chunk.start, chunk.end))?;
@@ -410,6 +444,15 @@ fn scan_chunk(reader: &mut bam::IndexedReader, chunk: &Chunk, cfg: &CallerConfig
         result?;
         if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates) {
             continue;
+        }
+        if long_reads {
+            run_length::observe(
+                &mut scan.runs,
+                &record,
+                chunk.seq,
+                SPAN_FLANK,
+                &mut query_at,
+            );
         }
         let (mut ref_pos, mut query_pos) = (record.pos().max(0) as usize, 0usize);
         let mut has_indel = false;
@@ -451,8 +494,12 @@ fn scan_chunk(reader: &mut bam::IndexedReader, chunk: &Chunk, cfg: &CallerConfig
                 _ => (),
             }
         }
+        if (start..end).contains(&ref_pos) {
+            scan.ends[ref_pos - start] += 1;
+        }
         if has_indel {
             let events = &mut scan.events;
+            let first = record.pos().max(0) as usize;
             cigar_events(
                 &record,
                 chunk.seq,
@@ -461,7 +508,11 @@ fn scan_chunk(reader: &mut bam::IndexedReader, chunk: &Chunk, cfg: &CallerConfig
                 |e| {
                     if e.start >= start && e.start < end {
                         if let Some(aligned) = left_aligned(&e, chunk.seq) {
-                            *events.entry(aligned).or_insert(0) += 1;
+                            let spans = first + SPAN_FLANK <= aligned.start
+                                && aligned.span_end(chunk.seq) + SPAN_FLANK <= ref_pos;
+                            let entry = events.entry(aligned).or_insert((0, 0));
+                            entry.0 += 1;
+                            entry.1 += u32::from(spans);
                         }
                     }
                 },
@@ -594,6 +645,8 @@ const SHIFT_REACH: usize = 10;
 const SHIFT_DOMINANT_AF: f64 = 0.5;
 const SHIFT_RATIO: f64 = 5.0;
 const SHIFT_MAX_DIFFERENCES: usize = 2;
+/// Reference bases either side of two indels compared as haplotypes.
+const SHIFT_EDGE: usize = 3;
 
 fn flag_shifted(list: &mut [Candidate], seq: &[u8], depth: &[u32]) {
     let share = |c: &Candidate| {
@@ -612,16 +665,49 @@ fn flag_shifted(list: &mut [Candidate], seq: &[u8], depth: &[u32]) {
                 break;
             }
             let (c, dom) = (&list[i], &list[d]);
-            if i != d
-                && c.event.is_insertion() == dom.event.is_insertion()
+            if i == d || share(c) * SHIFT_RATIO > dominant_af {
+                continue;
+            }
+            let same_event = c.event.is_insertion() == dom.event.is_insertion()
                 && c.event.bases().len() == dom.event.bases().len()
-                && share(c) * SHIFT_RATIO <= dominant_af
-                && haplotype_differences(seq, &c.event, &dom.event) <= SHIFT_MAX_DIFFERENCES
-            {
+                && haplotype_differences(seq, &c.event, &dom.event) <= SHIFT_MAX_DIFFERENCES;
+            if same_event || nearer_dominant(seq, c, dom) {
                 list[i].shifted = true;
             }
         }
     }
+}
+
+/// Whether a candidate's haplotype is fewer edits from a dominant indel's than from the reference:
+/// another length or position of that indel (a deletion one base longer, the same insertion with a
+/// base more), not an allele of its own.
+fn nearer_dominant(seq: &[u8], c: &Candidate, dom: &Candidate) -> bool {
+    let lo = c
+        .event
+        .start
+        .min(dom.event.start)
+        .saturating_sub(SHIFT_EDGE);
+    let hi = (c.span_end.max(dom.span_end) + SHIFT_EDGE).min(seq.len());
+    let (with_c, _) = haplotype(seq, lo, hi, &[&c.event]);
+    let (with_dom, _) = haplotype(seq, lo, hi, &[&dom.event]);
+    let reference = seq[lo..hi].to_ascii_uppercase();
+    edit_distance(&with_c, &with_dom) < edit_distance(&with_c, &reference)
+}
+
+fn edit_distance(a: &[u8], b: &[u8]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let next = (diagonal + usize::from(x != y))
+                .min(row[j] + 1)
+                .min(row[j + 1] + 1);
+            diagonal = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
 }
 
 /// Bases at which the haplotypes of two indels of the same kind and length differ.
@@ -661,9 +747,11 @@ pub(crate) fn train(
     let scans = scan_all(bam_path, chunks, cfg)?;
     let contigs = chunks.iter().map(|c| c.tid as usize + 1).max().unwrap_or(0);
     let mut depth: Vec<Vec<u32>> = vec![Vec::new(); contigs];
+    let mut ends: Vec<Vec<u32>> = vec![Vec::new(); contigs];
     let mut common: Vec<Vec<(u32, u8, u8)>> = vec![Vec::new(); contigs];
-    let mut events: Vec<HashMap<Event, u32>> = vec![HashMap::new(); contigs];
+    let mut events: Vec<HashMap<Event, (u32, u32)>> = vec![HashMap::new(); contigs];
     let mut sequences: Vec<&[u8]> = vec![&[]; contigs];
+    let mut runs: Vec<Vec<Run>> = (0..contigs).map(|_| Vec::new()).collect();
     let mut summary = IndelModelSummary::default();
     let mut tested_bases = 0u64;
     let mut small_candidates = 0u64;
@@ -692,10 +780,14 @@ pub(crate) fn train(
             }
         }
         depth[tid].extend(scan.depth);
+        runs[tid].extend(scan.runs);
+        ends[tid].extend(scan.ends);
         summary.skipped_long_events += scan.too_long;
-        for (event, n) in scan.events {
+        for (event, (n, spans)) in scan.events {
             summary.aligned_events += u64::from(n);
-            *events[tid].entry(event).or_insert(0) += n;
+            let entry = events[tid].entry(event).or_insert((0, 0));
+            entry.0 += n;
+            entry.1 += spans;
         }
     }
 
@@ -713,11 +805,13 @@ pub(crate) fn train(
     let long_reads = cfg.reads == ReadKind::Long;
     let mut candidates: Vec<Vec<Candidate>> = Vec::with_capacity(contigs);
     let mut beside: Vec<Vec<(u32, u32)>> = Vec::with_capacity(contigs);
+    let run_model =
+        long_reads.then(|| RunLengthModel::fit(std::mem::take(&mut runs), cfg.min_depth));
     for tid in 0..contigs {
         let (seq, depth) = (sequences[tid], &depth[tid]);
         let mut at_site: HashMap<usize, Vec<(usize, usize, u32)>> = HashMap::new();
         let mut list = Vec::new();
-        for (event, &n) in &events[tid] {
+        for (event, &(n, n_spanning)) in &events[tid] {
             let (kind, cell) = classify(event, seq);
             let site = at_site.entry(event.start).or_default();
             match site.iter_mut().find(|(k, c, _)| (*k, *c) == (kind, cell)) {
@@ -726,18 +820,40 @@ pub(crate) fn train(
             }
             // The largest single allele decides whether the site looks variant.
             site.push((2, 0, n));
-            let site_depth = depth.get(event.start).copied().unwrap_or(0).max(1);
+            let span_end = event.span_end(seq);
+            let reads_spanning = spanning(
+                depth,
+                &ends[tid],
+                event.start.saturating_sub(SPAN_FLANK),
+                span_end + SPAN_FLANK,
+            );
             let long_fraction = match (long_reads, event.bases().len()) {
                 (false, _) => 0.0,
                 (true, 1 | 2) => LONG_MIN_FRACTION_SMALL,
                 (true, _) => LONG_MIN_FRACTION_LARGE,
             };
-            if n >= min_raw && f64::from(n) >= long_fraction * f64::from(site_depth) {
+            // The share is of the reads that span the event: beside the end of an amplicon most
+            // reads at the site stop short of it and can show neither it nor its absence.
+            if n >= min_raw
+                && f64::from(n_spanning) >= long_fraction * f64::from(reads_spanning.max(1))
+            {
+                let run = run_model
+                    .as_ref()
+                    .and_then(|m| m.evidence(tid as u32, event, seq));
                 list.push(Candidate {
-                    span_end: event.span_end(seq),
+                    span_end,
                     event: event.clone(),
                     raw: n,
-                    shifted: false,
+                    spanning: reads_spanning,
+                    raw_spanning: n_spanning,
+                    // In a run whose molecules mostly have another length, the kernel of that
+                    // length explains this one.
+                    shifted: run.is_some_and(|r| {
+                        r.dominant.1 != 0
+                            && r.dominant.0 >= SHIFT_DOMINANT_AF
+                            && r.af * SHIFT_RATIO <= r.dominant.0
+                    }),
+                    run,
                     kind,
                     cell,
                 });
@@ -883,7 +999,10 @@ pub(crate) mod tests_support {
             span_end: event.span_end(reference),
             event,
             raw: 2,
+            spanning: 2,
+            raw_spanning: 2,
             shifted: false,
+            run: None,
             kind,
             cell,
         }

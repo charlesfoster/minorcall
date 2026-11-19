@@ -33,6 +33,7 @@ pub mod reconstruct;
 mod reference;
 pub mod replicates;
 pub mod report;
+pub(crate) mod run_length;
 pub mod sensitivity;
 mod site_test;
 mod snv_caller;

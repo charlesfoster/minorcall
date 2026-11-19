@@ -4,6 +4,8 @@
 use crate::config::{OutputFormat, ReadKind};
 use anyhow::{bail, Result};
 use rust_htslib::bam::{self, Read};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 /// The reference, the BAM and its index, the output directory and the output format.
@@ -117,6 +119,9 @@ pub struct ReadDetection {
     pub indels_per_kb: f64,
     pub median_aligned_length: i64,
     pub sampled_reads: usize,
+    /// Chemistry, basecaller and aligner, as far as the header and read names say. Recorded only:
+    /// no call depends on it.
+    pub provenance: Provenance,
 }
 
 impl ReadDetection {
@@ -154,7 +159,8 @@ pub fn detect_platform(bam_path: &Path, forced: Option<Platform>) -> Result<Read
     let mut paired = false;
     let mut aligned = 0usize;
     let mut spans: Vec<(i32, i64, i64)> = Vec::new();
-    let mut alleles: std::collections::HashMap<(i32, i64, bool, u32), usize> = Default::default();
+    let mut alleles: HashMap<(i32, i64, bool, u32), usize> = Default::default();
+    let mut name_models: BTreeSet<String> = Default::default();
     let mut record = bam::Record::new();
     while spans.len() < READ_KIND_SAMPLE {
         match reader.read(&mut record) {
@@ -166,6 +172,9 @@ pub fn detect_platform(bam_path: &Path, forced: Option<Platform>) -> Result<Read
             continue;
         }
         paired |= record.is_paired();
+        if name_models.len() < MAX_NAME_MODELS {
+            name_models.extend(model_in_read_name(record.qname()));
+        }
         let start = record.pos();
         let mut position = start;
         for op in record.raw_cigar() {
@@ -204,7 +213,7 @@ pub fn detect_platform(bam_path: &Path, forced: Option<Platform>) -> Result<Read
     let spanning = |tid: i32, p: i64| {
         starts.partition_point(|&x| x <= (tid, p)) - ends.partition_point(|&x| x <= (tid, p))
     };
-    let mut at_position: std::collections::HashMap<(i32, i64, bool), usize> = Default::default();
+    let mut at_position: HashMap<(i32, i64, bool), usize> = Default::default();
     for (&(tid, p, deletion, _), &n) in &alleles {
         if 2 * n < spanning(tid, p) {
             *at_position.entry((tid, p, deletion)).or_default() += n;
@@ -217,7 +226,20 @@ pub fn detect_platform(bam_path: &Path, forced: Option<Platform>) -> Result<Read
     counts.sort_unstable_by(|a, b| b.cmp(a));
     let spread = 2 * counts.iter().take(RECURRING_POSITIONS).sum::<usize>() < errors;
     let error_rate = rate >= LONG_READ_INDELS_PER_BASE && spread;
-    let rg_platforms: std::collections::BTreeSet<String> = header
+    let header_records = |kind: &str| -> Vec<HashMap<String, String>> {
+        header
+            .get(kind)
+            .into_iter()
+            .flatten()
+            .map(|record| {
+                record
+                    .iter()
+                    .map(|(tag, value)| (tag.clone(), value.clone()))
+                    .collect()
+            })
+            .collect()
+    };
+    let rg_platforms: BTreeSet<String> = header
         .get("RG")
         .into_iter()
         .flatten()
@@ -296,7 +318,312 @@ pub fn detect_platform(bam_path: &Path, forced: Option<Platform>) -> Result<Read
         indels_per_kb: rate_per_kb,
         median_aligned_length,
         sampled_reads: spans.len(),
+        provenance: provenance(&header_records("RG"), &header_records("PG"), &name_models),
     })
+}
+
+/// One provenance field: what the evidence says and where it came from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Attribute {
+    /// The value, `unknown`, or `conflicting (A vs B)` when the sources disagree.
+    pub value: String,
+    pub source: String,
+}
+
+/// Chemistry and software behind the reads, from `@RG` (`PM`, `DS`), `@PG` and read names. It is
+/// reported and written to the audit, and changes no call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Provenance {
+    /// Pore and flow cell chemistry, such as `R9.4.1` or `R10.4.1`.
+    pub chemistry: Attribute,
+    /// Translocation speed of the pore kit (`260 bps`, `400 bps`), from the model name.
+    pub pore_speed: Attribute,
+    /// Basecaller and version (`dorado 0.7.2`).
+    pub basecaller: Attribute,
+    /// Model accuracy tier: `fast`, `hac` or `sup`.
+    pub model_accuracy: Attribute,
+    /// Basecalling model version (`v4.3.0`).
+    pub model_version: Attribute,
+    /// Aligner, version and preset (`minimap2 2.31-r1302 map-ont`).
+    pub aligner: Attribute,
+}
+
+impl Provenance {
+    /// Report lines: each field with its source in brackets, `unknown` or `conflicting (A vs B)`.
+    pub fn describe_lines(&self) -> Vec<String> {
+        let field = |name: &str, a: &Attribute| {
+            if a.value == UNKNOWN {
+                format!("{name} unknown")
+            } else {
+                format!("{name} {} [{}]", a.value, a.source)
+            }
+        };
+        vec![
+            [
+                field("chemistry", &self.chemistry),
+                field("pore speed", &self.pore_speed),
+                field("basecaller", &self.basecaller),
+            ]
+            .join("; "),
+            [
+                field("model accuracy", &self.model_accuracy),
+                field("model version", &self.model_version),
+                field("aligner", &self.aligner),
+            ]
+            .join("; "),
+        ]
+    }
+}
+
+const UNKNOWN: &str = "unknown";
+/// Distinct basecall-model strings kept from read names.
+const MAX_NAME_MODELS: usize = 16;
+
+/// Values with the sources that gave them: one value as it is, none as `unknown`, several as
+/// `conflicting (A vs B)`.
+fn resolve(found: Vec<(String, String)>) -> Attribute {
+    let mut by_value: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (value, source) in found {
+        by_value.entry(value).or_default().insert(source);
+    }
+    let join = |sources: &BTreeSet<String>| sources.iter().cloned().collect::<Vec<_>>().join(", ");
+    match by_value.len() {
+        0 => Attribute {
+            value: UNKNOWN.to_owned(),
+            source: "not in the header or read names".to_owned(),
+        },
+        1 => {
+            let (value, sources) = by_value.into_iter().next().expect("one value");
+            Attribute {
+                value,
+                source: join(&sources),
+            }
+        }
+        _ => Attribute {
+            value: format!(
+                "conflicting ({})",
+                by_value.keys().cloned().collect::<Vec<_>>().join(" vs ")
+            ),
+            source: by_value
+                .iter()
+                .map(|(value, sources)| format!("{value}: {}", join(sources)))
+                .collect::<Vec<_>>()
+                .join("; "),
+        },
+    }
+}
+
+/// What a basecalling model name says: `dna_r10.4.1_e8.2_400bps_sup@v4.3.0`, a guppy config
+/// `dna_r9.4.1_450bps_hac.cfg`, or a dorado shorthand `sup@v4.3.0` or `hac,5mCG`.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct ModelParts {
+    chemistry: Option<String>,
+    speed: Option<String>,
+    accuracy: Option<&'static str>,
+    version: Option<String>,
+}
+
+fn parse_model(text: &str) -> ModelParts {
+    let first = text.split(',').next().unwrap_or("");
+    let file = first.rsplit('/').next().unwrap_or("");
+    let (name, version) = match file.split_once('@') {
+        Some((name, rest)) => (name, rest.split('_').next()),
+        None => (file, None),
+    };
+    let numeric = |t: &str| {
+        t.starts_with(|c: char| c.is_ascii_digit())
+            && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+    };
+    let mut parts = ModelParts {
+        version: version
+            .filter(|v| {
+                v.strip_prefix('v')
+                    .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+            })
+            .map(str::to_owned),
+        ..Default::default()
+    };
+    for token in name.trim_end_matches(".cfg").split('_') {
+        let token = token.to_ascii_lowercase();
+        if parts.chemistry.is_none() {
+            if let Some(rest) = token.strip_prefix('r').filter(|r| numeric(r)) {
+                parts.chemistry = Some(format!("R{rest}"));
+            } else if token.strip_prefix("rna").is_some_and(numeric) {
+                parts.chemistry = Some(token.to_ascii_uppercase());
+            }
+        }
+        if parts.speed.is_none() {
+            if let Some(n) = token.strip_suffix("bps").filter(|n| numeric(n)) {
+                parts.speed = Some(format!("{n} bps"));
+            }
+        }
+        if parts.accuracy.is_none() {
+            parts.accuracy = ["fast", "hac", "sup"].into_iter().find(|a| *a == token);
+        }
+    }
+    parts
+}
+
+/// A model name in a command-line word: a name with a `bps` speed, or exactly `fast`, `hac` or
+/// `sup`, with an optional `@version` and `,modification` list.
+fn model_in_word(word: &str) -> Option<ModelParts> {
+    let word = if word.starts_with('-') {
+        word.split_once('=')?.1
+    } else {
+        word
+    };
+    let parts = parse_model(word);
+    let bare = word
+        .split([',', '@'])
+        .next()
+        .is_some_and(|w| ["fast", "hac", "sup"].contains(&w));
+    (parts.speed.is_some() || bare).then_some(parts)
+}
+
+/// The model named in a read name such as `...basecall_model_version_id=dna_r10.4.1_e8.2_400bps_sup@v4.2.0`.
+fn model_in_read_name(name: &[u8]) -> Option<String> {
+    if !name.contains(&b'=') {
+        return None;
+    }
+    let name = String::from_utf8_lossy(name);
+    ["basecall_model_version_id=", "model_version_id="]
+        .into_iter()
+        .find_map(|key| {
+            let value = &name[name.find(key)? + key.len()..];
+            let end = value
+                .find(|c: char| c.is_whitespace() || matches!(c, '|' | ';'))
+                .unwrap_or(value.len());
+            (end > 0).then(|| value[..end].to_owned())
+        })
+}
+
+/// The basecaller a program line names, in the form it is reported.
+fn basecaller_name(program: &HashMap<String, String>) -> Option<&'static str> {
+    const BASECALLERS: [(&str, &str); 5] = [
+        ("dorado", "dorado"),
+        ("guppy", "guppy"),
+        ("minknow", "MinKNOW"),
+        ("bonito", "bonito"),
+        ("buttery", "buttery-eel"),
+    ];
+    BASECALLERS.into_iter().find_map(|(key, name)| {
+        ["PN", "ID"]
+            .iter()
+            .any(|tag| {
+                program
+                    .get(*tag)
+                    .is_some_and(|v| v.to_ascii_lowercase().contains(key))
+            })
+            .then_some(name)
+    })
+}
+
+/// The preset a minimap2-style command line names (`-x`, `-ax`, `--preset`).
+fn aligner_preset(command: &str) -> Option<&str> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    words.iter().enumerate().find_map(|(i, w)| match *w {
+        "-x" | "-ax" | "--preset" => words.get(i + 1).copied(),
+        _ => w
+            .strip_prefix("--preset=")
+            .or_else(|| w.strip_prefix("-ax"))
+            .or_else(|| w.strip_prefix("-x")),
+    })
+}
+
+/// Chemistry, basecaller and aligner from the `@RG` and `@PG` header records and from basecall
+/// models found in read names. Each field is `unknown` without evidence and `conflicting (A vs B)`
+/// when sources differ.
+fn provenance(
+    read_groups: &[HashMap<String, String>],
+    programs: &[HashMap<String, String>],
+    read_name_models: &BTreeSet<String>,
+) -> Provenance {
+    const ALIGNERS: [&str; 10] = [
+        "minimap2",
+        "winnowmap",
+        "pbmm2",
+        "ngmlr",
+        "lra",
+        "graphmap2",
+        "bwa-mem2",
+        "bwa",
+        "bowtie2",
+        "strobealign",
+    ];
+    let mut chemistry = Vec::new();
+    let mut speed = Vec::new();
+    let mut accuracy = Vec::new();
+    let mut version = Vec::new();
+    let mut basecaller = Vec::new();
+    let mut aligner = Vec::new();
+    let mut add_model = |parts: ModelParts, source: String| {
+        for (list, value) in [
+            (&mut chemistry, parts.chemistry),
+            (&mut speed, parts.speed),
+            (&mut accuracy, parts.accuracy.map(str::to_owned)),
+            (&mut version, parts.version),
+        ] {
+            if let Some(value) = value {
+                list.push((value, source.clone()));
+            }
+        }
+    };
+    for group in read_groups {
+        // `DS:runid=ID basecall_model=NAME` as dorado and guppy write it.
+        for word in group
+            .get("DS")
+            .map_or("", String::as_str)
+            .split_whitespace()
+        {
+            if let Some(model) = word
+                .strip_prefix("basecall_model=")
+                .or_else(|| word.strip_prefix("basecall_model_version_id="))
+                .or_else(|| word.strip_prefix("model_version_id="))
+            {
+                add_model(parse_model(model), "@RG DS".to_owned());
+            }
+        }
+        if let Some(parts) = group
+            .get("PM")
+            .and_then(|pm| model_in_word(pm))
+            .filter(|p| p.speed.is_some())
+        {
+            add_model(parts, "@RG PM".to_owned());
+        }
+    }
+    for model in read_name_models {
+        add_model(parse_model(model), "read names".to_owned());
+    }
+    for program in programs {
+        let id = program.get("ID").map_or("", String::as_str);
+        let name = program.get("PN").map_or(id, String::as_str);
+        let command = program.get("CL").map_or("", String::as_str);
+        let source = format!("@PG {id}");
+        if let Some(caller) = basecaller_name(program) {
+            let number = program.get("VN").map(|v| v.split('+').next().unwrap_or(v));
+            basecaller.push((
+                number.map_or_else(|| caller.to_owned(), |n| format!("{caller} {n}")),
+                source.clone(),
+            ));
+            for parts in command.split_whitespace().filter_map(model_in_word) {
+                add_model(parts, format!("{source} CL"));
+            }
+        }
+        let lower = name.to_ascii_lowercase();
+        if ALIGNERS.contains(&lower.as_str()) {
+            let preset = aligner_preset(command).unwrap_or("(preset not stated)");
+            let number = program.get("VN").map_or(String::new(), |v| format!(" {v}"));
+            aligner.push((format!("{lower}{number} {preset}"), source));
+        }
+    }
+    Provenance {
+        chemistry: resolve(chemistry),
+        pore_speed: resolve(speed),
+        basecaller: resolve(basecaller),
+        model_accuracy: resolve(accuracy),
+        model_version: resolve(version),
+        aligner: resolve(aligner),
+    }
 }
 
 /// Insertions plus deletions per aligned base from which unpaired reads are taken as long reads.

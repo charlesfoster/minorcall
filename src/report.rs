@@ -185,6 +185,8 @@ pub struct Report<'a> {
     pub long_reads: bool,
     /// The platform taken, why, and the measured indel rate (`ReadDetection::describe`).
     pub platform: String,
+    /// Long reads: chemistry, basecaller and aligner lines (`Provenance::describe_lines`).
+    pub provenance: Vec<String>,
     /// `--platform hifi` or a PacBio BAM: run with the Nanopore models, never validated.
     pub hifi: bool,
     /// Long reads without a control: indels of one or two bases are held back (filtered).
@@ -273,6 +275,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
 
     // Preparation steps actually taken, one line each.
     let mut prepare: Vec<String> = vec![format!("{} reads: {}", style.ok(), report.platform)];
+    prepare.extend(report.provenance.iter().map(|line| format!("  {line}")));
     if let Some(c) = &s.snv_calibration {
         prepare.push(format!(
             "{} SNV error rates learned from {} sites (observed / nominal error {:.2})",
@@ -423,7 +426,8 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
                 "Indels of one or two bases recur at the same sites at 5-20% (homopolymer slippage), too often to".to_owned(),
                 "call from one sample; below 40% they are filtered SMALL_INDEL_NEEDS_CONTROL unless a --control".to_owned(),
                 "is deep enough at the site to have shown the allele at half its fraction (CTRL=absent), or the".to_owned(),
-                "reads carrying the indel are those of one haplotype, marked by a variant elsewhere on them (HLINK).".to_owned(),
+                "reads carrying the indel are those of one haplotype, marked by a variant elsewhere on them (HLINK),".to_owned(),
+                "or, in a homopolymer run, the run lengths of all reads there carry it (RLAF).".to_owned(),
             ],
         );
     }
@@ -823,6 +827,7 @@ mod tests {
             summary,
             long_reads: false,
             platform: "Illumina (short reads), from paired reads".to_owned(),
+            provenance: Vec::new(),
             hifi: false,
             small_indels_held: false,
             primers_in_reads: None,
