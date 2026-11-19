@@ -32,10 +32,12 @@ Every field `minorcall` writes, with its meaning. The INFO, FORMAT and FILTER ta
 
 | ID | Number | Type | Meaning |
 |---|---|---|---|
-| `SBP` | A | Float | Two-sided Fisher strand-bias p-value against reference molecules |
+| `SBP` | A | Float | Two-sided strand-bias p-value against the reference (SNVs) or other (indels) molecules; with `--primers`, stratified by amplicon (see below) |
 | `SAF` | A | Integer | Forward-strand alternate molecule count |
 | `SAR` | A | Integer | Reverse-strand alternate molecule count |
-| `SOR` | A | Float | GATK strand odds ratio of the alternate against the other molecules; large values mean a strong strand imbalance regardless of depth |
+| `SOR` | A | Float | GATK strand odds ratio of the alternate against the other molecules (standardised to the alternate molecules' amplicons with `--primers`); large values mean a strong strand imbalance regardless of depth |
+| `LINKX` | 1 | String | SNVs exempt from `STRAND_BIAS`/`READ_END` by linkage, as `POSBASE:a/b:c/d:p` (see below) |
+| `LINKXF` | 1 | String | The filters `LINKX` lifted, joined with ampersands |
 
 **Mean qualities of the alternate molecules**
 
@@ -47,15 +49,15 @@ Every field `minorcall` writes, with its meaning. The INFO, FORMAT and FILTER ta
 | `IEQ` | A | Float | Indels: Phred of the sample's error rate for this class of event (kind, length, and homopolymer or tandem context), fitted on other reference blocks |
 | `REALN` | A | Integer | Indels: alternate molecules whose alignment does not show the allele but whose bases fit it and not the reference |
 
-**Read-level evidence (descriptive; nothing filters on these)**
+**Read-level evidence (`READ_END` filters SNVs on the last three)**
 
 | ID | Number | Type | Meaning |
 |---|---|---|---|
 | `NFRAG` | A | Integer | Distinct fragment coordinates among the alternate molecules |
 | `FRAGP` | A | Float | Probability that as few distinct fragment coordinates arise when the same number of non-alternate molecules is drawn at random; small values mean duplicate-like support |
 | `ENDD` | A | Float | Mean distance of the alternate base from the nearer end of its read as sequenced (clipped bases included), capped at 75 |
-| `ENDB` | A | Float | The same mean distance among the non-alternate molecules |
-| `ENDP` | A | Float | One-sided probability that random non-alternate molecules lie as near the read ends as the alternate molecules do |
+| `ENDB` | A | Float | The same mean distance among the non-alternate molecules (of the alternate molecules' amplicons, with `--primers`) |
+| `ENDP` | A | Float | One-sided probability that random non-alternate molecules (of the same amplicons, with `--primers`) lie as near the read ends as the alternate molecules do |
 
 **Indels**
 
@@ -96,8 +98,8 @@ With `--genotype-min-af F` a `GT` field leads the column: `1` where the alternat
 | `LOW_ALT` | Alternate molecule count is below the configured minimum |
 | `LOW_AF` | Alternate molecule fraction is below the configured minimum allele fraction (--min-af) |
 | `ERROR_TEST` | Bonferroni-corrected sequencing-error test exceeds alpha |
-| `STRAND_BIAS` | Strand imbalance: two-sided Fisher p-value below strand alpha and, unless the strand test is fisher, SOR above sor_max. Long-read indels also: fewer than 30 alternate molecules whose forward/reverse split departs from the strand ratio of all molecules at the site (two-sided binomial p < 0.05) |
-| `READ_END` | SNVs: the alternate bases lie nearer the read ends than the other molecules' bases at the site (ENDP at most 0.001 and ENDD below half of ENDB) |
+| `STRAND_BIAS` | Strand imbalance (within amplicons, with `--primers`): `SBP` below strand alpha and, unless the strand test is fisher, `SOR` above sor_max; SNVs with `LINKX` are exempt. Long-read indels also: fewer than 30 alternate molecules whose forward/reverse split departs from the strand ratio of all molecules at the site (two-sided binomial p < 0.05) |
+| `READ_END` | SNVs: the alternate bases lie nearer the read ends than the other molecules' bases at the site, of the same amplicons with `--primers` (ENDP at most 0.001 and ENDD below half of ENDB); SNVs with `LINKX` are exempt |
 | `STAT_UNRESOLVED` | Conservative statistical bound cannot decide significance |
 | `IN_CONTROL` | With `--control`: a control sample also shows the allele and may carry it at a comparable fraction |
 | `SHIFTED_ALLELE` | Long reads: an indel within 10 bases of a dominant indel (at least 50% of the reads spanning it) whose share of the reads spanning it is at most a fifth of the dominant's (read alignments over the whole contig), and that is the same event placed a few bases apart (same kind and length, haplotypes at most 2 bases apart) or another length or position of it (its haplotype is fewer edits from the dominant's than from the reference); or a one- or two-base change of a homopolymer run whose molecules mostly have another length, with at most a fifth of that length's `RLAF` |
@@ -114,7 +116,9 @@ With `--genotype-min-af F` a `GT` field leads the column: `1` where the alternat
 - `PCORR` below `alpha` is what makes an allele pass the error test. `LPERR` is the same tail on a log scale that does not saturate, so use it to rank strong calls that all show `PERR=1e-30`.
 - The error test models **sequencing** error only. Amplification and reverse-transcription errors are not in it, which is why calls at 0.5 to 3% can PASS on amplicon data and still be noise (see the validation notes).
 - `SOR` is a strand effect size that does not grow with depth; `SBP` is a p-value that does. The `STRAND_BIAS` filter needs both to be extreme.
+- With `--primers`, both strand fields and `ENDB`/`ENDP` compare molecules within amplicons (the primer intervals the fragment starts and ends in), so a haplotype that one of two overlapping amplicons does not carry, and that is therefore seen from one side only, is not taken for an artefact. `SBP` is then Fisher's exact test when one amplicon has both reference and alternate molecules, the exact stratified test (sum of the amplicons' hypergeometric counts) with up to 200 alternate molecules, and Cochran-Mantel-Haenszel above; amplicons lacking either kind are left out, unless they hold most of the alternate molecules, when the pooled table decides. `SOR` compares the alternate split with the reference split weighted to the alternate's amplicons. For `ENDP`, each alternate molecule is matched by non-alternate molecules of its amplicon, or of the whole site where that has fewer than 20. Without primers there is one stratum: classes from the alignment itself (which end the base is nearer, whether that end is clipped) passed more errors in pure controls than true variants in mixtures, because a read's clipping follows from its own errors.
 - `NFRAG` and `FRAGP`: few distinct fragments with a small `FRAGP` look like duplicates carrying an error. In amplicon libraries many true molecules share coordinates, so low values are normal there. `ENDD` well below `ENDB` with a small `ENDP` means the alternate base sits near read ends where the other reads' bases do not; `READ_END` filters an SNV when `ENDP` is at most 0.001 and `ENDD` is below half of `ENDB`. Both p-values come from 2,000 fixed-seed random draws, so they cannot fall below 0.0005 and do not depend on thread count.
+- `LINKX` marks a short-read SNV stopped only by `STRAND_BIAS` and/or `READ_END` (listed in `LINKXF`), with at least 5 molecules and 1%, whose molecules carry another allele nearby: a haplotype's alleles travel on the same molecules, and its reads' geometry is not an artefact. Partners are confident non-reference bases within 250 bases that at least 5 of its molecules carry, with an overall share between half and twice its own. In `POSBASE:a/b:c/d:p`, `a` of the `b` alternate molecules over the partner carry it, `c` of the `d` other molecules do, and `p` is the one-sided Fisher exact p corrected for the partners examined and the genome's SNV tests. It exempts when `p` is below `alpha`, `a/b` is at least 0.5, `c/d` is at most a fifth of `a/b`, and the scarcer strand holds at least a tenth of the alternate molecules the reference split predicts there: a haplotype's geometry thins one strand, while an error of one strand, which recurs with its neighbours on the same reads, all but empties it.
 - `HRUN` and `HRUNB` mark indels beside a homopolymer run, where polymerase slippage is common (the report counts PASS indels that are one-base events of the run's own base, in a run of 3 or more, below 3%, in `summary.slippage_like_indels`): for example `bcftools view -e 'INFO/HRUN>=3 && INFO/AF<0.03'`.
 - For an indel, `DP` and `AD` come from comparing each read with the sequence the reference predicts and the sequence the allele predicts, not from where the aligner put a gap. A read counts for the allele or against it only if it reaches at least six bases past the point where the two sequences first differ; reads that stop short, or that fit both about equally (inside a long repeat, say), are in `UNDECIDED`, not in `DP`. So an indel's `DP` can be well below the depth of the SNVs beside it, and `REALN` says how many of the alternate molecules the aligner had written some other way (as mismatches, or clipped).
 - With `--control`, every allele that passes the other filters carries `CTRL` (`absent`, `present` or `unclear`), and `CDP` and `CAD`: the molecules at the site, and those with the allele, in the control that shows the most of it. `present` alleles are filtered `IN_CONTROL`. `unclear` means the control is too shallow there to say; the allele is kept, except a long-read indel of one or two bases below 40%, which stays `SMALL_INDEL_NEEDS_CONTROL` unless linkage to a haplotype passes it (`HLINK`).

@@ -795,8 +795,12 @@ fn judge(
         .filter(|m| m.shows != Shows::Allele && m.reverse)
         .count();
     let other_forward = depth - count - other_reverse;
-    let strand_p = stats::fisher_two_sided(other_forward, other_reverse, forward, reverse);
-    let sor = artifact::strand_odds_ratio(other_forward, other_reverse, forward, reverse);
+    let mut strands = artifact::StrandTable::default();
+    for m in &molecules {
+        strands.add(m.evidence.stratum, m.reverse, m.shows == Shows::Allele);
+    }
+    let strand = strands.test();
+    let (strand_p, sor) = (strand.p, strand.sor);
     // Any molecule may show the allele through an indel error of its class or
     // by being mapped here wrongly; one counted for it may also only seem to fit.
     let rate = model.rate(chunk.tid, candidate);
@@ -980,7 +984,11 @@ fn gather(
                 mapq: record.mapq(),
                 doubt: verdict.doubt,
                 realigned,
-                evidence: ReadEvidence::from_record(&record, verdict.anchor),
+                evidence: ReadEvidence::from_record(
+                    &record,
+                    verdict.anchor,
+                    ctx.primers.of_contig(chunk.id),
+                ),
             };
             let key = *key.get_or_insert_with(|| molecule_key(&mut scratch, &record));
             match locus.molecules.entry(key) {

@@ -1,17 +1,21 @@
 //! Strand effect size and read-level evidence for an alternate allele.
 //!
-//! The strand test (Fisher p-value and GATK's SOR) filters; fragment diversity
-//! (`NFRAG`/`FRAGP`) and distance from the read end (`ENDD`/`ENDB`/`ENDP`) are
-//! reported as INFO only. They describe the alternate molecules relative to the
-//! other molecules at the same site, drawing the null from the site itself with
-//! a fixed-seed Monte Carlo so output does not depend on thread count. Filters
-//! built on the last two (independent support, read position) and on per-amplicon
-//! balance were removed: on amplicon mixtures they removed true variants or
-//! almost no errors (docs/validation.md).
+//! The strand test (Fisher-type p-value and GATK's SOR) filters, and so does
+//! distance from the read end (`ENDD`/`ENDB`/`ENDP`) for SNVs; fragment
+//! diversity (`NFRAG`/`FRAGP`) is INFO only. With `--primers` both filters
+//! compare the alternate molecules with the other molecules at the same site
+//! within amplicons ([`ReadEvidence::from_record`]): the molecules of a
+//! haplotype that one of two overlapping amplicons does not carry have a
+//! geometry of their own, and that is not an artefact. The
+//! read-end null comes from the site itself with a fixed-seed Monte Carlo so
+//! output does not depend on thread count. Filters built on fragment diversity
+//! and on per-amplicon balance were removed: on amplicon mixtures they removed
+//! true variants or almost no errors (docs/validation.md).
 
+use crate::stats;
 use anyhow::{bail, Result};
 use rust_htslib::bam::record::Record;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Distance from the alignment end is capped here; farther bases are "interior".
 const END_CAP: u16 = 75;
@@ -82,12 +86,11 @@ impl ArtifactConfig {
 /// by forward/reverse table (each cell plus one), penalised when the reference
 /// is more balanced than the alternate. Independent of depth, unlike a p-value.
 pub fn strand_odds_ratio(ref_fw: usize, ref_rv: usize, alt_fw: usize, alt_rv: usize) -> f64 {
-    let (a, b, c, d) = (
-        ref_fw as f64 + 1.0,
-        ref_rv as f64 + 1.0,
-        alt_fw as f64 + 1.0,
-        alt_rv as f64 + 1.0,
-    );
+    odds_ratio_of(ref_fw as f64, ref_rv as f64, alt_fw as f64, alt_rv as f64)
+}
+
+fn odds_ratio_of(ref_fw: f64, ref_rv: f64, alt_fw: f64, alt_rv: f64) -> f64 {
+    let (a, b, c, d) = (ref_fw + 1.0, ref_rv + 1.0, alt_fw + 1.0, alt_rv + 1.0);
     let ratio = (a * d) / (b * c);
     let symmetric = ratio + 1.0 / ratio;
     let ref_ratio = a.min(b) / a.max(b);
@@ -106,11 +109,39 @@ pub struct ReadEvidence {
     /// from a divergent haplotype are clipped where they stop matching, which
     /// would put that haplotype's own variants near an "end".
     pub end_distance: u16,
+    /// Read-geometry stratum (see [`ReadEvidence::from_record`]).
+    pub stratum: u32,
+}
+
+/// An alignment that starts or ends this close outside a primer interval still
+/// counts as starting or ending in it (as in `bam_io::from_primer`).
+const PRIMER_SLACK: i64 = 5;
+
+/// The merged primer interval within [`PRIMER_SLACK`] of position `x`,
+/// counted from one, or zero for none.
+fn primer_index(primers: &[(u64, u64)], x: i64) -> u32 {
+    let i = primers.partition_point(|&(start, _)| start as i64 <= x + PRIMER_SLACK);
+    if i > 0 && x < primers[i - 1].1 as i64 + PRIMER_SLACK {
+        i as u32
+    } else {
+        0
+    }
 }
 
 impl ReadEvidence {
-    /// Evidence from the base at query position `qpos` of `rec`.
-    pub fn from_record(rec: &Record, qpos: usize) -> Self {
+    /// Evidence from the base at query position `qpos` of `rec`. `primers` are
+    /// the contig's merged primer intervals, empty without `--primers`.
+    ///
+    /// The stratum is the amplicon: the primer intervals the fragment starts
+    /// and ends in. Tiled amplicons overlap, and a haplotype that one of them
+    /// does not carry is seen only by the reads of the other, which may cover
+    /// the overlap from one side. Without primers every read is in one stratum.
+    /// Classes from the alignment itself (which aligned end the base is nearer,
+    /// and whether that end is clipped) were tried and dropped: clipping and
+    /// alignment extent follow from the read's own errors, so stratifying on
+    /// them explained strand errors away and passed more calls in pure
+    /// controls than true variants in mixtures.
+    pub fn from_record(rec: &Record, qpos: usize, primers: &[(u64, u64)]) -> Self {
         let start = rec.pos();
         let mut ref_pos = start;
         // Hard-clipped bases are not in the record but were part of the read.
@@ -143,8 +174,124 @@ impl ReadEvidence {
         } else {
             (start, ref_pos)
         };
-        Self { frag, end_distance }
+        let stratum = if primers.is_empty() {
+            0
+        } else {
+            let n = primers.len() as u32 + 1;
+            primer_index(primers, frag.0) * n + primer_index(primers, frag.1 - 1)
+        };
+        Self {
+            frag,
+            end_distance,
+            stratum,
+        }
     }
+}
+
+/// Forward and reverse counts of the other molecules and of the alternate
+/// ones, by read-geometry stratum.
+#[derive(Default)]
+pub(crate) struct StrandTable(Vec<(u32, [usize; 4])>);
+
+/// At most this many alternate molecules in informative strata get the exact
+/// stratified test; more get the Cochran-Mantel-Haenszel approximation.
+const EXACT_MAX_ALT: usize = 200;
+
+impl StrandTable {
+    pub(crate) fn add(&mut self, stratum: u32, reverse: bool, alternate: bool) {
+        let cell = usize::from(alternate) * 2 + usize::from(reverse);
+        match self.0.iter_mut().find(|(s, _)| *s == stratum) {
+            Some((_, t)) => t[cell] += 1,
+            None => {
+                let mut t = [0usize; 4];
+                t[cell] = 1;
+                self.0.push((stratum, t));
+            }
+        }
+    }
+
+    /// The stratified strand test: the two-sided p-value of the alternate
+    /// molecules' forward count given each stratum's margins (Fisher's exact
+    /// test with one stratum, its exact stratified form with up to
+    /// [`EXACT_MAX_ALT`] alternate molecules, Cochran-Mantel-Haenszel with
+    /// more), and the strand odds ratio of the alternate against the other
+    /// molecules standardised to the alternate's mix of strata. Strata without
+    /// both kinds of molecule say nothing and are left out, so an imbalance
+    /// the other molecules share within a stratum is not bias.
+    pub(crate) fn test(&self) -> StrandResult {
+        let informative: Vec<[usize; 4]> = self
+            .0
+            .iter()
+            .map(|(_, t)| *t)
+            .filter(|t| t[0] + t[1] > 0 && t[2] + t[3] > 0)
+            .collect();
+        let alt: usize = informative.iter().map(|t| t[2] + t[3]).sum();
+        let all_alt: usize = self.0.iter().map(|(_, t)| t[2] + t[3]).sum();
+        if self.0.len() > 1 && 2 * alt < all_alt {
+            // Most alternate molecules have a geometry no other molecule shares
+            // (reads that start or end at no primer, say): no stratum explains
+            // them, so the pooled table decides.
+            let mut pooled = [0usize; 4];
+            for (_, t) in &self.0 {
+                (0..4).for_each(|i| pooled[i] += t[i]);
+            }
+            return StrandTable(vec![(0, pooled)]).test();
+        }
+        if informative.is_empty() {
+            let (fw, rv) = self
+                .0
+                .iter()
+                .fold((0, 0), |(f, r), (_, t)| (f + t[2], r + t[3]));
+            return StrandResult {
+                p: 1.0,
+                sor: strand_odds_ratio(0, 0, fw, rv),
+                balance: 1.0,
+            };
+        }
+        let other: usize = informative.iter().map(|t| t[0] + t[1]).sum();
+        let (alt_fw, alt_rv) = informative
+            .iter()
+            .fold((0, 0), |(f, r), t| (f + t[2], r + t[3]));
+        // The other molecules' forward share in each stratum, weighted by the
+        // alternate molecules there: the split the alternate should show.
+        let expected_fw: f64 = informative
+            .iter()
+            .map(|t| (t[2] + t[3]) as f64 / alt as f64 * t[0] as f64 / (t[0] + t[1]) as f64)
+            .sum();
+        let sor = odds_ratio_of(
+            other as f64 * expected_fw,
+            other as f64 * (1.0 - expected_fw),
+            alt_fw as f64,
+            alt_rv as f64,
+        );
+        let p = if let [t] = informative.as_slice() {
+            stats::fisher_two_sided(t[0], t[1], t[2], t[3])
+        } else if alt <= EXACT_MAX_ALT {
+            stats::stratified_exact(&informative)
+        } else {
+            stats::mantel_haenszel(&informative)
+        };
+        // The scarcer strand's alternate molecules over the number expected there.
+        let expected = |share: f64| alt as f64 * share;
+        let balance = (alt_fw as f64 / expected(expected_fw))
+            .min(alt_rv as f64 / expected(1.0 - expected_fw))
+            .clamp(0.0, 1.0);
+        StrandResult {
+            p,
+            sor,
+            balance: if balance.is_nan() { 1.0 } else { balance },
+        }
+    }
+}
+
+/// The stratified strand test of one allele.
+pub(crate) struct StrandResult {
+    pub(crate) p: f64,
+    pub(crate) sor: f64,
+    /// Alternate molecules on the scarcer strand over the number the other
+    /// molecules' split predicts there (at most 1): near zero when the allele
+    /// is on one strand only.
+    pub(crate) balance: f64,
 }
 
 /// Everything computed about one alternate allele.
@@ -234,20 +381,32 @@ fn fragment_diversity_p(
 }
 
 /// One-sided probability that alternate molecules lie as near the read ends as
-/// observed, drawn from the pool.
+/// observed, drawn from the pool. Each alternate molecule is matched by pool
+/// molecules of its own read-geometry stratum, or of the whole pool where that
+/// stratum has fewer than [`MIN_POOL`]; the pool mean is that of the matches.
 fn position_p(alt: &[&ReadEvidence], pool: &[&ReadEvidence], rng: &mut Rng) -> (f64, f64, f64) {
     let total: u64 = alt.iter().map(|e| e.end_distance as u64).sum();
     let mean = total as f64 / alt.len() as f64;
     if pool.len() < MIN_POOL {
         return (mean, mean, 1.0);
     }
-    let distances: Vec<u16> = pool.iter().map(|e| e.end_distance).collect();
-    let pool_mean = distances.iter().map(|&d| d as f64).sum::<f64>() / distances.len() as f64;
+    let all: Vec<u16> = pool.iter().map(|e| e.end_distance).collect();
+    let mut strata: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
+    for e in pool {
+        strata.entry(e.stratum).or_default().push(e.end_distance);
+    }
+    let groups: Vec<&[u16]> = alt
+        .iter()
+        .map(|e| match strata.get(&e.stratum) {
+            Some(g) if g.len() >= MIN_POOL => g.as_slice(),
+            _ => all.as_slice(),
+        })
+        .collect();
+    let average = |g: &[u16]| g.iter().map(|&d| d as f64).sum::<f64>() / g.len() as f64;
+    let pool_mean = groups.iter().map(|g| average(g)).sum::<f64>() / groups.len() as f64;
     let mut hits = 0;
     for _ in 0..DRAWS {
-        let sum: u64 = (0..alt.len())
-            .map(|_| distances[rng.below(distances.len())] as u64)
-            .sum();
+        let sum: u64 = groups.iter().map(|g| g[rng.below(g.len())] as u64).sum();
         hits += (sum <= total) as usize;
     }
     (mean, pool_mean, (1 + hits) as f64 / (DRAWS + 1) as f64)
@@ -311,12 +470,12 @@ impl Assessment {
 }
 
 pub const INFO_HEADER: &[(&str, &str, &str, &str)] = &[
-    ("SOR", "A", "Float", "GATK strand odds ratio of the alternate against the other molecules; large values mean a strong strand imbalance regardless of depth"),
+    ("SOR", "A", "Float", "GATK strand odds ratio of the alternate against the other molecules, standardised to the alternate molecules' amplicons with --primers; large values mean a strong strand imbalance regardless of depth"),
     ("NFRAG", "A", "Integer", "Distinct fragment coordinates among the alternate molecules"),
     ("FRAGP", "A", "Float", "Probability that as few distinct fragment coordinates arise when the same number of non-alternate molecules is drawn at random; small values mean duplicate-like support"),
     ("ENDD", "A", "Float", "Mean distance of the alternate base from the nearer end of its read as sequenced (clipped bases included), capped at 75"),
-    ("ENDB", "A", "Float", "The same mean distance among the non-alternate molecules"),
-    ("ENDP", "A", "Float", "One-sided probability that random non-alternate molecules lie as near the read ends as the alternate molecules do"),
+    ("ENDB", "A", "Float", "The same mean distance among the non-alternate molecules (of the alternate molecules' amplicons, with --primers)"),
+    ("ENDP", "A", "Float", "One-sided probability that random non-alternate molecules (of the same amplicons, with --primers) lie as near the read ends as the alternate molecules do"),
 ];
 
 #[cfg(test)]
@@ -327,6 +486,7 @@ mod tests {
         ReadEvidence {
             frag: (start, end),
             end_distance,
+            stratum: 0,
         }
     }
 

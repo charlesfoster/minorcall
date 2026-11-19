@@ -188,6 +188,88 @@ pub fn fisher_two_sided(ref_fw: usize, ref_rv: usize, alt_fw: usize, alt_rv: usi
     sum.min(1.0)
 }
 
+/// Exact stratified form of [`fisher_two_sided`] for tables `[ref_fw, ref_rv,
+/// alt_fw, alt_rv]`: with every stratum's margins fixed, the total alternate
+/// forward count is a sum of independent hypergeometric counts; the p-value is
+/// the probability of every total no more likely than the observed one.
+pub fn stratified_exact(tables: &[[usize; 4]]) -> f64 {
+    let n_max = tables.iter().map(|t| t.iter().sum()).max().unwrap_or(0);
+    let mut lf = vec![0.0; n_max + 1];
+    for i in 2..=n_max {
+        lf[i] = lf[i - 1] + (i as f64).ln();
+    }
+    let choose = |a: usize, b: usize| lf[a] - lf[b] - lf[a - b];
+    let (mut dist, mut offset, mut observed) = (vec![1.0f64], 0usize, 0usize);
+    for t in tables {
+        let n: usize = t.iter().sum();
+        let fw = t[0] + t[2];
+        let alt = t[2] + t[3];
+        let (lo, hi) = (alt.saturating_sub(n - fw), alt.min(fw));
+        let logs: Vec<f64> = (lo..=hi)
+            .map(|x| choose(fw, x) + choose(n - fw, alt - x) - choose(n, alt))
+            .collect();
+        let top = logs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let pmf: Vec<f64> = logs.iter().map(|l| (l - top).exp()).collect();
+        let total: f64 = pmf.iter().sum();
+        let mut next = vec![0.0; dist.len() + pmf.len() - 1];
+        for (i, &a) in dist.iter().enumerate() {
+            for (j, &b) in pmf.iter().enumerate() {
+                next[i + j] += a * b / total;
+            }
+        }
+        dist = next;
+        offset += lo;
+        observed += t[2];
+    }
+    let at = dist[observed - offset];
+    dist.iter()
+        .filter(|&&q| q <= at * (1.0 + 1e-7))
+        .sum::<f64>()
+        .clamp(1e-300, 1.0)
+}
+
+/// Two-sided Cochran-Mantel-Haenszel test (with continuity correction) of the
+/// alternate forward count over strata `[ref_fw, ref_rv, alt_fw, alt_rv]`.
+pub fn mantel_haenszel(tables: &[[usize; 4]]) -> f64 {
+    let (mut observed, mut expected, mut variance) = (0.0, 0.0, 0.0);
+    for t in tables {
+        let n = t.iter().sum::<usize>() as f64;
+        let fw = (t[0] + t[2]) as f64;
+        let alt = (t[2] + t[3]) as f64;
+        observed += t[2] as f64;
+        expected += alt * fw / n;
+        if n > 1.0 {
+            variance += alt * (n - alt) * fw * (n - fw) / (n * n * (n - 1.0));
+        }
+    }
+    if variance <= 0.0 {
+        return 1.0;
+    }
+    let deviation = ((observed - expected).abs() - 0.5).max(0.0);
+    erfc(deviation / (2.0 * variance).sqrt()).clamp(1e-300, 1.0)
+}
+
+/// Complementary error function (Numerical Recipes' Chebyshev fit, relative
+/// error below 1.2e-7 everywhere).
+pub(crate) fn erfc(x: f64) -> f64 {
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let poly = -1.265_512_23
+        + t * (1.000_023_68
+            + t * (0.374_091_96
+                + t * (0.096_784_18
+                    + t * (-0.186_288_06
+                        + t * (0.278_868_07
+                            + t * (-1.135_203_98
+                                + t * (1.488_515_87 + t * (-0.822_152_23 + t * 0.170_872_77))))))));
+    let r = t * (-z * z + poly).exp();
+    if x >= 0.0 {
+        r
+    } else {
+        2.0 - r
+    }
+}
+
 /// Two-sided exact binomial test of `k` successes in `n` trials with success probability `p`:
 /// the probability of every outcome no more likely than `k`.
 pub fn binomial_two_sided(k: usize, n: usize, p: f64) -> f64 {
@@ -365,5 +447,24 @@ mod tests {
     fn strand_test_is_symmetric() {
         assert!((fisher_two_sided(10, 10, 5, 5) - 1.0).abs() < 1e-12);
         assert!(fisher_two_sided(20, 20, 20, 0) < 0.001);
+    }
+    #[test]
+    fn stratified_strand_tests_ignore_imbalance_shared_within_strata() {
+        let one = [[30, 40, 2, 12]];
+        assert!((stratified_exact(&one) - fisher_two_sided(30, 40, 2, 12)).abs() < 1e-9);
+        // Each stratum one-sided, the reference too: pooled, the alternate looks biased.
+        let strata = [[300, 10, 1, 0], [300, 290, 3, 3], [10, 300, 0, 15]];
+        assert!(fisher_two_sided(610, 600, 4, 18) < 0.01);
+        assert!(stratified_exact(&strata) > 0.5);
+        let big = [
+            [3000, 100, 10, 0],
+            [3000, 2900, 300, 300],
+            [100, 3000, 0, 150],
+        ];
+        assert!(fisher_two_sided(6100, 6000, 310, 450) < 1e-5);
+        assert!(mantel_haenszel(&big) > 0.3);
+        let biased = [[3000, 2900, 50, 500], [300, 290, 5, 50]];
+        assert!(mantel_haenszel(&biased) < 1e-20);
+        assert!((erfc(0.0) - 1.0).abs() < 1e-7 && (erfc(1.0) - 0.157_299_2).abs() < 1e-6);
     }
 }

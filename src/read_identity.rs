@@ -224,6 +224,7 @@ mod tests {
             evidence: ReadEvidence {
                 frag: (0, 0),
                 end_distance: 0,
+                stratum: 0,
             },
         }
     }

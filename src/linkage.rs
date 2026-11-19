@@ -1,6 +1,8 @@
-//! Haplotype linkage rescue for indels the error test rejected.
+//! Haplotype linkage: rescue for indels the error test rejected, and exemption from the
+//! read-geometry filters for SNVs.
 
 use crate::bam_io;
+use crate::chunk::ChunkContext;
 use crate::config::CallerConfig;
 use crate::indel::{cigar_events, left_aligned, Event};
 use crate::indel_caller::{Shows, INDEL_WIDENING_MAX_AF};
@@ -9,6 +11,7 @@ use crate::indel_model::IndelModel;
 use crate::read_identity::{molecule_key, KeyMap};
 use crate::stats;
 use anyhow::Result;
+use rust_htslib::bam::pileup::Pileup;
 use rust_htslib::bam::record::Cigar;
 use rust_htslib::{bam, bam::Read};
 use std::collections::HashMap;
@@ -195,6 +198,230 @@ pub(crate) fn linkage_evidence(
         t[2],
         t[2] + t[3]
     )))
+}
+
+/// Alternate molecules an SNV needs before its geometry filters are tested for an exemption.
+const EXEMPT_MIN_COUNT: usize = 5;
+/// Molecules with the partner allele, and molecules over the partner on each side, needed.
+const EXEMPT_MIN_READS: usize = 5;
+/// Share of the SNV's molecules over a partner that must carry the partner allele.
+const EXEMPT_MIN_CARRIED: f64 = 0.5;
+/// Share of the other molecules over a partner that may carry it, as a fraction of the carried share.
+const EXEMPT_MAX_OUTSIDE: f64 = 0.2;
+
+/// The scarcer strand must hold at least this share of the alternate molecules the other
+/// molecules' split predicts there. A haplotype's geometry thins one strand; an error of one
+/// strand, which recurs on the same damaged reads with its neighbours, all but empties it.
+const EXEMPT_MIN_BALANCE: f64 = 0.1;
+
+/// A short-read SNV that only the read-geometry filters (`STRAND_BIAS`, `READ_END`) stop, with
+/// enough molecules and allele fraction for linkage to say something, seen on both strands.
+/// Long reads span divergent stretches instead of being clipped there, and their systematic
+/// errors come as strand-specific pairs of neighbouring bases on the same reads, so linkage
+/// there exempted only errors (Nanopore quick set: five more pure-control calls, no truth).
+pub(crate) fn exemption_eligible(
+    cfg: &CallerConfig,
+    filters: &[&str],
+    count: usize,
+    depth: usize,
+    strand_balance: f64,
+) -> bool {
+    cfg.reads == crate::config::ReadKind::Short
+        && strand_balance >= EXEMPT_MIN_BALANCE
+        && !filters.is_empty()
+        && filters
+            .iter()
+            .all(|f| matches!(*f, "STRAND_BIAS" | "READ_END"))
+        && count >= EXEMPT_MIN_COUNT
+        && count as f64 >= LINKAGE_MIN_AF * depth as f64
+}
+
+/// The partner that exempts an SNV from the read-geometry filters.
+pub(crate) struct SiteLink {
+    /// Zero-based position and base of the partner allele.
+    partner: (i64, u8),
+    /// The SNV's molecules that carry the partner, and those over it.
+    with: (usize, usize),
+    /// The same among the other molecules.
+    without: (usize, usize),
+    corrected: f64,
+}
+
+impl SiteLink {
+    pub(crate) fn info(&self) -> String {
+        format!(
+            "{}{}:{}/{}:{}/{}:{:.2e}",
+            self.partner.0 + 1,
+            self.partner.1 as char,
+            self.with.0,
+            self.with.1,
+            self.without.0,
+            self.without.1,
+            self.corrected
+        )
+    }
+}
+
+/// What one molecule shows over the window around an SNV.
+#[derive(Default)]
+struct WindowMolecule {
+    /// Shows the SNV's allele; `None` when its reads disagree at the site.
+    alternate: Option<bool>,
+    /// Aligned blocks, zero-based half-open.
+    blocks: Vec<(i64, i64)>,
+    /// Confident non-reference bases.
+    differences: Vec<(i64, u8)>,
+}
+
+impl WindowMolecule {
+    fn covers(&self, p: i64) -> bool {
+        self.blocks.iter().any(|&(s, e)| s <= p && p < e)
+    }
+}
+
+/// Haplotype linkage for an SNV held by the read-geometry filters. A minor haplotype's reads
+/// differ from the others in how they align: clipped where they stop matching in a divergent
+/// stretch, or from only one of two overlapping amplicons. That can make its alleles look
+/// strand- or read-end-biased; but its alleles travel together on the same molecules, and an
+/// artefact's do not. Partners are the confident non-reference bases within
+/// [`LINKAGE_WINDOW`] that at least [`EXEMPT_MIN_READS`] of the SNV's molecules carry, with an
+/// overall share between half and twice the SNV's; each is tested by a one-sided Fisher exact
+/// test of the SNV's molecules against the others for carrying it, corrected for the partners
+/// examined and the SNV tests in the genome. The best passes when its corrected p is below
+/// `alpha`, at least half of the SNV's molecules over it carry it, and the others carry it at
+/// most a fifth as often: two artefacts that merely share damaged reads, or a strand, do not
+/// travel together that closely.
+pub(crate) fn snv_linkage(
+    pileup: &Pileup,
+    ctx: &ChunkContext,
+    pos: u64,
+    alt: u8,
+) -> Option<SiteLink> {
+    let (cfg, chunk) = (ctx.cfg, ctx.chunk);
+    let seq = chunk.seq;
+    let site = pos as i64;
+    let (lo, hi) = (site - LINKAGE_WINDOW, site + LINKAGE_WINDOW + 1);
+    let primer = ctx.primers.interval(chunk.id, pos);
+    let mut molecules: KeyMap<WindowMolecule> = KeyMap::default();
+    let mut scratch = Vec::new();
+    for aln in pileup.alignments() {
+        let Some(qpos) = aln.qpos() else {
+            continue;
+        };
+        let rec = aln.record();
+        if bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates)
+            || primer.is_some_and(|p| bam_io::from_primer(&rec, p))
+        {
+            continue;
+        }
+        let (read_seq, qualities) = (rec.seq(), rec.qual());
+        if qpos >= qualities.len() || qualities[qpos] < cfg.min_baseq {
+            continue;
+        }
+        let shows = read_seq[qpos].to_ascii_uppercase() == alt;
+        let m = molecules
+            .entry(molecule_key(&mut scratch, &rec))
+            .or_default();
+        m.alternate = match m.alternate {
+            Some(x) if x != shows => None,
+            None if !m.blocks.is_empty() => None,
+            _ => Some(shows),
+        };
+        let (mut ref_pos, mut query_pos) = (rec.pos(), 0usize);
+        for op in rec.cigar().iter() {
+            match *op {
+                Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
+                    let n = i64::from(n);
+                    let (s, e) = (ref_pos.max(lo), (ref_pos + n).min(hi));
+                    if s < e {
+                        m.blocks.push((s, e));
+                    }
+                    for p in s..e {
+                        let q = query_pos + (p - ref_pos) as usize;
+                        if q >= qualities.len() || q >= read_seq.len() {
+                            break;
+                        }
+                        let b = read_seq[q].to_ascii_uppercase();
+                        if p != site
+                            && qualities[q] >= cfg.min_baseq
+                            && matches!(b, b'A' | b'C' | b'G' | b'T')
+                            && b != seq[p as usize].to_ascii_uppercase()
+                        {
+                            m.differences.push((p, b));
+                        }
+                    }
+                    ref_pos += n;
+                    query_pos += n as usize;
+                }
+                Cigar::Del(n) | Cigar::RefSkip(n) => ref_pos += i64::from(n),
+                Cigar::Ins(n) | Cigar::SoftClip(n) => query_pos += n as usize,
+                Cigar::HardClip(_) | Cigar::Pad(_) => {}
+            }
+        }
+    }
+    let (mut carriers, mut others): (Vec<WindowMolecule>, Vec<WindowMolecule>) = molecules
+        .into_values()
+        .filter(|m| m.alternate.is_some())
+        .partition(|m| m.alternate == Some(true));
+    for m in carriers.iter_mut().chain(others.iter_mut()) {
+        m.differences.sort_unstable();
+        m.differences.dedup();
+    }
+    let af = carriers.len() as f64 / (carriers.len() + others.len()).max(1) as f64;
+    let mut candidates: HashMap<(i64, u8), usize> = HashMap::new();
+    for m in &carriers {
+        for &d in &m.differences {
+            *candidates.entry(d).or_default() += 1;
+        }
+    }
+    let mut candidates: Vec<(i64, u8)> = candidates
+        .into_iter()
+        .filter(|&(_, n)| n >= EXEMPT_MIN_READS)
+        .map(|(d, _)| d)
+        .collect();
+    candidates.sort_unstable();
+    let tally = |group: &[WindowMolecule], d: (i64, u8)| {
+        group.iter().fold((0, 0), |(with, over), m| {
+            if m.covers(d.0) {
+                (
+                    with + usize::from(m.differences.binary_search(&d).is_ok()),
+                    over + 1,
+                )
+            } else {
+                (with, over)
+            }
+        })
+    };
+    let mut examined = 0u64;
+    let mut best: Option<SiteLink> = None;
+    for d in candidates {
+        let (with, without) = (tally(&carriers, d), tally(&others, d));
+        if with.1 < EXEMPT_MIN_READS || without.1 < EXEMPT_MIN_READS {
+            continue;
+        }
+        let share = (with.0 + without.0) as f64 / (with.1 + without.1) as f64;
+        if share < 0.5 * af || share > (2.0 * af).min(0.95) {
+            continue;
+        }
+        examined += 1;
+        let carried = with.0 as f64 / with.1 as f64;
+        let outside = without.0 as f64 / without.1 as f64;
+        if carried < EXEMPT_MIN_CARRIED || outside > EXEMPT_MAX_OUTSIDE * carried {
+            continue;
+        }
+        let p = fisher((with.0, with.1), (without.0, without.1));
+        if best.as_ref().is_none_or(|b| p < b.corrected) {
+            best = Some(SiteLink {
+                partner: d,
+                with,
+                without,
+                corrected: p,
+            });
+        }
+    }
+    let mut best = best?;
+    best.corrected = (best.corrected * examined as f64 * ctx.ntests as f64).min(1.0);
+    (best.corrected <= cfg.alpha).then_some(best)
 }
 
 /// Long reads: a partner allele needs this many reads, and so do the other reads at its position.

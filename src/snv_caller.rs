@@ -5,6 +5,7 @@ use crate::bam_io;
 use crate::chunk::ChunkContext;
 use crate::config::ReadKind;
 use crate::error_model::{ErrorModel, SiteContext};
+use crate::linkage;
 use crate::read_identity::{molecule_key, read_key, KeyMap, SiteMolecules};
 use crate::reference::{base_index, is_acgt};
 use crate::sensitivity;
@@ -12,7 +13,7 @@ use crate::site_test::{
     self, artifact_info, candidate_test, filter_fields, lperr_from_ln, statistical_filters,
     tally_artifact_filters,
 };
-use crate::stats::{self, phred_error};
+use crate::stats::phred_error;
 use crate::summary::CallSummary;
 use anyhow::{bail, Result};
 use rust_htslib::bam::pileup::Pileup;
@@ -313,8 +314,6 @@ struct SiteCounts<'a> {
     ref_base: u8,
     depth: usize,
     ref_count: usize,
-    ref_fw: usize,
-    ref_rv: usize,
     site: &'a SiteContext,
 }
 
@@ -348,18 +347,12 @@ impl SnvCaller {
         *summary.depth_counts.entry(depth as u32).or_default() += 1;
         let site = model.site(chunk.seq, chunk.tid, pos);
         let ref_count = observations.iter().filter(|o| o.base == ref_base).count();
-        let ref_fw = observations
-            .iter()
-            .filter(|o| o.base == ref_base && !o.reverse)
-            .count();
         let counts = SiteCounts {
             id: chunk.id,
             pos,
             ref_base,
             depth,
             ref_count,
-            ref_fw,
-            ref_rv: ref_count - ref_fw,
             site: &site,
         };
         if depth >= ctx.cfg.min_depth && pos.is_multiple_of(sensitivity::LIMIT_SAMPLE_STRIDE) {
@@ -372,7 +365,7 @@ impl SnvCaller {
             .into_iter()
             .filter(|&a| a != ref_base)
         {
-            if let Some(line) = self.call_allele(ctx, model, &counts, alt, summary) {
+            if let Some(line) = self.call_allele(pileup, ctx, model, &counts, alt, summary) {
                 records.push(line);
             }
         }
@@ -428,6 +421,7 @@ impl SnvCaller {
         let pos = pileup.pos() as u64;
         self.sites.begin();
         self.spanning_del.clear();
+        let primers = ctx.primers.of_contig(id);
         let primer = ctx.primers.interval(id, pos);
         let from_primer = |rec: &Record| primer.is_some_and(|p| bam_io::from_primer(rec, p));
         for aln in pileup.alignments() {
@@ -515,7 +509,7 @@ impl SnvCaller {
                     })
                     .min(u16::MAX as usize) as u16,
                     second: rec.is_last_in_template(),
-                    evidence: artifact::ReadEvidence::from_record(&rec, qpos),
+                    evidence: artifact::ReadEvidence::from_record(&rec, qpos, primers),
                 },
                 &mut summary.discordant_overlaps,
             );
@@ -528,6 +522,7 @@ impl SnvCaller {
     /// filtered and filtered records are not wanted.
     fn call_allele(
         &mut self,
+        pileup: &Pileup,
         ctx: &ChunkContext,
         model: &ErrorModel,
         s: &SiteCounts,
@@ -558,8 +553,15 @@ impl SnvCaller {
         let (p, ln_p) = model.widen_scored(p, ln_p, count, total, site_scaled);
         let lperr = lperr_from_ln(ln_p, p);
         let corrected = (p * ctx.ntests as f64).min(1.0);
-        let strand_p = stats::fisher_two_sided(s.ref_fw, s.ref_rv, forward, reverse);
-        let sor = artifact::strand_odds_ratio(s.ref_fw, s.ref_rv, forward, reverse);
+        let mut strands = artifact::StrandTable::default();
+        for o in observations
+            .iter()
+            .filter(|o| o.base == alt || o.base == ref_base)
+        {
+            strands.add(o.evidence.stratum, o.reverse, o.base == alt);
+        }
+        let strand = strands.test();
+        let (strand_p, sor) = (strand.p, strand.sor);
         let mut filters = statistical_filters(cfg, depth, count, method, corrected, strand_p, sor);
         let mut read_end = false;
         let artifact_info = artifact_info(summary, sor, &filters, || {
@@ -579,6 +581,15 @@ impl SnvCaller {
         });
         if read_end {
             filters.push("READ_END");
+        }
+        // A haplotype's own read geometry is not an artefact: an allele whose
+        // molecules carry another minor allele nearby is exempt.
+        let mut exemption = String::new();
+        if linkage::exemption_eligible(cfg, &filters, count, depth, strand.balance) {
+            if let Some(link) = linkage::snv_linkage(pileup, ctx, pos, alt) {
+                exemption = format!(";LINKX={};LINKXF={}", link.info(), filters.join("&"));
+                filters.clear();
+            }
         }
         summary
             .af_bands
@@ -601,7 +612,7 @@ impl SnvCaller {
             String::new()
         };
         let info = format!(
-            "DP={depth};AD={ref_count},{count};OD={other_depth};AF={allele_fraction};PERR={p:.8e};PCORR={corrected:.8e};LPERR={lperr:.4};PMETHOD={method};SBP={strand_p:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};{artifact_info}{span_info};AS_FILTER={as_filter}",
+            "DP={depth};AD={ref_count},{count};OD={other_depth};AF={allele_fraction};PERR={p:.8e};PCORR={corrected:.8e};LPERR={lperr:.4};PMETHOD={method};SBP={strand_p:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};{artifact_info}{span_info}{exemption};AS_FILTER={as_filter}",
             sum_bq / count as f64,
             sum_mq / count as f64,
             sum_aq / count as f64,

@@ -60,7 +60,7 @@ const INFOS: &[(&str, &str, &str, &str)] = &[
         "SBP",
         "A",
         "Float",
-        "Two-sided Fisher strand-bias p-value against reference molecules",
+        "Two-sided strand-bias p-value against the reference (SNVs) or other (indels) molecules: Fisher exact, or with --primers stratified by amplicon (exact with up to 200 alternate molecules, Cochran-Mantel-Haenszel above)",
     ),
     (
         "SAF",
@@ -91,6 +91,8 @@ const INFOS: &[(&str, &str, &str, &str)] = &[
     ("REALN", "A", "Integer", "Indels: alternate molecules whose alignment does not show the allele but whose bases fit it and not the reference"),
     ("UNDECIDED", "1", "Integer", "Indels: molecules at the site left out of DP because they fit the allele and its absence about equally or their mates disagree"),
     ("LINK", "1", "String", "Linkage rescue: nearby SNV position, indel reads with its alternate allele / indel reads, other reads with it / other reads, corrected p"),
+    ("LINKX", "1", "String", "Short-read SNVs: exempt from the read-geometry filters in LINKXF by linkage to a nearby allele on the same molecules: partner position and base, alternate molecules carrying it / alternate molecules over it, other molecules carrying it / other molecules over it, corrected p"),
+    ("LINKXF", "1", "String", "SNVs: the filters LINKX lifted (STRAND_BIAS, READ_END), joined with ampersands"),
     ("VARIANT_TYPE", "1", "String", "Indel type INS or DEL"),
     ("HRUN", "1", "Integer", "Indels: length of the reference homopolymer run that starts at the first base after the VCF anchor, to filter slippage-prone events (for example INFO/HRUN>=3)"),
     ("HRUNB", "1", "String", "Indels: the base of that run; an insertion or deletion made of this base extends or shortens the run"),
@@ -142,11 +144,11 @@ const FILTERS: &[(&str, &str)] = &[
     ),
     (
         "STRAND_BIAS",
-        "Strand imbalance: two-sided Fisher p-value below strand alpha and, unless the strand test is fisher, SOR above sor_max",
+        "Strand imbalance (within amplicons, with --primers): SBP below strand alpha and, unless the strand test is fisher, SOR above sor_max; SNVs linked to a nearby allele are exempt (LINKX)",
     ),
     (
         "READ_END",
-        "SNVs: the alternate bases lie nearer the read ends than the other molecules' bases at the site (ENDP at most 0.001 and ENDD below half of ENDB)",
+        "SNVs: the alternate bases lie nearer the read ends than the other molecules' bases at the site, of the same amplicons with --primers (ENDP at most 0.001 and ENDD below half of ENDB); SNVs linked to a nearby allele are exempt (LINKX)",
     ),
     (
         "STAT_UNRESOLVED",
