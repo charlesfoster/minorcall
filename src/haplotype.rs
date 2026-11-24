@@ -214,7 +214,12 @@ pub(crate) fn load_sites(
                 && sites[i].kind == Kind::Snv
                 && sites[j].kind == Kind::Snv
                 && sites[i].pos0 == sites[j].pos0;
-            if !shared_snv && conflicts(&sites[i], &sites[j]) {
+            let snv_and_del = keep_multiallelic_snvs
+                && matches!(
+                    (sites[i].kind, sites[j].kind),
+                    (Kind::Snv, Kind::Del) | (Kind::Del, Kind::Snv)
+                );
+            if !shared_snv && !snv_and_del && conflicts(&sites[i], &sites[j]) {
                 drop[i] = true;
                 drop[j] = true;
             }
@@ -333,7 +338,9 @@ pub(crate) fn read_states(
                             && ((s != first_start && site.pos0 - s < NEAR_INDEL)
                                 || (e != last_end && e - 1 - site.pos0 < NEAR_INDEL)
                                 || crate::bam_io::beside_junction(rec, qi));
-                        (!misaligned && qi < qual.len() && qual[qi] >= cfg.min_baseq)
+                        (!misaligned
+                            && qi < qual.len()
+                            && crate::bam_io::usable_bq(qual[qi], cfg.min_baseq))
                             .then(|| seq[qi].to_ascii_uppercase())
                     })
                     .map_or(NA, |b| {

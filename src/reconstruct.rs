@@ -1816,7 +1816,7 @@ fn accumulate_read(
     let qual = rec.qual();
     let mut segments: Vec<(i64, i64, usize)> = Vec::new();
     let mut raw_inserts: Vec<(i64, usize, usize)> = Vec::new();
-    let mut raw_dels: Vec<(i64, i64)> = Vec::new();
+    let mut raw_dels: Vec<(i64, i64, usize)> = Vec::new();
     let (mut r, mut q) = (rec.pos(), 0usize);
     for op in rec.cigar().iter() {
         match *op {
@@ -1830,7 +1830,7 @@ fn accumulate_read(
                 q += n as usize;
             }
             Cigar::Del(n) => {
-                raw_dels.push((r, r + i64::from(n)));
+                raw_dels.push((r, r + i64::from(n), q));
                 r += i64::from(n);
             }
             Cigar::RefSkip(n) => r += i64::from(n),
@@ -1856,6 +1856,11 @@ fn accumulate_read(
             && crate::bam_io::from_primer(rec, primer_intervals[i - 1])
     };
     let beside_junction = crate::bam_io::junction_test(rec);
+    let cons_min_bq = if cfg.long_reads {
+        cfg.min_baseq.min(10)
+    } else {
+        cfg.min_baseq
+    };
 
     for &(seg_s, seg_e, seg_qs) in &segments {
         let start = seg_s.max(0);
@@ -1869,7 +1874,10 @@ fn accumulate_read(
                 && ((seg_s != first_start && pos - seg_s < NEAR_INDEL)
                     || (seg_e != last_end && seg_e - 1 - pos < NEAR_INDEL)
                     || beside_junction(qi));
-            if misaligned || qi >= qual.len() || qual[qi] < cfg.min_baseq {
+            if misaligned
+                || qi >= qual.len()
+                || !crate::bam_io::usable_bq(qual[qi], cons_min_bq)
+            {
                 continue;
             }
             let b = seq_bytes[qi].to_ascii_uppercase();
@@ -1881,7 +1889,10 @@ fn accumulate_read(
         }
     }
 
-    for (del_s, del_e) in raw_dels {
+    for (del_s, del_e, del_q) in raw_dels {
+        if cfg.long_reads && beside_junction(del_q) {
+            continue;
+        }
         let start = del_s.max(0);
         let end = del_e.min(ref_seq.len() as i64);
         for pos in start..end {
@@ -1901,8 +1912,10 @@ fn accumulate_read(
         if in_primer_at(ins_r - 1) || in_primer_at(ins_r) {
             continue;
         }
-        let ok_qual =
-            (qs..qe).all(|i| qual[i] >= cfg.min_baseq && (!cfg.long_reads || !beside_junction(i)));
+        let ok_qual = (qs..qe).all(|i| {
+            crate::bam_io::usable_bq(qual[i], cons_min_bq)
+                && (!cfg.long_reads || !beside_junction(i))
+        });
         if !ok_qual {
             continue;
         }
@@ -2155,12 +2168,20 @@ fn build_consensus_sequence(
             }
         } else {
             in_uncalled_del = false;
+            let base_depth = depth - c.del as usize;
+            let del_frac = c.del as f64 / depth as f64;
             let (best_b, best_cnt) = c.best_base();
-            if (best_cnt as f64 / depth as f64) >= min_frac {
-                if best_b != ref_base {
+            // Do not let moderate deletion noise (<50%) mask a clear reference base across non-deleted reads.
+            if del_frac < 0.50 && base_depth >= min_depth {
+                if best_b == ref_base && (best_cnt as f64 / base_depth as f64) >= min_frac {
+                    seq.push(best_b);
+                } else if best_b != ref_base && (best_cnt as f64 / depth as f64) >= min_frac {
                     uncalled_diffs += 1;
+                    seq.push(best_b);
+                } else {
+                    seq.push(b'N');
+                    n_ambig += 1;
                 }
-                seq.push(best_b);
             } else {
                 seq.push(b'N');
                 n_ambig += 1;
@@ -4294,6 +4315,47 @@ mod tests {
     }
 
     #[test]
+    fn consensus_confirms_reference_under_moderate_deletion_noise() {
+        let ref_seq = b"ACGTACGT";
+        let mut pileup = HapPileup::default();
+        pileup.cover(0, ref_seq.len());
+        for (p, c) in pileup.counts.iter_mut().enumerate() {
+            c.depth = 20;
+            c.bases = match ref_seq[p] {
+                b'A' => [20, 0, 0, 0],
+                b'C' => [0, 20, 0, 0],
+                b'G' => [0, 0, 20, 0],
+                _ => [0, 0, 0, 20],
+            };
+        }
+        // Pos 2 ('G'): 25% deletions, 75% reference G -> clear G over non-deleted reads.
+        pileup.counts[2] = PosCounts {
+            bases: [0, 0, 15, 0],
+            del: 5,
+            depth: 20,
+        };
+        // Pos 5 ('C'): 55% deletions (<80% del_supported), 45% C -> still masked to N.
+        pileup.counts[5] = PosCounts {
+            bases: [0, 9, 0, 0],
+            del: 11,
+            depth: 20,
+        };
+        let sites = vec![Site {
+            contig: "c".into(),
+            pos0: 0,
+            reference: b"A".to_vec(),
+            alt: b"T".to_vec(),
+            kind: haplotype::Kind::Snv,
+            event: (0, Vec::new()),
+            siblings: Vec::new(),
+        }];
+        let cons = build_consensus_sequence(ref_seq, &sites, &[0], &pileup, 5, 0.8);
+        assert_eq!(cons.seq, b"ACGTANGT");
+        assert_eq!(cons.n_ambig, 1);
+        assert_eq!(cons.uncalled_diffs, 0);
+    }
+
+    #[test]
     fn invalid_error_rate_fails_before_opening_inputs() {
         for rate in [0.0, 1.0, -0.1, f64::NAN, f64::INFINITY] {
             let mut c = cfg();
@@ -4366,5 +4428,30 @@ mod tests {
             &block(vec![30], vec![1]),
             0
         ));
+    }
+
+    #[test]
+    fn overlapping_snv_and_deletion_are_kept_for_reconstruct() {
+        let dir = std::env::temp_dir().join(format!("minorcall_snv_del_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vcf_path = dir.join("sites.vcf");
+        std::fs::write(
+            &vcf_path,
+            "##fileformat=VCFv4.2\n##contig=<ID=c,length=10>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             c\t2\t.\tGT\tG\t.\tPASS\t.\n\
+             c\t3\t.\tT\tC\t.\tPASS\t.\n",
+        )
+        .unwrap();
+        let reference = HashMap::from([("c".to_owned(), b"AGTACGTACG".to_vec())]);
+        let mut s_drop = haplotype::HaplotypeSummary::default();
+        let dropped = haplotype::load_sites(&vcf_path, &reference, &mut s_drop, false).unwrap();
+        assert!(dropped.is_empty());
+        assert_eq!(s_drop.multiallelic, 2);
+
+        let mut s_keep = haplotype::HaplotypeSummary::default();
+        let kept = haplotype::load_sites(&vcf_path, &reference, &mut s_keep, true).unwrap();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|s| s.siblings.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
