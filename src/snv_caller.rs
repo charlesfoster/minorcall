@@ -79,6 +79,8 @@ impl Observation {
 
 /// Marks a base with no usable alignment-quality estimate.
 const NO_ALIGNMENT_ERROR: u16 = u16::MAX;
+/// Marks a long-read base skipped because it lies beside an alignment indel.
+const INDEL_MASKED_ERROR: u16 = u16::MAX - 1;
 
 /// What the pileup loop needs to remember about one read: the per-base
 /// alignment-error estimate, held as two quality bytes per base (16 times
@@ -92,7 +94,7 @@ impl CachedAlignment {
     /// Alignment error at read offset `qpos`, `None` if it is missing.
     pub(crate) fn error_at(&self, qpos: usize) -> Option<f64> {
         let code = *self.errors.get(qpos)?;
-        if code == NO_ALIGNMENT_ERROR {
+        if code == NO_ALIGNMENT_ERROR || code == INDEL_MASKED_ERROR {
             return None;
         }
         let pb = phred_error((code >> 8) as u8);
@@ -102,6 +104,10 @@ impl CachedAlignment {
         } else {
             ((pj - pb) / (1.0 - pb)).clamp(0.0, 1.0)
         })
+    }
+
+    pub(crate) fn is_indel_masked(&self, qpos: usize) -> bool {
+        self.errors.get(qpos).copied() == Some(INDEL_MASKED_ERROR)
     }
 }
 
@@ -140,7 +146,8 @@ impl AlignmentCache {
             hash_map::Entry::Vacant(slot) => {
                 let end = r.cigar().end_pos().max(r.pos()) as u64;
                 let has_indel = r.raw_cigar().iter().any(|op| matches!(op & 0xf, 1 | 2));
-                let errors = if misaligned.is_some_and(|beside| has_indel || beside(end)) {
+                let is_long = misaligned.is_none();
+                let mut errors = if misaligned.is_some_and(|beside| has_indel || beside(end)) {
                     alignment_errors(r, reference, reference_len)?
                 } else {
                     // No sign of an indel in or around the read, or long reads, where
@@ -151,6 +158,14 @@ impl AlignmentCache {
                         .map(|&q| u16::from(q) << 8 | u16::from(q))
                         .collect()
                 };
+                if is_long && has_indel {
+                    bam_io::mask_indel_neighbors(
+                        r,
+                        &mut errors,
+                        INDEL_MASKED_ERROR,
+                        bam_io::LONG_SNV_INDEL_MARGIN,
+                    );
+                }
                 let next_id = self.molecules.len() as u32;
                 let molecule = *self
                     .molecules
@@ -304,8 +319,16 @@ pub(crate) struct SnvCaller {
     /// Molecules that delete the current base: they have no base to count, but they
     /// are part of the population the alternate fraction should be read against.
     spanning_del: Vec<u128>,
+    /// Long reads: molecules skipped at this base because it lies beside an alignment indel.
+    indel_masked: Vec<u128>,
     del_scratch: Vec<u8>,
 }
+
+/// Long reads: filter a substitution `SPANNING_DEL` when at least this share of
+/// covering molecules delete the base (or are masked beside an alignment indel)
+/// while its alternate fraction over all molecules stays below [`LONG_SPANNING_DEL_MAX_AF`].
+pub(crate) const LONG_SPANNING_DEL_MIN_SHARE: f64 = 0.50;
+pub(crate) const LONG_SPANNING_DEL_MAX_AF: f64 = 0.05;
 
 /// What every alternate allele at one site is read against.
 struct SiteCounts<'a> {
@@ -314,6 +337,9 @@ struct SiteCounts<'a> {
     ref_base: u8,
     depth: usize,
     ref_count: usize,
+    forward: usize,
+    spanning: usize,
+    indel_masked: usize,
     site: &'a SiteContext,
 }
 
@@ -347,12 +373,18 @@ impl SnvCaller {
         *summary.depth_counts.entry(depth as u32).or_default() += 1;
         let site = model.site(chunk.seq, chunk.tid, pos);
         let ref_count = observations.iter().filter(|o| o.base == ref_base).count();
+        let forward = observations.iter().filter(|o| !o.reverse).count();
+        let spanning = distinct_count(&mut self.spanning_del);
+        let indel_masked = distinct_count(&mut self.indel_masked);
         let counts = SiteCounts {
             id: chunk.id,
             pos,
             ref_base,
             depth,
             ref_count,
+            forward,
+            spanning,
+            indel_masked,
             site: &site,
         };
         if depth >= ctx.cfg.min_depth && pos.is_multiple_of(sensitivity::LIMIT_SAMPLE_STRIDE) {
@@ -421,6 +453,7 @@ impl SnvCaller {
         let pos = pileup.pos() as u64;
         self.sites.begin();
         self.spanning_del.clear();
+        self.indel_masked.clear();
         let primers = ctx.primers.of_contig(id);
         let primer = ctx.primers.interval(id, pos);
         let from_primer = |rec: &Record| primer.is_some_and(|p| bam_io::from_primer(rec, p));
@@ -488,6 +521,11 @@ impl SnvCaller {
                     .beside_indel(chunk.tid, rec.pos().max(0) as u64, end)
             });
             let alignment = self.cache.get(&rec, reference_c, chunk.seq.len(), beside)?;
+            if alignment.is_indel_masked(qpos) {
+                self.indel_masked
+                    .push(molecule_key(&mut self.del_scratch, &rec));
+                continue;
+            }
             let Some(alignment_error) = alignment.error_at(qpos) else {
                 summary.missing_alignment_qualities += 1;
                 summary.skipped_quality_observations += 1;
@@ -563,6 +601,19 @@ impl SnvCaller {
         let strand = strands.test();
         let (strand_p, sor) = (strand.p, strand.sor);
         let mut filters = statistical_filters(cfg, depth, count, method, corrected, strand_p, sor);
+        if cfg.reads == ReadKind::Long && !filters.contains(&"STRAND_BIAS") {
+            let site_forward = s.forward as f64 / depth as f64;
+            let expected = count as f64 * site_forward;
+            let large = (forward as f64) < crate::indel_caller::LONG_STRAND_MIN_SHARE * expected
+                || (reverse as f64)
+                    < crate::indel_caller::LONG_STRAND_MIN_SHARE * (count as f64 - expected);
+            if (count < crate::indel_caller::LONG_STRAND_MAX_COUNT || large)
+                && crate::stats::binomial_two_sided(forward, count, site_forward)
+                    < crate::indel_caller::LONG_STRAND_ALPHA
+            {
+                filters.push("STRAND_BIAS");
+            }
+        }
         let mut read_end = false;
         let artifact_info = artifact_info(summary, sor, &filters, || {
             let alt_evidence: Vec<_> = observations
@@ -591,6 +642,16 @@ impl SnvCaller {
                 filters.clear();
             }
         }
+        let spanning = s.spanning;
+        let excluded = spanning + s.indel_masked;
+        if cfg.reads == ReadKind::Long && excluded > 0 {
+            let all = (depth + excluded) as f64;
+            if excluded as f64 / all >= LONG_SPANNING_DEL_MIN_SHARE
+                && (count as f64 / all) < LONG_SPANNING_DEL_MAX_AF
+            {
+                filters.push("SPANNING_DEL");
+            }
+        }
         summary
             .af_bands
             .observe(false, &mut filters, count, depth, cfg.min_af);
@@ -602,7 +663,6 @@ impl SnvCaller {
         let (filter, as_filter) = filter_fields(&filters);
         let other_depth = depth - ref_count - count;
         let allele_fraction = format!("{:.8}", count as f64 / depth as f64);
-        let spanning = distinct_count(&mut self.spanning_del);
         let span_info = if spanning > 0 {
             format!(
                 ";SD={spanning};AFALL={:.8}",

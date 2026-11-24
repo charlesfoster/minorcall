@@ -2,7 +2,7 @@
 
 Every field `minorcall` writes, with its meaning. The INFO, FORMAT and FILTER tables below are taken from the VCF headers the tools write, so they match the code; the notes after them say how to read the fields. `minorcall call` writes the first set, `annotate` adds three INFO fields, `haplotype` and `reconstruct` write haplotype tables (with optional FASTA and per-read assignment outputs from `reconstruct`), and `replicates` writes its own VCF fields.
 
-`DP`, `AD`, `OD` and `AF` count **molecules**, not reads: the two mates of a pair count once, and mates that disagree on the base are set aside. `AF` is the alternate count over the molecules that have a base at the site; for a substitution inside a deletion see `SD` and `AFALL`.
+`DP`, `AD`, `OD` and `AF` count **molecules**, not reads: the two mates of a pair count once, and mates that disagree on the base are set aside. On long reads, substitution callers also skip bases within 30 bp of a split-read join and within 2 bp of an alignment indel. `AF` is the alternate count over the molecules that have a base at the site; for a substitution inside a deletion see `SD` and `AFALL`.
 
 ## `minorcall call`
 
@@ -98,7 +98,8 @@ With `--genotype-min-af F` a `GT` field leads the column: `1` where the alternat
 | `LOW_ALT` | Alternate molecule count is below the configured minimum |
 | `LOW_AF` | Alternate molecule fraction is below the configured minimum allele fraction (--min-af) |
 | `ERROR_TEST` | Bonferroni-corrected sequencing-error test exceeds alpha |
-| `STRAND_BIAS` | Strand imbalance (within amplicons, with `--primers`): `SBP` below strand alpha and, unless the strand test is fisher, `SOR` above sor_max; SNVs with `LINKX` are exempt. Long-read indels also: fewer than 30 alternate molecules whose forward/reverse split departs from the strand ratio of all molecules at the site (two-sided binomial p < 0.05) |
+| `STRAND_BIAS` | Strand imbalance (within amplicons, with `--primers`): `SBP` below strand alpha and, unless the strand test is fisher, `SOR` above sor_max; SNVs with `LINKX` are exempt. Long reads also: fewer than 30 alternate molecules (or one strand holding under half of its expected share) whose forward/reverse split departs from the strand ratio of all molecules at the site (two-sided binomial p < 0.05) |
+| `SPANNING_DEL` | Long reads: at least 50% of covering molecules delete the site (`SD`) or are skipped beside an alignment indel while the alternate fraction over all molecules is below 0.05 |
 | `READ_END` | SNVs: the alternate bases lie nearer the read ends than the other molecules' bases at the site, of the same amplicons with `--primers` (ENDP at most 0.001 and ENDD below half of ENDB); SNVs with `LINKX` are exempt |
 | `STAT_UNRESOLVED` | Conservative statistical bound cannot decide significance |
 | `IN_CONTROL` | With `--control`: a control sample also shows the allele and may carry it at a comparable fraction |

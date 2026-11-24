@@ -224,7 +224,9 @@ fn scan_chunk(
                 continue;
             }
             if primer.is_some_and(|p| bam_io::from_primer(&rec, p))
-                || (cfg.reads == ReadKind::Long && bam_io::beside_junction(&rec, qpos))
+                || (cfg.reads == ReadKind::Long
+                    && (bam_io::beside_junction(&rec, qpos)
+                        || bam_io::beside_indel(&rec, qpos, bam_io::LONG_SNV_INDEL_MARGIN)))
             {
                 continue;
             }
@@ -834,7 +836,10 @@ pub(crate) fn estimate_dispersion_censored<F: Fn(f64) -> u32>(
         .into_iter()
         .map(|((k, bin), n)| (k, (bin as f64 / 10.0).exp(), n as f64))
         .collect();
-    if groups.is_empty() {
+    if !groups
+        .iter()
+        .any(|&(k, mu, _)| k >= 2 && f64::from(k) > mu)
+    {
         return 0.0;
     }
     let loglik = |phi: f64| -> f64 {
@@ -1240,6 +1245,13 @@ mod tests {
         // A few unrecognised variants (30 of 200,000 entries) do not create it.
         poisson.extend(std::iter::repeat_n((40, mu), 30));
         assert!(estimate_dispersion(&poisson) < 0.05);
+        // Zero-error or under-dispersed counts return 0 dispersion instead of blowing up phi.
+        assert_eq!(estimate_dispersion(&[(0, 0.2); 500]), 0.0);
+        assert_eq!(estimate_dispersion(&[(0, 2.0); 500]), 0.0);
+        let overdispersed: Vec<(u32, f64)> = (0..500)
+            .map(|i| if i % 20 == 0 { (5, 0.2) } else { (0, 0.2) })
+            .collect();
+        assert!(estimate_dispersion(&overdispersed) > 0.1);
     }
 
     #[test]

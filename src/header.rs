@@ -251,13 +251,17 @@ pub(crate) fn write_header(
         writeln!(out, "##INFO=<ID=CAD,Number=A,Type=Integer,Description=\"Molecules with the allele in that control\">")?;
         writeln!(out, "##FILTER=<ID=IN_CONTROL,Description=\"A control sample also shows the allele and may carry it at a comparable fraction\">")?;
     }
-    let long_indels = cfg.reads == ReadKind::Long && cfg.call_indels;
+    let long_reads = cfg.reads == ReadKind::Long;
+    let long_indels = long_reads && cfg.call_indels;
     for (id, description) in FILTERS {
-        if long_indels && *id == "STRAND_BIAS" {
-            writeln!(out, "##FILTER=<ID={id},Description=\"{description}. Long-read indels also: forward/reverse split against the strand ratio of all molecules at the site, two-sided binomial p below {}, and from {} molecules on one strand under {} of the molecules that ratio predicts\">", crate::indel_caller::LONG_STRAND_ALPHA, crate::indel_caller::LONG_STRAND_MAX_COUNT, crate::indel_caller::LONG_STRAND_MIN_SHARE)?;
+        if long_reads && *id == "STRAND_BIAS" {
+            writeln!(out, "##FILTER=<ID={id},Description=\"{description}. Long reads also: forward/reverse split against the strand ratio of all molecules at the site, two-sided binomial p below {}, and from {} molecules on one strand under {} of the molecules that ratio predicts\">", crate::indel_caller::LONG_STRAND_ALPHA, crate::indel_caller::LONG_STRAND_MAX_COUNT, crate::indel_caller::LONG_STRAND_MIN_SHARE)?;
         } else {
             writeln!(out, "##FILTER=<ID={id},Description=\"{description}\">")?;
         }
+    }
+    if long_reads {
+        writeln!(out, "##FILTER=<ID=SPANNING_DEL,Description=\"Long reads: at least {:.0}% of covering molecules delete the site or are skipped beside an alignment indel while the alternate fraction over all molecules is below {}\">", crate::snv_caller::LONG_SPANNING_DEL_MIN_SHARE * 100.0, crate::snv_caller::LONG_SPANNING_DEL_MAX_AF)?;
     }
     if long_indels {
         writeln!(out, "##FILTER=<ID=SMALL_INDEL_NEEDS_CONTROL,Description=\"Long reads: an indel of one or two bases below 40% recurs at the same sites; it passes only where a control (--control) is deep enough to clear it (CTRL=absent), where its reads are those of one haplotype (HLINK), or, in a homopolymer run, where the run lengths of all reads there put at least {} of the molecules at its length or more than RLMIN (RLAF, with RLLR at least {})\">", crate::run_length::MAJOR_AF, crate::run_length::MIN_LR)?;
