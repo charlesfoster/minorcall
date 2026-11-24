@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use minorcall::artifact::StrandTest;
 use minorcall::noise_floor;
-use minorcall::preflight::{Platform, ReadDetection};
+use minorcall::preflight::{BaseQualities, Platform, ReadDetection};
 use minorcall::profile::{self, Profile};
 use minorcall::report::{self, Report, Style};
 use minorcall::ReadKind;
@@ -567,8 +567,8 @@ fn detect(platform: &PlatformArg, bam: &std::path::Path) -> Result<ReadDetection
     )
 }
 
-/// Whether the reads of `bam` are long reads; the platform line goes to stderr unless `quiet`.
-fn long_reads(platform: &PlatformArg, bam: &std::path::Path, quiet: bool) -> Result<bool> {
+/// The kind of reads of `bam`; the platform line goes to stderr unless `quiet`.
+fn long_reads(platform: &PlatformArg, bam: &std::path::Path, quiet: bool) -> Result<ReadDetection> {
     let detection = detect(platform, bam)?;
     if !quiet {
         eprintln!("  Reads: {}", detection.describe());
@@ -578,15 +578,16 @@ fn long_reads(platform: &PlatformArg, bam: &std::path::Path, quiet: bool) -> Res
             }
         }
     }
-    Ok(detection.reads == ReadKind::Long)
+    Ok(detection)
 }
 
 fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
-    let long_reads = long_reads(&args.platform, &args.bam, args.quiet)?;
+    let detection = long_reads(&args.platform, &args.bam, args.quiet)?;
+    let long_reads = detection.reads == ReadKind::Long;
     let cfg = minorcall::reconstruct::ReconstructConfig {
         reads: minorcall::haplotype::HaplotypeConfig {
             min_mapq: args.min_mapq,
-            min_baseq: args.min_baseq,
+            min_baseq: detection.qualities.effective_min_baseq(args.min_baseq),
             exclude_duplicates: !args.include_duplicates,
             max_span: match (args.max_span, long_reads) {
                 (Some(span), _) => span,
@@ -626,10 +627,11 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
 }
 
 fn run_haplotype(args: HaplotypeArgs) -> Result<()> {
-    let long_reads = long_reads(&args.platform, &args.bam, args.quiet)?;
+    let detection = long_reads(&args.platform, &args.bam, args.quiet)?;
+    let long_reads = detection.reads == ReadKind::Long;
     let cfg = minorcall::haplotype::HaplotypeConfig {
         min_mapq: args.min_mapq,
-        min_baseq: args.min_baseq,
+        min_baseq: detection.qualities.effective_min_baseq(args.min_baseq),
         exclude_duplicates: !args.include_duplicates,
         max_span: match (args.max_span, long_reads) {
             (Some(span), _) => span,
@@ -746,6 +748,30 @@ fn run_call(args: CallArgs) -> Result<()> {
     }
     let detection = detect(&args.platform, &bam)?;
     let reads = detection.reads;
+    if detection.qualities == minorcall::preflight::BaseQualities::Missing {
+        bail!(
+            "{} carries no base qualities (`*` in SAM): minorcall needs them; align the reads from FASTQ",
+            bam.display()
+        );
+    }
+    // Constant qualities are rebuilt from the alignment (sample and controls) before calling.
+    let constant = |d: &ReadDetection| matches!(d.qualities, BaseQualities::Constant { .. });
+    let mut requalified = Vec::new();
+    let mut requalify = |path: &std::path::Path| -> Result<PathBuf> {
+        if !args.quiet {
+            eprintln!("  Rebuilding the constant base qualities of {} from the alignment", path.display());
+        }
+        let rebuilt = minorcall::requal::requalify(&reference, path, args.threads)?;
+        let new = rebuilt.path.clone();
+        requalified.push(rebuilt);
+        Ok(new)
+    };
+    let call_bam = if constant(&detection) { requalify(&bam)? } else { bam.clone() };
+    let mut controls = Vec::new();
+    for control in &args.control {
+        let d = detect(&PlatformArg::Auto, control)?;
+        controls.push(if constant(&d) { requalify(control)? } else { control.clone() });
+    }
     // Only a courtesy warning: a BAM it cannot sample is not an error here.
     let primer_signs = if args.primers.is_none() {
         minorcall::preflight::primer_signs(&bam).ok().flatten()
@@ -754,7 +780,7 @@ fn run_call(args: CallArgs) -> Result<()> {
     };
     let cfg = CallerConfig {
         reads,
-        controls: args.control.clone(),
+        controls,
         min_mapq: args.min_mapq,
         min_baseq: args.min_baseq.unwrap_or(match reads {
             ReadKind::Short => 10,
@@ -833,7 +859,7 @@ fn run_call(args: CallArgs) -> Result<()> {
     };
     let summary = match call_to_vcf_with_progress(
         &reference,
-        &bam,
+        &call_bam,
         &output,
         args.targets.as_deref(),
         args.primers.as_deref(),
@@ -883,6 +909,7 @@ fn run_call(args: CallArgs) -> Result<()> {
                 "median_aligned_length": detection.median_aligned_length,
                 "sampled_reads": detection.sampled_reads,
                 "provenance": detection.provenance,
+                "base_qualities": detection.qualities,
             },
             "settings": {
                 "reads": format!("{:?}", cfg.reads).to_lowercase(), "min_mapq": cfg.min_mapq, "min_baseq": cfg.min_baseq,

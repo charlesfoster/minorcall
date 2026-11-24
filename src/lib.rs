@@ -32,6 +32,7 @@ mod read_identity;
 pub mod reconstruct;
 mod reference;
 pub mod replicates;
+pub mod requal;
 pub mod report;
 pub(crate) mod run_length;
 pub mod sensitivity;

@@ -122,6 +122,70 @@ pub struct ReadDetection {
     /// Chemistry, basecaller and aligner, as far as the header and read names say. Recorded only:
     /// no call depends on it.
     pub provenance: Provenance,
+    pub qualities: BaseQualities,
+}
+
+/// Whether the base qualities of the sampled reads tell good bases from bad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BaseQualities {
+    Informative,
+    /// Nearly every base carries this one value (public archives often replace Nanopore and SRA
+    /// Lite qualities with a constant). `call` rebuilds the qualities from the alignment
+    /// (`requal`); `haplotype` and `reconstruct` apply no base-quality threshold, which would keep
+    /// or drop every base alike.
+    Constant { value: u8 },
+    /// Nearly every read has no qualities (`*` in SAM).
+    Missing,
+}
+
+/// Share of sampled bases one value must reach for the qualities to count as constant or missing.
+const UNINFORMATIVE_SHARE: f64 = 0.99;
+/// Reads whose qualities are tallied (the start of the read-kind sample).
+const QUALITY_SAMPLE: usize = 2_000;
+
+impl BaseQualities {
+    fn from_histogram(histogram: &[u64; 256]) -> Self {
+        let total: u64 = histogram.iter().sum();
+        if total == 0 {
+            return Self::Informative;
+        }
+        let share = |n: u64| n as f64 / total as f64;
+        if share(histogram[255]) >= UNINFORMATIVE_SHARE {
+            return Self::Missing;
+        }
+        let (value, &n) = histogram[..255]
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, &n)| n)
+            .expect("255 values");
+        if share(n) >= UNINFORMATIVE_SHARE {
+            Self::Constant { value: value as u8 }
+        } else {
+            Self::Informative
+        }
+    }
+
+    /// The base-quality threshold for commands that use the qualities as they are: none when they
+    /// carry no information.
+    pub fn effective_min_baseq(self, requested: u8) -> u8 {
+        match self {
+            Self::Constant { .. } => 0,
+            _ => requested,
+        }
+    }
+
+    /// One report line, or `None` when the qualities are informative.
+    pub fn describe(self) -> Option<String> {
+        match self {
+            Self::Informative => None,
+            Self::Constant { value } => Some(format!(
+                "base qualities are constant (Q{value} on {:.0}% or more of sampled bases) and carry no information",
+                100.0 * UNINFORMATIVE_SHARE
+            )),
+            Self::Missing => Some("the reads carry no base qualities".to_owned()),
+        }
+    }
 }
 
 impl ReadDetection {
@@ -136,10 +200,15 @@ impl ReadDetection {
             (Platform::Unknown, ReadKind::Short) => "short reads (Illumina models)",
             (Platform::Unknown, ReadKind::Long) => "long reads (Nanopore models)",
         };
-        format!(
+        let mut line = format!(
             "{what}, from {}; {:.2} indels per aligned kb outside common indels, median aligned length {} bp ({} reads sampled)",
             self.evidence, self.indels_per_kb, self.median_aligned_length, self.sampled_reads
-        )
+        );
+        if let Some(qualities) = self.qualities.describe() {
+            line += "; ";
+            line += &qualities;
+        }
+        line
     }
 }
 
@@ -161,6 +230,7 @@ pub fn detect_platform(bam_path: &Path, forced: Option<Platform>) -> Result<Read
     let mut spans: Vec<(i32, i64, i64)> = Vec::new();
     let mut alleles: HashMap<(i32, i64, bool, u32), usize> = Default::default();
     let mut name_models: BTreeSet<String> = Default::default();
+    let mut quality_histogram = [0u64; 256];
     let mut record = bam::Record::new();
     while spans.len() < READ_KIND_SAMPLE {
         match reader.read(&mut record) {
@@ -174,6 +244,11 @@ pub fn detect_platform(bam_path: &Path, forced: Option<Platform>) -> Result<Read
         paired |= record.is_paired();
         if name_models.len() < MAX_NAME_MODELS {
             name_models.extend(model_in_read_name(record.qname()));
+        }
+        if spans.len() < QUALITY_SAMPLE {
+            for &q in record.qual() {
+                quality_histogram[q as usize] += 1;
+            }
         }
         let start = record.pos();
         let mut position = start;
@@ -319,6 +394,7 @@ pub fn detect_platform(bam_path: &Path, forced: Option<Platform>) -> Result<Read
         median_aligned_length,
         sampled_reads: spans.len(),
         provenance: provenance(&header_records("RG"), &header_records("PG"), &name_models),
+        qualities: BaseQualities::from_histogram(&quality_histogram),
     })
 }
 
