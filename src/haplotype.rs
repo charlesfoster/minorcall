@@ -279,6 +279,12 @@ pub(crate) fn read_states(
     let mut segments: Vec<(i64, i64, usize)> = Vec::new(); // ref start, ref end, query start
     let mut inserts: Vec<(i64, Vec<u8>)> = Vec::new();
     let mut del_events: Vec<(i64, Vec<u8>)> = Vec::new();
+    let mut large_indels: Vec<(i64, i64)> = Vec::new();
+    let junction = if cfg.long_reads {
+        bam_io::junction_bounds(rec)
+    } else {
+        (0, rec.seq_len())
+    };
     let (mut r, mut q) = (rec.pos(), 0usize);
     for op in rec.cigar().iter() {
         match *op {
@@ -288,7 +294,10 @@ pub(crate) fn read_states(
                 q += n as usize;
             }
             Cigar::Ins(n) => {
-                if want_ins {
+                if cfg.long_reads && (want_ins || want_del) && n >= 2 {
+                    large_indels.push((r, r));
+                }
+                if want_ins && q >= junction.0 && q + n as usize <= junction.1 {
                     let bases: Vec<u8> = (q..q + n as usize)
                         .map(|i| if i < seq.len() { seq[i] } else { b'N' })
                         .map(|b| b.to_ascii_uppercase())
@@ -298,7 +307,10 @@ pub(crate) fn read_states(
                 q += n as usize;
             }
             Cigar::Del(n) => {
-                if want_del {
+                if cfg.long_reads && (want_ins || want_del) && n >= 2 {
+                    large_indels.push((r, r + i64::from(n)));
+                }
+                if want_del && q >= junction.0 && q < junction.1 {
                     let end = ((r + i64::from(n)) as usize).min(reference.len());
                     let bases = reference[(r as usize).min(end)..end].to_ascii_uppercase();
                     del_events.push(normalize_event(reference, r, bases));
@@ -316,11 +328,31 @@ pub(crate) fn read_states(
         let i = segments.partition_point(|&(_, e, _)| e <= a);
         segments.get(i).filter(|&&(s, _, _)| s <= a)
     };
-    let covers = |a: i64, b: i64| holding(a).is_some_and(|&(_, e, _)| b < e);
+    let has_large_indel = |lo: i64, hi: i64| {
+        let i = large_indels.partition_point(|&(_, e)| e < lo);
+        large_indels.get(i).is_some_and(|&(s, _)| s <= hi)
+    };
     let (first_start, last_end) = (
         segments.first().map_or(0, |x| x.0),
         segments.last().map_or(0, |x| x.1),
     );
+    let clean_ref = |a: i64, b: i64, event_len: i64| {
+        holding(a).is_some_and(|&(s, e, qs)| {
+            b < e
+                && (!cfg.long_reads
+                    || ((s == first_start || a - s >= NEAR_INDEL)
+                        && (e == last_end || e - 1 - b >= NEAR_INDEL)
+                        && (event_len < 2 || {
+                            let pad = (event_len + NEAR_INDEL).min(30);
+                            !has_large_indel(a - pad, b + pad)
+                        })
+                        && {
+                            let qa = qs + (a - s) as usize;
+                            let qb = qs + (b - s) as usize;
+                            qa >= junction.0 && qb < junction.1
+                        }))
+        })
+    };
     for (slot, site) in out.iter_mut().zip(sites) {
         let in_primer = primers
             .interval(&site.contig, site.pos0.max(0) as u64)
@@ -337,7 +369,8 @@ pub(crate) fn read_states(
                         let misaligned = cfg.long_reads
                             && ((s != first_start && site.pos0 - s < NEAR_INDEL)
                                 || (e != last_end && e - 1 - site.pos0 < NEAR_INDEL)
-                                || crate::bam_io::beside_junction(rec, qi));
+                                || qi < junction.0
+                                || qi >= junction.1);
                         (!misaligned
                             && qi < qual.len()
                             && crate::bam_io::usable_bq(qual[qi], cfg.min_baseq))
@@ -355,16 +388,17 @@ pub(crate) fn read_states(
                 Kind::Ins => {
                     if inserts.contains(&site.event) {
                         ALT
-                    } else if covers(site.pos0, site.pos0 + 1) {
+                    } else if clean_ref(site.pos0, site.pos0 + 1, site.event.1.len() as i64) {
                         REF
                     } else {
                         NA
                     }
                 }
                 Kind::Del => {
+                    let len = site.event.1.len() as i64;
                     if del_events.contains(&site.event) {
                         ALT
-                    } else if covers(site.pos0, site.pos0 + site.event.1.len() as i64) {
+                    } else if clean_ref(site.pos0, site.pos0 + len, len) {
                         REF
                     } else {
                         NA
@@ -731,4 +765,142 @@ pub fn render_summary(s: &HaplotypeSummary) -> String {
         "  Alleles read: {} ({} unsupported types, {} skipped because they share a position)\n  Blocks: {} (overlapping) covering {} alleles (widest {} bp); {} alleles had no partner\n  Haplotypes reported: {}\n  i Local blocks only: phase between blocks was not observed. Haplotypes rarer than the error rate of\n    the alleles they combine cannot be told from errors; patterns below the thresholds are pooled as 'other'.\n",
         s.sites, s.unsupported, s.multiallelic, s.blocks, s.linked_sites, s.widest_block, s.unlinked_sites, s.haplotype_rows
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_htslib::bam::record::CigarString;
+
+    #[test]
+    fn long_read_shifted_indel_is_na_not_ref() {
+        let reference = b"ACGTACGTACGTACGTACGTACGTACGTACGT";
+        let sites = vec![
+            Site {
+                contig: "ctg".into(),
+                pos0: 15,
+                reference: vec![reference[15]],
+                alt: vec![reference[15], b'G', b'G', b'A'],
+                kind: Kind::Ins,
+                event: (16, b"GGA".to_vec()),
+                siblings: Vec::new(),
+            },
+            Site {
+                contig: "ctg".into(),
+                pos0: 15,
+                reference: reference[15..19].to_vec(),
+                alt: vec![reference[15]],
+                kind: Kind::Del,
+                event: (16, reference[16..19].to_vec()),
+                siblings: Vec::new(),
+            },
+        ];
+        let primers = crate::reference::Intervals::default();
+        let cfg = HaplotypeConfig {
+            long_reads: true,
+            ..HaplotypeConfig::default()
+        };
+        let make = |cigar: CigarString, seq: &[u8]| {
+            let mut rec = bam::Record::new();
+            rec.set(b"r", Some(&cigar), seq, &vec![30u8; seq.len()]);
+            rec.set_tid(0);
+            rec.set_pos(0);
+            rec
+        };
+        let mut state = vec![NA; 2];
+
+        // Clean reference read spans the loci with intact flanks.
+        let clean = make(CigarString(vec![Cigar::Match(30)]), &reference[..30]);
+        read_states(&clean, &sites, reference, &cfg, &primers, &mut state);
+        assert_eq!(state, vec![REF, REF]);
+
+        // Insertion shifted 1 bp left (at pos0=14): anchor 15.. sits 1 bp after the segment start -> NA, not REF.
+        let mut seq_ins_left = reference[..15].to_vec();
+        seq_ins_left.extend_from_slice(b"CCA");
+        seq_ins_left.extend_from_slice(&reference[15..30]);
+        let shifted_ins = make(
+            CigarString(vec![Cigar::Match(15), Cigar::Ins(3), Cigar::Match(15)]),
+            &seq_ins_left,
+        );
+        read_states(&shifted_ins, &sites, reference, &cfg, &primers, &mut state);
+        assert_eq!(state, vec![NA, NA]);
+
+        // Shifted deletion touching the downstream flank of the insertion site (1 bp after pos0+1) -> NA, not REF.
+        let mut seq_del_right = reference[..17].to_vec();
+        seq_del_right.extend_from_slice(&reference[20..30]);
+        let shifted_del = make(
+            CigarString(vec![Cigar::Match(17), Cigar::Del(3), Cigar::Match(10)]),
+            &seq_del_right,
+        );
+        read_states(&shifted_del, &sites, reference, &cfg, &primers, &mut state);
+        assert_eq!(state, vec![NA, NA]);
+
+        // Exact insertion and exact deletion still evaluate as ALT for their own site.
+        let mut seq_ins_exact = reference[..16].to_vec();
+        seq_ins_exact.extend_from_slice(b"GGA");
+        seq_ins_exact.extend_from_slice(&reference[16..30]);
+        let exact_ins = make(
+            CigarString(vec![Cigar::Match(16), Cigar::Ins(3), Cigar::Match(14)]),
+            &seq_ins_exact,
+        );
+        read_states(&exact_ins, &sites, reference, &cfg, &primers, &mut state);
+        assert_eq!(state, vec![ALT, NA]);
+    }
+
+    #[test]
+    fn long_read_multi_bp_shifted_indel_pad() {
+        let reference = b"ACGTACGTACGTACGTACGTACGTACGTACGT";
+        let ins_seq = b"GGATCCAA".to_vec();
+        let mut alt = vec![reference[15]];
+        alt.extend_from_slice(&ins_seq);
+        let sites = vec![Site {
+            contig: "ctg".into(),
+            pos0: 15,
+            reference: vec![reference[15]],
+            alt,
+            kind: Kind::Ins,
+            event: (16, ins_seq),
+            siblings: Vec::new(),
+        }];
+        let primers = crate::reference::Intervals::default();
+        let long_cfg = HaplotypeConfig {
+            long_reads: true,
+            ..HaplotypeConfig::default()
+        };
+        let short_cfg = HaplotypeConfig::default();
+        let make = |cigar: CigarString, seq: &[u8]| {
+            let mut rec = bam::Record::new();
+            rec.set(b"r", Some(&cigar), seq, &vec![30u8; seq.len()]);
+            rec.set_tid(0);
+            rec.set_pos(0);
+            rec
+        };
+        let mut state = vec![NA; 1];
+
+        // 8-bp insertion placed 6 bp downstream (r=22): within pad=10 of [15..16] -> NA on long reads.
+        let mut seq_8 = reference[..22].to_vec();
+        seq_8.extend_from_slice(b"GGATCCAA");
+        seq_8.extend_from_slice(&reference[22..32]);
+        let shifted_8 = make(
+            CigarString(vec![Cigar::Match(22), Cigar::Ins(8), Cigar::Match(10)]),
+            &seq_8,
+        );
+        read_states(&shifted_8, &sites, reference, &long_cfg, &primers, &mut state);
+        assert_eq!(state, vec![NA]);
+
+        // Short reads are unaffected by the long-read shifted-indel pad.
+        read_states(&shifted_8, &sites, reference, &short_cfg, &primers, &mut state);
+        assert_eq!(state, vec![REF]);
+
+        // Random 1-bp insertion 6 bp downstream (r=22) does not suppress REF on long reads.
+        let mut seq_1 = reference[..22].to_vec();
+        seq_1.push(b'G');
+        seq_1.extend_from_slice(&reference[22..32]);
+        let err_1 = make(
+            CigarString(vec![Cigar::Match(22), Cigar::Ins(1), Cigar::Match(10)]),
+            &seq_1,
+        );
+        read_states(&err_1, &sites, reference, &long_cfg, &primers, &mut state);
+        assert_eq!(state, vec![REF]);
+    }
 }
