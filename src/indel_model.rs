@@ -393,6 +393,8 @@ impl IndelModel {
 
 struct Scan {
     depth: Vec<u32>,
+    /// Junction-unmasked depth (including primer ends) for event-spanning shares.
+    span_depth: Vec<u32>,
     /// Alignments ending at each position (exclusive reference end).
     ends: Vec<u32>,
     /// Reads showing each base other than the reference's, per position.
@@ -428,8 +430,10 @@ fn scan_chunk(
 ) -> Result<Scan> {
     let (start, end) = (chunk.start as usize, chunk.end as usize);
     let mut steps = vec![0i32; end - start + 1];
+    let mut span_steps = vec![0i32; end - start + 1];
     let mut scan = Scan {
         depth: Vec::new(),
+        span_depth: Vec::new(),
         ends: vec![0; end - start],
         other: vec![[0; 4]; end - start],
         events: HashMap::new(),
@@ -478,7 +482,7 @@ fn scan_chunk(
         }
         let (mut ref_pos, mut query_pos) = (record.pos().max(0) as usize, 0usize);
         let mut has_indel = false;
-        let mut unmasked_end: Option<usize> = None;
+        let (mut j_ref_start, mut j_ref_end) = (usize::MAX, 0usize);
         let (bases, qualities) = (record.seq(), record.qual());
         for &op in record.raw_cigar() {
             let len = (op >> 4) as usize;
@@ -495,11 +499,15 @@ fn scan_chunk(
                             if bam_io::in_primer_end(contig_primers, span, p as u64) {
                                 steps[p - start] -= 1;
                                 steps[p - start + 1] += 1;
-                            } else {
-                                unmasked_end = Some(p + 1);
                             }
                         }
                     } else {
+                        let q_lo = query_pos.max(junction.0);
+                        let q_hi = (query_pos + len).min(junction.1);
+                        if q_lo < q_hi {
+                            j_ref_start = j_ref_start.min(ref_pos + (q_lo - query_pos));
+                            j_ref_end = j_ref_end.max(ref_pos + (q_hi - query_pos));
+                        }
                         for p in lo..hi {
                             let q = query_pos + (p - ref_pos);
                             let masked = bam_io::in_primer_end(contig_primers, span, p as u64)
@@ -510,7 +518,6 @@ fn scan_chunk(
                                 steps[p - start + 1] += 1;
                                 continue;
                             }
-                            unmasked_end = Some(p + 1);
                             let base = bases.encoded_base(q);
                             // A, C, G, T are 1, 2, 4, 8 in BAM's encoding.
                             if base.count_ones() == 1
@@ -534,12 +541,19 @@ fn scan_chunk(
                 _ => (),
             }
         }
-        if let Some(unmasked) = unmasked_end.filter(|e| (start..end).contains(e)) {
-            scan.ends[unmasked - start] += 1;
+        if j_ref_start < j_ref_end {
+            let slo = j_ref_start.max(start);
+            let shi = j_ref_end.min(end);
+            if slo < shi {
+                span_steps[slo - start] += 1;
+                span_steps[shi - start] -= 1;
+            }
+            if (start..end).contains(&j_ref_end) {
+                scan.ends[j_ref_end - start] += 1;
+            }
         }
         if has_indel {
             let events = &mut scan.events;
-            let first = record.pos().max(0) as usize;
             cigar_events_at(
                 &record,
                 chunk.seq,
@@ -554,8 +568,9 @@ fn scan_chunk(
                         && !bam_io::in_primer_end(contig_primers, span, e.start as u64)
                     {
                         if let Some(aligned) = left_aligned(&e, chunk.seq) {
-                            let spans = first + SPAN_FLANK <= aligned.start
-                                && aligned.span_end(chunk.seq) + SPAN_FLANK <= ref_pos;
+                            let spans = j_ref_start < j_ref_end
+                                && j_ref_start + SPAN_FLANK <= aligned.start
+                                && aligned.span_end(chunk.seq) + SPAN_FLANK <= j_ref_end;
                             let entry = events.entry(aligned).or_insert((0, 0));
                             entry.0 += 1;
                             entry.1 += u32::from(spans);
@@ -571,6 +586,14 @@ fn scan_chunk(
         .map(|step| {
             depth += step;
             depth as u32
+        })
+        .collect();
+    let mut s_depth = 0i32;
+    scan.span_depth = span_steps[..end - start]
+        .iter()
+        .map(|step| {
+            s_depth += step;
+            s_depth as u32
         })
         .collect();
     Ok(scan)
@@ -799,6 +822,7 @@ pub(crate) fn train(
     let scans = scan_all(bam_path, chunks, primers, cfg)?;
     let contigs = chunks.iter().map(|c| c.tid as usize + 1).max().unwrap_or(0);
     let mut depth: Vec<Vec<u32>> = vec![Vec::new(); contigs];
+    let mut span_depth: Vec<Vec<u32>> = vec![Vec::new(); contigs];
     let mut ends: Vec<Vec<u32>> = vec![Vec::new(); contigs];
     let mut common: Vec<Vec<(u32, u8, u8)>> = vec![Vec::new(); contigs];
     let mut events: Vec<HashMap<Event, (u32, u32)>> = vec![HashMap::new(); contigs];
@@ -832,6 +856,7 @@ pub(crate) fn train(
             }
         }
         depth[tid].extend(scan.depth);
+        span_depth[tid].extend(scan.span_depth);
         runs[tid].extend(scan.runs);
         ends[tid].extend(scan.ends);
         summary.skipped_long_events += scan.too_long;
@@ -874,7 +899,7 @@ pub(crate) fn train(
             site.push((2, 0, n));
             let span_end = event.span_end(seq);
             let reads_spanning = spanning(
-                depth,
+                &span_depth[tid],
                 &ends[tid],
                 event.start.saturating_sub(SPAN_FLANK),
                 span_end + SPAN_FLANK,
@@ -1149,5 +1174,130 @@ mod tests {
         assert!((mean[1][5] - 0.005).abs() < 3e-4 && upper[1][5] > mean[1][5]);
         assert!(upper[1][0] < 2e-5 && upper[1][MULTI] < 2e-5);
         assert!(mean[1][RUN_MULTI + 6] > 5e-6 && mean[1][RUN_MULTI + 6] < 2e-5);
+    }
+
+    #[test]
+    fn primer_near_indel_does_not_collapse_spanning_depth() {
+        use rust_htslib::bam::{
+            header::{Header, HeaderRecord},
+            record::{Cigar, CigarString},
+            Format, Writer,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall_indel_span_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ref_seq = b"ACGT".repeat(50);
+        let bam_path = dir.join("reads.bam");
+        let bed_path = dir.join("primers.bed");
+        std::fs::write(&bed_path, "ctg\t120\t145\tR1\n").unwrap();
+
+        let mut header = Header::new();
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "ctg").push_tag(b"LN", ref_seq.len());
+        header.push_record(&sq);
+        {
+            let mut writer = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+            let make_rec = |name: &str, seq: &[u8], cigar: CigarString| {
+                let mut rec = bam::Record::new();
+                rec.set(name.as_bytes(), Some(&cigar), seq, &vec![30u8; seq.len()]);
+                rec.set_tid(0);
+                rec.set_pos(0);
+                rec.set_mapq(60);
+                rec
+            };
+            let ref_135 = &ref_seq[..135];
+            // 393 reference amplicon reads ending inside primer [120, 145).
+            for i in 0..393usize {
+                writer
+                    .write(&make_rec(
+                        &format!("r{i}"),
+                        ref_135,
+                        CigarString(vec![Cigar::Match(135)]),
+                    ))
+                    .unwrap();
+            }
+            // 2 reads (<1% of 400) carry a 3 bp insertion at pos0=115, 4 bp before the primer.
+            let mut ins_115 = Vec::with_capacity(138);
+            ins_115.extend_from_slice(&ref_seq[..116]);
+            ins_115.extend_from_slice(b"ACA");
+            ins_115.extend_from_slice(&ref_seq[116..135]);
+            for i in 0..2usize {
+                writer
+                    .write(&make_rec(
+                        &format!("rare{i}"),
+                        &ins_115,
+                        CigarString(vec![Cigar::Match(116), Cigar::Ins(3), Cigar::Match(19)]),
+                    ))
+                    .unwrap();
+            }
+            // 5 reads (1.23% >= 1% of 405) carry a non-repeating 3 bp insertion at pos0=115.
+            let mut ins_115_real = Vec::with_capacity(138);
+            ins_115_real.extend_from_slice(&ref_seq[..115]);
+            ins_115_real.extend_from_slice(b"CCC");
+            ins_115_real.extend_from_slice(&ref_seq[115..135]);
+            for i in 0..5usize {
+                writer
+                    .write(&make_rec(
+                        &format!("real{i}"),
+                        &ins_115_real,
+                        CigarString(vec![Cigar::Match(115), Cigar::Ins(3), Cigar::Match(20)]),
+                    ))
+                    .unwrap();
+            }
+            // 5 reads carry an insertion inside the primer [120, 145), still excluded.
+            let mut ins_122 = Vec::with_capacity(138);
+            ins_122.extend_from_slice(&ref_seq[..123]);
+            ins_122.extend_from_slice(b"ACA");
+            ins_122.extend_from_slice(&ref_seq[123..135]);
+            for i in 0..5usize {
+                writer
+                    .write(&make_rec(
+                        &format!("prm{i}"),
+                        &ins_122,
+                        CigarString(vec![Cigar::Match(123), Cigar::Ins(3), Cigar::Match(12)]),
+                    ))
+                    .unwrap();
+            }
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        let refs = HashMap::from([("ctg".to_owned(), ref_seq.clone())]);
+        let primers = Intervals::read(&bed_path, &refs).unwrap();
+        let cfg = CallerConfig {
+            reads: ReadKind::Long,
+            min_baseq: 20,
+            ..CallerConfig::default()
+        };
+        let chunks = vec![Chunk {
+            id: "ctg",
+            seq: &ref_seq,
+            tid: 0,
+            start: 0,
+            end: ref_seq.len() as u64,
+        }];
+        let model = train(&bam_path, &chunks, None, &primers, &cfg).unwrap();
+        let cands = model.candidates(0);
+        assert!(
+            cands.iter().all(|c| c.event.start != 116),
+            "0.5% insertion near primer must stay below LONG_MIN_FRACTION_LARGE (got {} cands)",
+            cands.len()
+        );
+        let kept = cands.iter().find(|c| c.event.start == 115);
+        assert!(
+            kept.is_some_and(|c| c.spanning >= 400),
+            "1.25% insertion near primer should see full spanning depth"
+        );
+        assert!(
+            cands.iter().all(|c| c.event.start != 123),
+            "insertion inside primer end must remain excluded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
