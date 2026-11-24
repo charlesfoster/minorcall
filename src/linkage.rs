@@ -3,12 +3,13 @@
 
 use crate::bam_io;
 use crate::chunk::ChunkContext;
-use crate::config::CallerConfig;
-use crate::indel::{cigar_events, left_aligned, Event};
+use crate::config::{CallerConfig, ReadKind};
+use crate::indel::{cigar_events_at, left_aligned, Event};
 use crate::indel_caller::{Shows, INDEL_WIDENING_MAX_AF};
 use crate::indel_candidate::IndelCandidate;
 use crate::indel_model::IndelModel;
 use crate::read_identity::{molecule_key, KeyMap};
+use crate::reference::Intervals;
 use crate::stats;
 use anyhow::Result;
 use rust_htslib::bam::pileup::Pileup;
@@ -47,12 +48,15 @@ pub(crate) fn linkage_eligible(c: &IndelCandidate) -> bool {
 /// depend on how the genome is cut into chunks. `carriers` says what each
 /// molecule counted at the indel shows there. Returns the LINK annotation
 /// when the indel is rescued; absent or weak linkage never removes a call.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn linkage_evidence(
     bam: &mut bam::IndexedReader,
     tid: u32,
+    contig: &str,
     seq: &[u8],
     c: &IndelCandidate,
     carriers: &KeyMap<Shows>,
+    primers: &Intervals,
     cfg: &CallerConfig,
     indel_tests: u64,
 ) -> Result<Option<String>> {
@@ -62,6 +66,8 @@ pub(crate) fn linkage_evidence(
     let lo = (anchor - LINKAGE_WINDOW).max(0);
     let hi = (anchor + LINKAGE_WINDOW + size + 2).min(seq.len() as i64);
     let width = (hi - lo) as usize;
+    let contig_primers = primers.of_contig(contig);
+    let long_reads = cfg.reads == ReadKind::Long;
     bam.fetch((tid, lo, hi))?;
     // Base codes per molecule and window position: 0 none, 1-4 ACGT, 5 mates disagree.
     struct Molecule {
@@ -87,6 +93,16 @@ pub(crate) fn linkage_evidence(
             continue;
         };
         let carrier = shows == Shows::Allele;
+        let span = if contig_primers.is_empty() {
+            (0, 0)
+        } else {
+            bam_io::aligned_span(&rec)
+        };
+        let junction = if long_reads {
+            bam_io::junction_bounds(&rec)
+        } else {
+            (0, rec.seq_len())
+        };
         let read_seq = rec.seq();
         let qualities = rec.qual();
         let (mut ref_pos, mut query_pos) = (rec.pos(), 0usize);
@@ -96,10 +112,15 @@ pub(crate) fn linkage_evidence(
                 Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
                     let n = n as i64;
                     for p in ref_pos.max(lo)..(ref_pos + n).min(hi) {
+                        if bam_io::in_primer_end(contig_primers, span, p as u64) {
+                            continue;
+                        }
                         let q = query_pos + (p - ref_pos) as usize;
                         if q < read_seq.len()
                             && q < qualities.len()
-                            && qualities[q] >= cfg.min_baseq
+                            && q >= junction.0
+                            && q < junction.1
+                            && bam_io::usable_bq(qualities[q], cfg.min_baseq)
                         {
                             bases[(p - lo) as usize] = code(read_seq[q]);
                         }
@@ -302,6 +323,8 @@ pub(crate) fn snv_linkage(
     let site = pos as i64;
     let (lo, hi) = (site - LINKAGE_WINDOW, site + LINKAGE_WINDOW + 1);
     let primer = ctx.primers.interval(chunk.id, pos);
+    let contig_primers = ctx.primers.of_contig(chunk.id);
+    let long_reads = cfg.reads == ReadKind::Long;
     let mut molecules: KeyMap<WindowMolecule> = KeyMap::default();
     let mut scratch = Vec::new();
     for aln in pileup.alignments() {
@@ -314,10 +337,24 @@ pub(crate) fn snv_linkage(
         {
             continue;
         }
+        let junction = if long_reads {
+            bam_io::junction_bounds(&rec)
+        } else {
+            (0, rec.seq_len())
+        };
         let (read_seq, qualities) = (rec.seq(), rec.qual());
-        if qpos >= qualities.len() || qualities[qpos] < cfg.min_baseq {
+        if qpos >= qualities.len()
+            || qpos < junction.0
+            || qpos >= junction.1
+            || !bam_io::usable_bq(qualities[qpos], cfg.min_baseq)
+        {
             continue;
         }
+        let span = if contig_primers.is_empty() {
+            (0, 0)
+        } else {
+            bam_io::aligned_span(&rec)
+        };
         let shows = read_seq[qpos].to_ascii_uppercase() == alt;
         let m = molecules
             .entry(molecule_key(&mut scratch, &rec))
@@ -337,13 +374,19 @@ pub(crate) fn snv_linkage(
                         m.blocks.push((s, e));
                     }
                     for p in s..e {
+                        if bam_io::in_primer_end(contig_primers, span, p as u64) {
+                            continue;
+                        }
                         let q = query_pos + (p - ref_pos) as usize;
                         if q >= qualities.len() || q >= read_seq.len() {
                             break;
                         }
+                        if q < junction.0 || q >= junction.1 {
+                            continue;
+                        }
                         let b = read_seq[q].to_ascii_uppercase();
                         if p != site
-                            && qualities[q] >= cfg.min_baseq
+                            && bam_io::usable_bq(qualities[q], cfg.min_baseq)
                             && matches!(b, b'A' | b'C' | b'G' | b'T')
                             && b != seq[p as usize].to_ascii_uppercase()
                         {
@@ -524,12 +567,16 @@ struct Split {
 pub(crate) fn haplotype_linkage(
     bam: &mut bam::IndexedReader,
     tid: u32,
+    contig: &str,
     seq: &[u8],
     c: &IndelCandidate,
     carriers: &KeyMap<Shows>,
     model: &IndelModel,
+    primers: &Intervals,
     cfg: &CallerConfig,
 ) -> Result<Option<HapLink>> {
+    let contig_primers = primers.of_contig(contig);
+    let long_reads = cfg.reads == ReadKind::Long;
     let anchor = c.pos as usize - 1;
     let af = c.count as f64 / c.depth as f64;
     // The indel's run, or its span; the reach around it where a variant changes the context;
@@ -606,6 +653,19 @@ pub(crate) fn haplotype_linkage(
         if seen.insert(key, ()).is_some() {
             continue;
         }
+        let span = if contig_primers.is_empty() {
+            (0, 0)
+        } else {
+            bam_io::aligned_span(&rec)
+        };
+        let junction = if long_reads {
+            bam_io::junction_bounds(&rec)
+        } else {
+            (0, rec.seq_len())
+        };
+        if bam_io::in_primer_end(contig_primers, span, anchor as u64) {
+            continue;
+        }
         let (read_seq, qualities) = (rec.seq(), rec.qual());
         let (mut ref_pos, mut query_pos) = (rec.pos(), 0usize);
         for op in rec.cigar().iter() {
@@ -617,8 +677,15 @@ pub(crate) fn haplotype_linkage(
                         if p >= end {
                             break;
                         }
+                        if bam_io::in_primer_end(contig_primers, span, p as u64) {
+                            continue;
+                        }
                         let q = query_pos + (p - start);
-                        if q < qualities.len() && qualities[q] >= cfg.min_baseq {
+                        if q < qualities.len()
+                            && q >= junction.0
+                            && q < junction.1
+                            && bam_io::usable_bq(qualities[q], cfg.min_baseq)
+                        {
                             if let Some(b) = code(read_seq[q]) {
                                 tally[i][b][state] += 1;
                             }
@@ -637,15 +704,22 @@ pub(crate) fn haplotype_linkage(
         let from = indels.partition_point(|e| (e.start as i64) < first);
         if indels.get(from).is_some_and(|e| (e.start as i64) < last) {
             events.clear();
-            cigar_events(&rec, seq, cfg.max_indel_len, &mut 0, |e| {
-                events.extend(left_aligned(&e, seq));
+            cigar_events_at(&rec, seq, cfg.max_indel_len, &mut 0, |e, q| {
+                if q >= junction.0
+                    && q < junction.1
+                    && !bam_io::in_primer_end(contig_primers, span, e.start as u64)
+                {
+                    events.extend(left_aligned(&e, seq));
+                }
             });
             events.sort_unstable();
             for (k, e) in indels.iter().enumerate().skip(from) {
                 if e.start as i64 >= last {
                     break;
                 }
-                if (e.end() as i64) < last {
+                if (e.end() as i64) < last
+                    && !bam_io::in_primer_end(contig_primers, span, e.start as u64)
+                {
                     let shows = events.binary_search(e).is_ok();
                     indel_tally[k][usize::from(shows)][state] += 1;
                 }

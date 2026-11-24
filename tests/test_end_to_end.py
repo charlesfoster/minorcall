@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-from make_fixture import make, make_indels
+from make_fixture import finish, make, make_indels
 from validate_minorcall_vcf import validate
 
 
@@ -164,6 +164,107 @@ class EndToEnd(unittest.TestCase):
             for _, pos, ref, _ in alleles:
                 self.assertEqual(reference[pos - 1:pos - 1 + len(ref)], ref)
             self.roundtrip(directory, vcf)
+
+    def test_divergent_constant_qual_primers_and_control(self):
+        """Constant qualities on a >6%-divergent strain keep real variants, mask primer ends, and filter controls."""
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            ref = "".join(["ACGT"[i % 4] for i in range(300)])
+            diff_pos = [40 + 6 * k for k in range(15)]  # 15 / 150 bp = 10% divergence
+            minor_pos = 73
+            primer_err_pos = 25   # inside primer [20, 40)
+            ctrl_art_pos = 122
+
+            def alt_base(p):
+                return "T" if ref[p] != "T" else "G"
+
+            def make_bam(sub, with_minor=True, with_divergent=True):
+                d = directory / sub
+                d.mkdir()
+                recs = []
+                # 60 template reads starting at 0 spanning 0..180 (cover primer [20,40) with template ref)
+                for i in range(60):
+                    seq = list(ref[:180])
+                    if with_divergent and i < 30:
+                        for p in diff_pos:
+                            seq[p] = alt_base(p)
+                    if with_minor and i < 10:
+                        seq[minor_pos] = alt_base(minor_pos)
+                    if i % 5 == 0:  # 12/60 = 20% balanced-strand artefact in both sample and control
+                        seq[ctrl_art_pos] = alt_base(ctrl_art_pos)
+                    flag = 16 if i % 2 else 0
+                    recs.append(f"t_{i:03d}\t{flag}\tvirus\t1\t60\t180M\t*\t0\t0\t{''.join(seq)}\t{'5' * 180}\n")
+                # 40 amplicon reads starting inside primer [20, 40) with false mismatch at primer_err_pos
+                for i in range(40):
+                    seq = list(ref[20:200])
+                    seq[primer_err_pos - 20] = alt_base(primer_err_pos)
+                    flag = 16 if i % 2 else 0
+                    recs.append(f"p_{i:03d}\t{flag}\tvirus\t21\t60\t180M\t*\t0\t0\t{''.join(seq)}\t{'5' * 180}\n")
+                return finish(d, "virus", ref, recs)
+
+            fasta, sample_bam = make_bam("sample", with_minor=True, with_divergent=True)
+            _, control_bam = make_bam("control", with_minor=False, with_divergent=False)
+            primers = directory / "primers.bed"
+            primers.write_text("virus\t20\t40\n")
+            vcf = directory / "calls.vcf"
+            proc = subprocess.run([
+                str(self.binary), "call", "-r", str(fasta), "-b", str(sample_bam),
+                "--control", str(control_bam), "--primers", str(primers),
+                "-o", str(vcf), "--min-alt-count", "3", "--no-default-filter", "--no-indels", "-q",
+            ], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            audit_doc = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())
+            self.assertEqual(audit_doc["platform"]["base_qualities"], {"kind": "constant", "value": 20})
+            by_pos = {int(r[1]): r[6] for r in records(vcf)}
+            self.assertEqual(by_pos.get(minor_pos + 1), "PASS", by_pos)
+            for p in diff_pos:
+                self.assertEqual(by_pos.get(p + 1), "PASS", (p + 1, by_pos))
+            self.assertNotIn(primer_err_pos + 1, by_pos)
+            self.assertEqual(by_pos.get(ctrl_art_pos + 1), "IN_CONTROL", by_pos)
+
+    def test_reconstruct_and_annotate_smoke(self):
+        """End-to-end call -> reconstruct (--fasta, --read-assignments) -> annotate --phase (both modes)."""
+        with tempfile.TemporaryDirectory() as name:
+            d = pathlib.Path(name)
+            # 300 bp CDS at positions 1..300 (ATG + codons + TAA): codon 11 is bases 30..33 ("GGT" = G).
+            # 2 SNVs in codon 11 (pos 30 G->A, pos 31 G->C -> "ACT" = T; alone AGT=S and GCT=A -> differs=yes).
+            ref = "ATG" + ("GGT" * 98) + "TAA"
+            recs = []
+            for i in range(60):
+                seq = list(ref)
+                if i < 42:  # 70% haplotype H1
+                    seq[30] = "A"
+                    seq[31] = "C"
+                    seq[90] = "A"
+                flag = 16 if i % 2 else 0
+                recs.append(f"r_{i:03d}\t{flag}\tvirus\t1\t60\t{len(ref)}M\t*\t0\t0\t{''.join(seq)}\t{'5' * len(ref)}\n")
+            fasta, bam = finish(d, "virus", ref, recs)
+            gff = d / "genes.gff3"
+            gff.write_text(f"##gff-version 3\nvirus\ttest\tCDS\t1\t{len(ref)}\t.\t+\t0\tID=cds1;gene=G1;protein_id=P1\n")
+            vcf = d / "calls.vcf"
+            subprocess.run([str(self.binary), "call", "-r", str(fasta), "-b", str(bam), "-o", str(vcf), "-q"], check=True)
+            rec_tsv, rec_fa, rec_reads = d / "rec.tsv", d / "rec.fa", d / "reads.tsv"
+            subprocess.run([
+                str(self.binary), "reconstruct", "-r", str(fasta), "-b", str(bam), "--vcf", str(vcf),
+                "-o", str(rec_tsv), "--fasta", str(rec_fa), "--read-assignments", str(rec_reads), "-q",
+            ], check=True)
+            rec_rows = [l.split("\t") for l in rec_tsv.read_text().splitlines()[1:]]
+            self.assertEqual(len(rec_rows), 2, rec_rows)
+            self.assertGreater(sum(1 for l in rec_fa.read_text().splitlines() if l.startswith(">")), 0)
+            assign_lines = rec_reads.read_text().splitlines()
+            self.assertIn("\tprimary\n", assign_lines[0] + "\n")
+            self.assertEqual(len(assign_lines), 61)
+            for mode in ("haplotype", "reconstruct"):
+                eff, ann = d / f"eff_{mode}.tsv", d / f"ann_{mode}.vcf"
+                # Constant Q20 reads must still phase even when --min-baseq 30 is passed.
+                subprocess.run([
+                    str(self.binary), "annotate", str(vcf), "-r", str(fasta), "-g", str(gff),
+                    "-b", str(bam), "--min-baseq", "30", "--phase", "--phase-mode", mode,
+                    "--haplotype-effects", str(eff), "-o", str(ann), "-q",
+                ], check=True)
+                self.assertIn("MCSQ=", ann.read_text())
+                eff_lines = eff.read_text().splitlines()
+                self.assertTrue(any(l.endswith("\tyes") for l in eff_lines[1:]), eff_lines)
 
 
 if __name__ == "__main__":

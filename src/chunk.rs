@@ -92,6 +92,7 @@ pub(crate) fn process_chunk(
         let mut kept = Vec::with_capacity(records.len());
         for (pos, reference, alternate, mut line) in records {
             if line.split('\t').nth(6) == Some("PASS") {
+                let primer = ctx.primers.interval(id, pos - 1);
                 let mut seen = Vec::with_capacity(controls.len());
                 for control in controls.iter_mut() {
                     seen.push(control::snv_counts(
@@ -99,6 +100,7 @@ pub(crate) fn process_chunk(
                         tid,
                         pos - 1,
                         alternate.as_bytes()[0],
+                        primer,
                         cfg,
                     )?);
                 }

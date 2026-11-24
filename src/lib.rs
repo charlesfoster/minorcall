@@ -372,7 +372,7 @@ pub fn call_to_vcf_with_progress(
     if let Some(report) = progress {
         report(ProgressEvent::stage(Stage::LearningIndelErrors));
     }
-    let indel_model = indel_model::train(bam_path, &chunks, targets.as_ref(), cfg)?;
+    let indel_model = indel_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg)?;
     // Only the bases deep enough to be called are tested, so only they are corrected for: a panel
     // that covers a tenth of the genome has a tenth of the tests.
     summary.tested_reference_bases = indel_model.tested_bases.clamp(1, callable);

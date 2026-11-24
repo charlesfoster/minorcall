@@ -78,15 +78,13 @@ impl Event {
     }
 }
 
-/// The indels a read's CIGAR shows, each as written by the aligner (not
-/// left-aligned), skipping any beside a clip or the read's end, with non-ACGT
-/// bases, or longer than `max_len`; those too long are counted in `too_long`.
-pub(crate) fn cigar_events(
+/// Like [`cigar_events`], also passing the event's query offset in `record`.
+pub(crate) fn cigar_events_at(
     record: &Record,
     reference: &[u8],
     max_len: usize,
     too_long: &mut u64,
-    mut emit: impl FnMut(Event),
+    mut emit: impl FnMut(Event, usize),
 ) {
     let cigar = record.raw_cigar();
     let aligned = |op: u32| matches!(op & 0xf, 0 | 7 | 8);
@@ -109,21 +107,27 @@ pub(crate) fn cigar_events(
                     let bases = sequence.get_or_insert_with(|| record.seq().as_bytes());
                     if let Some(inserted) = bases.get(query_pos..query_pos + len) {
                         if inserted.iter().all(|&b| is_acgt(b)) && ref_pos <= reference.len() {
-                            emit(Event {
-                                start: ref_pos,
-                                deleted: vec![],
-                                inserted: inserted.to_ascii_uppercase(),
-                            });
+                            emit(
+                                Event {
+                                    start: ref_pos,
+                                    deleted: vec![],
+                                    inserted: inserted.to_ascii_uppercase(),
+                                },
+                                query_pos,
+                            );
                         }
                     }
                 } else if flanked {
                     if let Some(deleted) = reference.get(ref_pos..ref_pos + len) {
                         if deleted.iter().all(|&b| is_acgt(b)) {
-                            emit(Event {
-                                start: ref_pos,
-                                deleted: deleted.to_ascii_uppercase(),
-                                inserted: vec![],
-                            });
+                            emit(
+                                Event {
+                                    start: ref_pos,
+                                    deleted: deleted.to_ascii_uppercase(),
+                                    inserted: vec![],
+                                },
+                                query_pos,
+                            );
                         }
                     }
                 }
@@ -138,6 +142,19 @@ pub(crate) fn cigar_events(
             _ => (),
         }
     }
+}
+
+/// The indels a read's CIGAR shows, each as written by the aligner (not
+/// left-aligned), skipping any beside a clip or the read's end, with non-ACGT
+/// bases, or longer than `max_len`; those too long are counted in `too_long`.
+pub(crate) fn cigar_events(
+    record: &Record,
+    reference: &[u8],
+    max_len: usize,
+    too_long: &mut u64,
+    mut emit: impl FnMut(Event),
+) {
+    cigar_events_at(record, reference, max_len, too_long, |e, _| emit(e));
 }
 
 /// The same event at its leftmost equivalent position. `None` when it is not a

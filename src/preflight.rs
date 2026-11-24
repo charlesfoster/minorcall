@@ -737,6 +737,11 @@ pub fn median_aligned_length(bam_path: &Path) -> Result<i64> {
     Ok(spans.get(spans.len() / 2).copied().unwrap_or(0))
 }
 
+/// Default `--max-span` for long-read phasing (`4x median aligned read length`, clamped to 2000-5000).
+pub fn long_read_window(bam_path: &Path) -> Result<i64> {
+    Ok((4 * median_aligned_length(bam_path)?).clamp(2000, 5000))
+}
+
 /// Signs that the reads are amplicons, and of whether their primers were clipped.
 #[derive(Clone, Copy, Debug)]
 pub struct PrimerSigns {

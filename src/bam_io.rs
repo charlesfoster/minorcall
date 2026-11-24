@@ -20,10 +20,110 @@ pub(crate) fn is_unusable(record: &Record, min_mapq: u8, exclude_duplicates: boo
     is_discarded(record, exclude_duplicates) || record.mapq() == 255 || record.mapq() < min_mapq
 }
 
+/// Whether base quality `q` is present (not `255` / `*`) and at least `min_baseq`.
+#[inline]
+pub(crate) fn usable_bq(q: u8, min_baseq: u8) -> bool {
+    q != 255 && q >= min_baseq
+}
+
 /// Long reads: aligned bases this close to the split of a split read are not used.
 pub(crate) const JUNCTION_MARGIN: usize = 30;
 /// A clip at least this long is where the rest of a split read went.
 const JUNCTION_MIN_CLIP: u32 = 10;
+
+/// Long reads: aligned bases within this distance of an alignment indel are not used for SNVs.
+pub(crate) const LONG_SNV_INDEL_MARGIN: usize = 2;
+
+fn call_indel_intervals(record: &Record, margin: usize, mut f: impl FnMut(usize, usize)) {
+    let mut q = 0usize;
+    let mut aligned = false;
+    for &op in record.raw_cigar() {
+        let len = (op >> 4) as usize;
+        match op & 0xf {
+            0 | 7 | 8 => {
+                aligned = true;
+                q += len;
+            }
+            1 => {
+                if aligned {
+                    f(q.saturating_sub(margin), q + len + margin);
+                }
+                q += len;
+            }
+            2 if aligned => {
+                f(q.saturating_sub(margin), q + margin);
+            }
+            2 | 3 => {}
+            4 => q += len,
+            _ => {}
+        }
+    }
+}
+
+/// Marks alignment quality slots within `margin` query bases of an internal indel as `sentinel`.
+pub(crate) fn mask_indel_neighbors(record: &Record, errors: &mut [u16], sentinel: u16, margin: usize) {
+    if margin == 0 {
+        return;
+    }
+    let len = errors.len();
+    call_indel_intervals(record, margin, |lo, hi| {
+        for slot in &mut errors[lo.min(len)..hi.min(len)] {
+            *slot = sentinel;
+        }
+    });
+}
+
+/// Whether `qpos` lies within `margin` query bases of an internal alignment indel.
+pub(crate) fn beside_indel(record: &Record, qpos: usize, margin: usize) -> bool {
+    if margin == 0 {
+        return false;
+    }
+    let mut hit = false;
+    call_indel_intervals(record, margin, |lo, hi| {
+        if qpos >= lo && qpos < hi {
+            hit = true;
+        }
+    });
+    hit
+}
+
+/// Half-open query range `[lo, hi)` outside the [`JUNCTION_MARGIN`] bases beside
+/// any split-read join (clip >= [`JUNCTION_MIN_CLIP`] with an `SA` tag).
+/// A read without such a split returns `(0, record.seq_len())`.
+pub(crate) fn junction_bounds(record: &Record) -> (usize, usize) {
+    let cigar = record.raw_cigar();
+    let clip = |ops: &mut dyn Iterator<Item = &u32>| {
+        let (mut total, mut soft) = (0u32, 0u32);
+        for op in ops {
+            match op & 0xf {
+                4 => {
+                    total += op >> 4;
+                    soft += op >> 4;
+                }
+                5 => total += op >> 4,
+                _ => break,
+            }
+        }
+        (total, soft as usize)
+    };
+    let len = record.seq_len();
+    let (lead, lead_soft) = clip(&mut cigar.iter());
+    let (trail, trail_soft) = clip(&mut cigar.iter().rev());
+    if (lead < JUNCTION_MIN_CLIP && trail < JUNCTION_MIN_CLIP) || record.aux(b"SA").is_err() {
+        return (0, len);
+    }
+    let lo = if lead >= JUNCTION_MIN_CLIP {
+        lead_soft + JUNCTION_MARGIN
+    } else {
+        0
+    };
+    let hi = if trail >= JUNCTION_MIN_CLIP {
+        len.saturating_sub(JUNCTION_MARGIN + trail_soft)
+    } else {
+        len
+    };
+    (lo, hi)
+}
 
 /// Whether read offset `qpos` lies within [`JUNCTION_MARGIN`] bases of the
 /// point where a split read (one with a supplementary alignment) leaves this
@@ -34,67 +134,24 @@ const JUNCTION_MIN_CLIP: u32 = 10;
 /// there. A read that is merely clipped (a trimmed primer or adapter) has no
 /// supplementary alignment and loses nothing.
 pub(crate) fn beside_junction(record: &Record, qpos: usize) -> bool {
-    let cigar = record.raw_cigar();
-    let clip = |ops: &mut dyn Iterator<Item = &u32>| {
-        let (mut total, mut soft) = (0u32, 0u32);
-        for op in ops {
-            match op & 0xf {
-                4 => {
-                    total += op >> 4;
-                    soft += op >> 4;
-                }
-                5 => total += op >> 4,
-                _ => break,
-            }
-        }
-        (total, soft as usize)
-    };
-    let (lead, lead_soft) = clip(&mut cigar.iter());
-    let (trail, trail_soft) = clip(&mut cigar.iter().rev());
-    ((lead >= JUNCTION_MIN_CLIP && qpos < lead_soft + JUNCTION_MARGIN)
-        || (trail >= JUNCTION_MIN_CLIP && qpos + JUNCTION_MARGIN + trail_soft >= record.seq_len()))
-        && record.aux(b"SA").is_ok()
+    let (lo, hi) = junction_bounds(record);
+    qpos < lo || qpos >= hi
 }
 
 /// [`beside_junction`] for every offset of one record, with the clips and the supplementary
 /// alignment looked up once (for walks over all bases of a long read).
 pub(crate) fn junction_test(record: &Record) -> impl Fn(usize) -> bool {
-    let cigar = record.raw_cigar();
-    let clip = |ops: &mut dyn Iterator<Item = &u32>| {
-        let (mut total, mut soft) = (0u32, 0u32);
-        for op in ops {
-            match op & 0xf {
-                4 => {
-                    total += op >> 4;
-                    soft += op >> 4;
-                }
-                5 => total += op >> 4,
-                _ => break,
-            }
-        }
-        (total, soft as usize)
-    };
-    let (lead, lead_soft) = clip(&mut cigar.iter());
-    let (trail, trail_soft) = clip(&mut cigar.iter().rev());
-    let split =
-        (lead >= JUNCTION_MIN_CLIP || trail >= JUNCTION_MIN_CLIP) && record.aux(b"SA").is_ok();
-    let len = record.seq_len();
-    move |qpos| {
-        split
-            && ((lead >= JUNCTION_MIN_CLIP && qpos < lead_soft + JUNCTION_MARGIN)
-                || (trail >= JUNCTION_MIN_CLIP && qpos + JUNCTION_MARGIN + trail_soft >= len))
-    }
+    let (lo, hi) = junction_bounds(record);
+    move |qpos| qpos < lo || qpos >= hi
 }
 
 /// An alignment that starts or ends this close outside a primer still counts
 /// as starting or ending in it (ragged ends, a base of adapter).
 const PRIMER_SLACK: u64 = 5;
 
-/// Whether the bases of `record` inside the primer interval `primer` are the
-/// primer itself: the alignment starts or ends in the primer, so the read is a
-/// copy of that amplicon's end. A read that runs through the interval from
-/// outside (the neighbouring amplicon of a tiled scheme) is template there.
-pub(crate) fn from_primer(record: &Record, primer: (u64, u64)) -> bool {
+/// Aligned reference span `(start, exclusive_end)` of `record`.
+#[inline]
+pub(crate) fn aligned_span(record: &Record) -> (u64, u64) {
     let start = record.pos().max(0) as u64;
     let aligned: u64 = record
         .raw_cigar()
@@ -102,7 +159,27 @@ pub(crate) fn from_primer(record: &Record, primer: (u64, u64)) -> bool {
         .filter(|op| matches!(*op & 0xf, 0 | 2 | 3 | 7 | 8))
         .map(|op| u64::from(op >> 4))
         .sum();
-    let end = start + aligned;
+    (start, start + aligned)
+}
+
+/// Whether bases at `pos` of a read spanning `span` lie in a primer at its ends.
+#[inline]
+pub(crate) fn in_primer_end(primers: &[(u64, u64)], span: (u64, u64), pos: u64) -> bool {
+    !primers.is_empty()
+        && crate::reference::interval_in(primers, pos)
+            .is_some_and(|primer| from_primer_span(span, primer))
+}
+
+#[inline]
+fn from_primer_span((start, end): (u64, u64), primer: (u64, u64)) -> bool {
     (start + PRIMER_SLACK >= primer.0 && start < primer.1)
         || (end <= primer.1 + PRIMER_SLACK && end > primer.0)
+}
+
+/// Whether the bases of `record` inside the primer interval `primer` are the
+/// primer itself: the alignment starts or ends in the primer, so the read is a
+/// copy of that amplicon's end. A read that runs through the interval from
+/// outside (the neighbouring amplicon of a tiled scheme) is template there.
+pub(crate) fn from_primer(record: &Record, primer: (u64, u64)) -> bool {
+    from_primer_span(aligned_span(record), primer)
 }

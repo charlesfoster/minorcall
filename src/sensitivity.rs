@@ -221,21 +221,29 @@ pub fn assess(input: &Inputs<'_>) -> Option<Sensitivity> {
             .sum();
         (ok as f64 / input.callable_bases as f64).min(1.0)
     };
-    let mut seen = 0u64;
-    let mut median_depth = 0u32;
-    for (&depth, &n) in input.depth_counts {
-        seen += n;
-        if seen * 2 >= covered {
-            median_depth = depth;
-            break;
-        }
-    }
     let at_min_depth: u64 = input
         .depth_counts
         .iter()
         .filter(|(&depth, _)| depth as usize >= input.min_depth)
         .map(|(_, &n)| n)
         .sum();
+    let (median_target, min_for_median) = if at_min_depth > 0 {
+        (at_min_depth, input.min_depth)
+    } else {
+        (covered, 0)
+    };
+    let mut seen = 0u64;
+    let mut median_depth = 0u32;
+    for (&depth, &n) in input.depth_counts {
+        if (depth as usize) < min_for_median {
+            continue;
+        }
+        seen += n;
+        if seen * 2 >= median_target {
+            median_depth = depth;
+            break;
+        }
+    }
     let sampled: u64 = input.site_limits.values().sum();
     let covered_share = (at_min_depth as f64 / input.callable_bases as f64).min(1.0);
     // Share of callable bases where a true allele of this fraction can pass: the share of sampled
@@ -339,5 +347,26 @@ mod tests {
         assert_eq!(s.detectable_1pct, 0.0);
         // The expected count only just reaches the requirement here, so the chance is about one half.
         assert!((chance_of_at_least(100, 0.10, 10) - 0.5).abs() < 0.1);
+    }
+
+    #[test]
+    fn sparse_panel_median_depth_ignores_sub_threshold_sites() {
+        let counts: BTreeMap<u32, u64> = [(1, 10_000), (500, 500)].into_iter().collect();
+        let input = Inputs {
+            depth_counts: &counts,
+            callable_bases: 100_000,
+            mismatches: 100,
+            observations: 250_000,
+            tests: 1500,
+            alpha: 0.05,
+            min_depth: 20,
+            min_alt_count: 2,
+            min_af: 0.0,
+            dispersion: 0.0,
+            site_limits: &BTreeMap::new(),
+        };
+        let s = assess(&input).unwrap();
+        assert_eq!(s.median_depth, 500);
+        assert!(s.effective_limit < 0.2, "{}", s.effective_limit);
     }
 }

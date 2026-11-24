@@ -736,19 +736,33 @@ pub struct AnnotateSummary {
     pub warnings: Vec<String>,
 }
 
+/// Which command `--phase` runs to build haplotypes inline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PhaseMode {
+    #[default]
+    Haplotype,
+    Reconstruct,
+}
+
 pub struct AnnotateOptions {
     /// BAM the VCF was called from; enables the observed-codon columns.
     pub bam: Option<std::path::PathBuf>,
     pub min_mapq: u8,
     pub min_baseq: u8,
     pub exclude_duplicates: bool,
+    /// Platform override when inspecting `--bam` (`None` = auto).
+    pub platform: Option<crate::preflight::Platform>,
+    /// BED of primer intervals to mask at read ends.
+    pub primers: Option<std::path::PathBuf>,
     /// Table of the residues molecules show at every codon touched by a PASS substitution.
     pub codon_table: Option<std::path::PathBuf>,
-    /// `minorcall haplotype` output, and where to write the combined effect of each haplotype.
+    /// `minorcall haplotype` or `minorcall reconstruct` output, and where to write combined effects.
     pub haplotypes: Option<std::path::PathBuf>,
     pub haplotype_effects: Option<std::path::PathBuf>,
-    /// Run the haplotyping here (with `minorcall haplotype`'s defaults) instead of reading a table.
+    /// Run phasing inline instead of reading a haplotype table.
     pub phase: bool,
+    /// Phasing command to run for `--phase`.
+    pub phase_mode: PhaseMode,
     /// Other PASS alleles within this many bases are counted in INFO/MCDENS.
     pub cluster_window: i64,
     /// Set INFO/MCCLUSTER when at least this many are found (0 = never).
@@ -771,7 +785,14 @@ fn genome_pos(t: &Transcript, idx: usize) -> Option<i64> {
 
 /// The bases a read aligns at three reference positions, each if its quality is high enough: one
 /// pass over the CIGAR, with no allocation, because this runs for every read at every codon.
-fn bases_at(rec: &bam::Record, positions: &[i64; 3], min_baseq: u8) -> [Option<u8>; 3] {
+fn bases_at(
+    rec: &bam::Record,
+    positions: &[i64; 3],
+    min_baseq: u8,
+    primers: &[(u64, u64)],
+    span: (u64, u64),
+    junction: (usize, usize),
+) -> [Option<u8>; 3] {
     let mut found = [None; 3];
     let (seq, qual) = (rec.seq(), rec.qual());
     let (mut r, mut q) = (rec.pos(), 0usize);
@@ -781,9 +802,17 @@ fn bases_at(rec: &bam::Record, positions: &[i64; 3], min_baseq: u8) -> [Option<u
             // M, =, X
             0 | 7 | 8 => {
                 for (slot, &p) in found.iter_mut().zip(positions) {
-                    if r <= p && p < r + n {
+                    if r <= p
+                        && p < r + n
+                        && !bam_io::in_primer_end(primers, span, p as u64)
+                    {
                         let qi = q + (p - r) as usize;
-                        if qi < qual.len() && qi < seq.len() && qual[qi] >= min_baseq {
+                        if qi < qual.len()
+                            && qi < seq.len()
+                            && qi >= junction.0
+                            && qi < junction.1
+                            && bam_io::usable_bq(qual[qi], min_baseq)
+                        {
                             *slot = Some(seq[qi].to_ascii_uppercase());
                         }
                     }
@@ -830,6 +859,7 @@ const OBSERVE_SPAN: i64 = 1_500;
 /// Three reference positions that make up a codon, and where they lie.
 struct Spot {
     tid: u32,
+    contig_idx: usize,
     positions: [i64; 3],
     lo: i64,
     hi: i64,
@@ -839,11 +869,15 @@ struct Spot {
 /// molecule; mates that disagree on a base, deletions inside the codon and low-quality bases make
 /// the molecule uninformative for it. Codons that fall on the same three positions (ORF1a and
 /// ORF1ab) are counted once.
+#[allow(clippy::too_many_arguments)]
 fn observe_codons(
     bam: &mut bam::IndexedReader,
     transcripts: &[Transcript],
     keys: &[(usize, usize)],
     opts: &AnnotateOptions,
+    min_baseq: u8,
+    long_reads: bool,
+    primers: &crate::reference::Intervals,
 ) -> Result<HashMap<(usize, usize), CodonObs>> {
     let header = bam.header().clone();
     let mut spots: Vec<Spot> = Vec::new();
@@ -868,6 +902,7 @@ fn observe_codons(
         let index = *spot_of.entry((tid, positions)).or_insert_with(|| {
             spots.push(Spot {
                 tid,
+                contig_idx: ti,
                 positions,
                 lo: *positions.iter().min().unwrap(),
                 hi: *positions.iter().max().unwrap() + 1,
@@ -884,6 +919,7 @@ fn observe_codons(
     while start < order.len() {
         let first = &spots[order[start]];
         let (tid, lo) = (first.tid, first.lo);
+        let contig_primers = primers.of_contig(&transcripts[first.contig_idx].contig);
         let mut stop = start + 1;
         let mut hi = first.hi;
         while stop < order.len()
@@ -906,6 +942,16 @@ fn observe_codons(
             if bam_io::is_unusable(&rec, opts.min_mapq, opts.exclude_duplicates) {
                 continue;
             }
+            let span = if contig_primers.is_empty() {
+                (0, 0)
+            } else {
+                bam_io::aligned_span(&rec)
+            };
+            let junction = if long_reads {
+                bam_io::junction_bounds(&rec)
+            } else {
+                (0, rec.seq_len())
+            };
             let (from, to) = (rec.pos(), reference_end(&rec));
             let begin = chunk.partition_point(|&i| spots[i].lo + widest <= from);
             let end = chunk.partition_point(|&i| spots[i].lo < to);
@@ -915,7 +961,14 @@ fn observe_codons(
                 if spot.hi <= from {
                     continue;
                 }
-                let bases = bases_at(&rec, &spot.positions, opts.min_baseq);
+                let bases = bases_at(
+                    &rec,
+                    &spot.positions,
+                    min_baseq,
+                    contig_primers,
+                    span,
+                    junction,
+                );
                 if bases.iter().all(Option::is_none) {
                     continue;
                 }
@@ -1247,11 +1300,34 @@ pub fn annotate(
     }
     // Residues the molecules show at the codons the PASS substitutions touch.
     let mut observed: HashMap<(usize, usize), CodonObs> = HashMap::new();
-    if let Some(bam_path) = &opts.bam {
+    let bam_info = match &opts.bam {
+        Some(bam_path) => {
+            let detection = crate::preflight::detect_platform(bam_path, opts.platform)?;
+            let long_reads = detection.reads == crate::config::ReadKind::Long;
+            let min_baseq = detection.qualities.effective_min_baseq(opts.min_baseq);
+            let primers = opts
+                .primers
+                .as_deref()
+                .map(|p| crate::reference::Intervals::read(p, &reference))
+                .transpose()?
+                .unwrap_or_default();
+            Some((bam_path, long_reads, min_baseq, primers))
+        }
+        None => None,
+    };
+    if let Some((bam_path, long_reads, min_baseq, ref primers)) = bam_info {
         let mut bam = bam::IndexedReader::from_path(bam_path)
             .with_context(|| format!("opening {}", bam_path.display()))?;
         let keys: Vec<(usize, usize)> = substitution_codons.keys().copied().collect();
-        observed = observe_codons(&mut bam, &transcripts, &keys, opts)?;
+        observed = observe_codons(
+            &mut bam,
+            &transcripts,
+            &keys,
+            opts,
+            min_baseq,
+            long_reads,
+            primers,
+        )?;
         summary.codons_observed = observed.len() as u64;
         for (key, obs) in &observed {
             let ref_residue = transcripts[key.0]
@@ -1333,22 +1409,51 @@ pub fn annotate(
         bail!("--codon-table needs --bam");
     }
     if opts.phase {
-        let (Some(bam_path), Some(out_path)) = (&opts.bam, &opts.haplotype_effects) else {
+        let (Some((bam_path, long_reads, min_baseq, _)), Some(out_path)) =
+            (&bam_info, &opts.haplotype_effects)
+        else {
             bail!("--phase needs --bam and --haplotype-effects");
         };
         if opts.haplotypes.is_some() {
             bail!("--phase and --haplotypes are alternatives: one computes the haplotypes, the other reads them");
         }
         let (table, _file) = crate::vcf_io::TemporaryVcf::create()?;
+        let max_span = match (long_reads, opts.phase_mode) {
+            (true, _) => crate::preflight::long_read_window(bam_path)?,
+            (false, PhaseMode::Haplotype) => 500,
+            (false, PhaseMode::Reconstruct) => 1000,
+        };
         let phasing = crate::haplotype::HaplotypeConfig {
             min_mapq: opts.min_mapq,
-            min_baseq: opts.min_baseq,
+            min_baseq: *min_baseq,
             exclude_duplicates: opts.exclude_duplicates,
-            long_reads: crate::preflight::detect_platform(bam_path, None)?.reads
-                == crate::config::ReadKind::Long,
+            max_span,
+            min_haplotype_fraction: if *long_reads && opts.phase_mode == PhaseMode::Reconstruct {
+                0.005
+            } else {
+                0.01
+            },
+            long_reads: *long_reads,
+            primers: opts.primers.clone(),
             ..Default::default()
         };
-        crate::haplotype::run(reference_path, bam_path, vcf, &table.0, &phasing)?;
+        match opts.phase_mode {
+            PhaseMode::Haplotype => {
+                crate::haplotype::run(reference_path, bam_path, vcf, &table.0, &phasing)?;
+            }
+            PhaseMode::Reconstruct => {
+                let rec = crate::reconstruct::ReconstructConfig {
+                    reads: phasing,
+                    max_haplotypes: 12,
+                    error_rate: 0.01,
+                    keep_local: false,
+                    read_assignments: None,
+                    fasta: None,
+                    fasta_mode: Default::default(),
+                };
+                crate::reconstruct::run(reference_path, bam_path, vcf, &table.0, &rec)?;
+            }
+        }
         write_haplotype_effects(&table.0, out_path, &transcripts, &mut summary)?;
     } else if let Some(path) = &opts.haplotypes {
         let Some(out_path) = &opts.haplotype_effects else {

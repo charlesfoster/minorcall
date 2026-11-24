@@ -45,7 +45,7 @@ A bioconda recipe is in `packaging/bioconda/` for when a release is tagged.
 
 Short indels are called by default, because a substitutions-only default would silently miss events such as the spike furin-site deletion in cell-culture passages. They are the less validated half of the tool and a main source of low-fraction noise: one-base insertions and deletions beside homopolymer runs (polymerase or reverse-transcriptase slippage) recur at the same sites at 1 to 3% in amplicon and RT-PCR data. Indel records carry `HRUN`/`HRUNB`, the report counts the PASS indels that look like slippage, and you can drop them with `bcftools view -e 'INFO/HRUN>=3 && INFO/AF<0.03'`, or skip indels with `--no-indels`.
 
-Error rates for substitutions and for indels are learned from the sample itself, in passes over the BAM before calling; nothing is written to disk and no tags are needed. Chunking, pileup depth limits and the other tuning values are fixed internals.
+Error rates for substitutions and for indels are learned from the sample itself, in passes over the BAM before calling; no tags are needed, and nothing is written to disk except a temporary BAM in the system temp directory (deleted when the run finishes) when constant base qualities are rebuilt from the alignment. Chunking, pileup depth limits and the other tuning values are fixed internals.
 
 ## Output
 

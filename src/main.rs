@@ -60,6 +60,14 @@ enum StrandTestArg {
     Both,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum PhaseModeArg {
+    /// Local read-backed blocks (`minorcall haplotype`)
+    Haplotype,
+    /// Mixture-model extended haplotypes (`minorcall reconstruct`)
+    Reconstruct,
+}
+
 #[derive(Clone, ValueEnum)]
 enum OutputFormatArg {
     Vcf,
@@ -156,10 +164,20 @@ struct AnnotateArgs {
     haplotype_effects: Option<PathBuf>,
     /// Phase reads inline (requires --bam and --haplotype-effects).
     ///
-    /// The same as `minorcall haplotype` with its defaults followed by --haplotypes. Use the
-    /// separate command to change its settings or to keep the haplotype table.
+    /// Runs `minorcall haplotype` (or `minorcall reconstruct` with `--phase-mode reconstruct`) with
+    /// platform-appropriate defaults followed by `--haplotypes`. Use the separate command to change
+    /// all of its settings or to keep the haplotype table.
     #[arg(long, requires_all = ["bam", "haplotype_effects"], conflicts_with = "haplotypes")]
     phase: bool,
+    /// Phasing method used with `--phase`.
+    #[arg(long, value_enum, default_value = "haplotype")]
+    phase_mode: PhaseModeArg,
+    /// Sequencing platform for `--bam` (short vs long reads, window span, split-read and near-indel filtering).
+    #[arg(long, value_enum, default_value = "auto")]
+    platform: PlatformArg,
+    /// BED of primer intervals to mask at read ends when reading `--bam`.
+    #[arg(long)]
+    primers: Option<PathBuf>,
     /// Minimum mapping quality.
     #[arg(long, default_value_t = 20)]
     min_mapq: u8,
@@ -522,6 +540,15 @@ fn main() -> Result<()> {
     }
 }
 
+fn to_platform(platform: PlatformArg) -> Option<Platform> {
+    match platform {
+        PlatformArg::Auto => None,
+        PlatformArg::Illumina => Some(Platform::Illumina),
+        PlatformArg::Ont => Some(Platform::Nanopore),
+        PlatformArg::Hifi => Some(Platform::HiFi),
+    }
+}
+
 fn run_annotate(args: AnnotateArgs) -> Result<()> {
     if let Some(path) = &args.write_csq_gff {
         minorcall::annotate::write_csq_gff(&args.reference, &args.gff, path)?;
@@ -531,10 +558,16 @@ fn run_annotate(args: AnnotateArgs) -> Result<()> {
         min_mapq: args.min_mapq,
         min_baseq: args.min_baseq,
         exclude_duplicates: !args.include_duplicates,
+        platform: to_platform(args.platform),
+        primers: args.primers,
         codon_table: args.codon_table,
         haplotypes: args.haplotypes,
         haplotype_effects: args.haplotype_effects,
         phase: args.phase,
+        phase_mode: match args.phase_mode {
+            PhaseModeArg::Haplotype => minorcall::annotate::PhaseMode::Haplotype,
+            PhaseModeArg::Reconstruct => minorcall::annotate::PhaseMode::Reconstruct,
+        },
         cluster_window: args.cluster_window,
         cluster_min: args.cluster_min,
     };
@@ -546,25 +579,9 @@ fn run_annotate(args: AnnotateArgs) -> Result<()> {
     Ok(())
 }
 
-/// The window for haplotypes of long reads when `--max-span` is not given: four times the median
-/// aligned read length, at least 2000 and at most 5000 bases. Phase is chained from the reads, so
-/// a window of a few read lengths is enough, and a wider one only admits patterns made by the
-/// differing ends of short reads.
-fn long_read_window(bam: &std::path::Path) -> Result<i64> {
-    Ok((4 * minorcall::preflight::median_aligned_length(bam)?).clamp(2000, 5000))
-}
-
 /// The kind of reads of `bam`, from `--platform` or the alignments.
 fn detect(platform: &PlatformArg, bam: &std::path::Path) -> Result<ReadDetection> {
-    minorcall::preflight::detect_platform(
-        bam,
-        match platform {
-            PlatformArg::Auto => None,
-            PlatformArg::Illumina => Some(Platform::Illumina),
-            PlatformArg::Ont => Some(Platform::Nanopore),
-            PlatformArg::Hifi => Some(Platform::HiFi),
-        },
-    )
+    minorcall::preflight::detect_platform(bam, to_platform(*platform))
 }
 
 /// The kind of reads of `bam`; the platform line goes to stderr unless `quiet`.
@@ -591,7 +608,7 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
             exclude_duplicates: !args.include_duplicates,
             max_span: match (args.max_span, long_reads) {
                 (Some(span), _) => span,
-                (None, true) => long_read_window(&args.bam)?,
+                (None, true) => minorcall::preflight::long_read_window(&args.bam)?,
                 (None, false) => 1000,
             },
             min_molecules: args.min_molecules,
@@ -635,7 +652,7 @@ fn run_haplotype(args: HaplotypeArgs) -> Result<()> {
         exclude_duplicates: !args.include_duplicates,
         max_span: match (args.max_span, long_reads) {
             (Some(span), _) => span,
-            (None, true) => long_read_window(&args.bam)?,
+            (None, true) => minorcall::preflight::long_read_window(&args.bam)?,
             (None, false) => 500,
         },
         min_molecules: args.min_molecules,

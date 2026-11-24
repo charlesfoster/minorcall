@@ -98,10 +98,14 @@ impl Intervals {
     }
     /// The (merged) interval that holds `pos`.
     pub(crate) fn interval(&self, contig: &str, pos: u64) -> Option<(u64, u64)> {
-        let intervals = self.0.get(contig)?;
-        let i = intervals.partition_point(|&(start, _)| start <= pos);
-        (i > 0 && pos < intervals[i - 1].1).then(|| intervals[i - 1])
+        interval_in(self.of_contig(contig), pos)
     }
+}
+
+/// The interval in a sorted, merged slice that holds `pos`.
+pub(crate) fn interval_in(intervals: &[(u64, u64)], pos: u64) -> Option<(u64, u64)> {
+    let i = intervals.partition_point(|&(start, _)| start <= pos);
+    (i > 0 && pos < intervals[i - 1].1).then(|| intervals[i - 1])
 }
 
 pub(crate) fn read_fasta(path: &Path) -> Result<(Vec<String>, Reference)> {

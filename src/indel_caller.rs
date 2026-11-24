@@ -16,7 +16,7 @@ use crate::artifact::{self, ReadEvidence};
 use crate::bam_io;
 use crate::chunk::ChunkContext;
 use crate::error_model;
-use crate::indel::{self, cigar_events, haplotype, left_aligned, mapping_error, Event};
+use crate::indel::{self, cigar_events, cigar_events_at, haplotype, left_aligned, mapping_error, Event};
 use crate::indel_candidate::IndelCandidate;
 use crate::indel_model::{Candidate, IndelModel, SPAN_FLANK};
 use crate::read_identity::{molecule_key, KeyMap};
@@ -141,6 +141,7 @@ struct Locus<'a> {
     /// Combinations of `tracked` (as indices into it) that reads spanning `reach` show in their
     /// alignments, and how many such reads there are.
     combinations: HashMap<Vec<u8>, u32>,
+    applied_combinations: Vec<Vec<usize>>,
     spanning: u32,
     /// The neighbours (indices) whose single readings are among the readings.
     near: Vec<usize>,
@@ -367,6 +368,7 @@ impl<'a> Locus<'a> {
             reach,
             tracked,
             combinations: HashMap::new(),
+            applied_combinations: Vec::new(),
             spanning: 0,
             near,
         })
@@ -548,12 +550,18 @@ impl ReadView {
         bases.make_ascii_uppercase();
         let mut usable = (0, bases.len());
         if aligned.0 <= aligned.1 {
-            let junction = crate::bam_io::junction_test(record);
-            if long_reads || (aligned.0 > 0 && junction(0)) {
-                usable.0 = aligned.0;
-            }
-            if long_reads || (aligned.1 < bases.len() && junction(bases.len() - 1)) {
-                usable.1 = aligned.1;
+            if long_reads {
+                let (j_lo, j_hi) = crate::bam_io::junction_bounds(record);
+                usable.0 = aligned.0.max(j_lo).min(aligned.1);
+                usable.1 = aligned.1.min(j_hi).max(usable.0);
+            } else {
+                let junction = crate::bam_io::junction_test(record);
+                if aligned.0 > 0 && junction(0) {
+                    usable.0 = aligned.0;
+                }
+                if aligned.1 < bases.len() && junction(bases.len() - 1) {
+                    usable.1 = aligned.1;
+                }
             }
         }
         let spans = long_reads.then(|| {
@@ -615,8 +623,10 @@ fn classify(read: &ReadView, locus: &Locus, undecided: &mut u64) -> Option<Verdi
             .filter_map(|step| usize::try_from(target as i64 + outward * step).ok())
             .find_map(|p| read.query_at(p).map(|q| (p, q)))
     };
-    let left = anchor(locus.left, -1).filter(|&(_, q)| q + 1 >= read.aligned.0 + MIN_ANCHOR_BASES);
-    let right = anchor(locus.right, 1).filter(|&(_, q)| read.aligned.1 >= q + MIN_ANCHOR_BASES);
+    let left =
+        anchor(locus.left, -1).filter(|&(_, q)| q + 1 >= read.aligned.0.max(read.usable.0) + MIN_ANCHOR_BASES);
+    let right =
+        anchor(locus.right, 1).filter(|&(_, q)| read.aligned.1.min(read.usable.1) >= q + MIN_ANCHOR_BASES);
     // The side with more of the read behind it is the one to trust.
     let forward = match (left, right) {
         (Some((_, ql)), Some((_, qr))) => ql + 1 - read.aligned.0 >= read.aligned.1 - qr,
@@ -752,8 +762,9 @@ fn within_callable(ctx: &ChunkContext, start: usize, len: usize) -> bool {
         })
 }
 
-/// A tested allele and, when the linkage rescue may want them, which molecules carry it.
-pub(crate) type Tested = (IndelCandidate, Option<KeyMap<Shows>>);
+/// A tested allele, the neighbour-indel combinations applied in its evaluation, and
+/// (when control/linkage checks may want them) which molecules carry it.
+pub(crate) type Tested = (IndelCandidate, Vec<Vec<usize>>, Option<KeyMap<Shows>>);
 
 /// Test one allele on the molecules gathered for it.
 fn judge(
@@ -895,7 +906,12 @@ fn judge(
             .map(|(&key, m)| (key, m.shows))
             .collect()
     });
-    Ok(Some((tested, carriers)))
+    let applied_combinations = if cfg.controls.is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut locus.applied_combinations)
+    };
+    Ok(Some((tested, applied_combinations, carriers)))
 }
 
 /// Exclusive reference end of an alignment, from the raw CIGAR.
@@ -1015,19 +1031,46 @@ fn gather(
     Ok(())
 }
 
+fn apply_combinations<'a>(
+    reference: &[u8],
+    all: &'a [Candidate],
+    locus: &mut Locus<'a>,
+    caps: &dyn Fn(&[u32]) -> Vec<[u8; 4]>,
+    combinations: Vec<Vec<usize>>,
+) {
+    if combinations.is_empty() {
+        return;
+    }
+    let Some(&index) = locus.tracked.first() else {
+        return;
+    };
+    let mut avoid: Vec<usize> = combinations.iter().flatten().copied().collect();
+    avoid.sort_unstable();
+    avoid.dedup();
+    if let Some(mut moved) = Locus::new(reference, index, all, caps, &avoid) {
+        moved.tracked = std::mem::take(&mut locus.tracked);
+        *locus = moved;
+    }
+    locus.add_combinations(reference, all, caps, &combinations);
+    locus.applied_combinations = combinations;
+}
+
 /// Count, for each locus that follows combinations, which of its tracked candidates the
 /// alignments of the reads spanning its reach show together, then add the common combinations
-/// as readings.
+/// (plus any `extra` combinations carried over from the sample) as readings.
 fn observe_combinations<'a>(
     bam: &mut bam::IndexedReader,
     ctx: &ChunkContext,
     all: &'a [Candidate],
     loci: &mut [Locus<'a>],
     caps: &dyn Fn(&[u32]) -> Vec<[u8; 4]>,
+    extra: &[&[Vec<usize>]],
 ) -> Result<()> {
     let (chunk, cfg) = (ctx.chunk, ctx.cfg);
+    let contig_primers = ctx.primers.of_contig(chunk.id);
+    let long_reads = cfg.reads == crate::config::ReadKind::Long;
     let mut wanted: Vec<usize> = (0..loci.len())
-        .filter(|&i| !loci[i].tracked.is_empty())
+        .filter(|&i| !loci[i].tracked.is_empty() || !extra.get(i).is_none_or(|e| e.is_empty()))
         .collect();
     if wanted.is_empty() {
         return Ok(());
@@ -1044,6 +1087,16 @@ fn observe_combinations<'a>(
         if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates) {
             continue;
         }
+        let span = if contig_primers.is_empty() {
+            (0, 0)
+        } else {
+            bam_io::aligned_span(&record)
+        };
+        let junction = if long_reads {
+            bam_io::junction_bounds(&record)
+        } else {
+            (0, record.seq_len())
+        };
         let (pos, end) = (
             record.pos().max(0) as usize,
             reference_end(&record) as usize,
@@ -1065,13 +1118,21 @@ fn observe_combinations<'a>(
             if locus.reach.1 > end {
                 continue;
             }
+            if locus.tracked.is_empty() {
+                continue;
+            }
             if !decoded {
                 decoded = true;
                 shown.clear();
-                cigar_events(&record, chunk.seq, cfg.max_indel_len, &mut 0, |e| {
-                    if let Some(e) = left_aligned(&e, chunk.seq) {
-                        if let Ok(k) = all.binary_search_by(|c| c.event.cmp(&e)) {
-                            shown.push(k);
+                cigar_events_at(&record, chunk.seq, cfg.max_indel_len, &mut 0, |e, q| {
+                    if q >= junction.0
+                        && q < junction.1
+                        && !bam_io::in_primer_end(contig_primers, span, e.start as u64)
+                    {
+                        if let Some(e) = left_aligned(&e, chunk.seq) {
+                            if let Ok(k) = all.binary_search_by(|c| c.event.cmp(&e)) {
+                                shown.push(k);
+                            }
                         }
                     }
                 });
@@ -1086,24 +1147,26 @@ fn observe_combinations<'a>(
         }
     }
     for &i in &wanted {
-        let index = loci[i].tracked[0];
-        let mut combinations = loci[i].chosen_combinations(all);
-        // Each combination is judged with the anchors moved off its own events.
-        combinations.retain(|combo| {
-            Locus::new(chunk.seq, index, all, caps, combo)
-                .is_some_and(|l| !l.slipped(chunk.seq, all, caps, combo))
-        });
-        if combinations.is_empty() {
-            continue;
+        let mut combinations = if loci[i].tracked.is_empty() {
+            Vec::new()
+        } else {
+            let index = loci[i].tracked[0];
+            let mut found = loci[i].chosen_combinations(all);
+            // Each combination is judged with the anchors moved off its own events.
+            found.retain(|combo| {
+                Locus::new(chunk.seq, index, all, caps, combo)
+                    .is_some_and(|l| !l.slipped(chunk.seq, all, caps, combo))
+            });
+            found
+        };
+        if let Some(sample_combos) = extra.get(i) {
+            for combo in *sample_combos {
+                if !combinations.contains(combo) {
+                    combinations.push(combo.clone());
+                }
+            }
         }
-        let mut avoid: Vec<usize> = combinations.iter().flatten().copied().collect();
-        avoid.sort_unstable();
-        avoid.dedup();
-        if let Some(mut moved) = Locus::new(chunk.seq, index, all, caps, &avoid) {
-            moved.tracked = std::mem::take(&mut loci[i].tracked);
-            loci[i] = moved;
-        }
-        loci[i].add_combinations(chunk.seq, all, caps, &combinations);
+        apply_combinations(chunk.seq, all, &mut loci[i], caps, combinations);
     }
     Ok(())
 }
@@ -1125,7 +1188,7 @@ pub(crate) fn call_indels(
         .filter_map(|i| Locus::new(chunk.seq, i, all, &caps, &[]))
         .filter(|l| within_callable(ctx, l.vcf.pos - 1, l.vcf.reference.len()))
         .collect();
-    observe_combinations(bam, ctx, all, &mut loci, &caps)?;
+    observe_combinations(bam, ctx, all, &mut loci, &caps, &[])?;
     let mut tested = Vec::new();
     // A locus is judged as soon as the reads have moved past it, which frees its molecules.
     gather(bam, ctx, &mut loci, |_, locus| {
@@ -1141,18 +1204,23 @@ pub(crate) fn control_counts(
     control: &mut bam::IndexedReader,
     ctx: &ChunkContext,
     model: &IndelModel,
-    events: &[&Event],
+    events: &[(&Event, &[Vec<usize>])],
 ) -> Result<Vec<(usize, usize)>> {
     let all = model.candidates(ctx.chunk.tid);
     let caps = |positions: &[u32]| model.mismatch_caps(ctx.chunk.tid, positions, MISMATCH_CAP);
-    let mut loci: Vec<Locus> = events
-        .iter()
-        .filter_map(|event| {
-            let i = all.binary_search_by(|c| c.event.cmp(event)).ok()?;
-            Locus::new(ctx.chunk.seq, i, all, &caps, &[])
-        })
-        .collect();
-    observe_combinations(control, ctx, all, &mut loci, &caps)?;
+    let mut loci = Vec::with_capacity(events.len());
+    let mut extra = Vec::with_capacity(events.len());
+    for &(event, combos) in events {
+        if let Some(locus) = all
+            .binary_search_by(|c| c.event.cmp(event))
+            .ok()
+            .and_then(|i| Locus::new(ctx.chunk.seq, i, all, &caps, &[]))
+        {
+            loci.push(locus);
+            extra.push(combos);
+        }
+    }
+    observe_combinations(control, ctx, all, &mut loci, &caps, &extra)?;
     let mut counts = vec![(0, 0); loci.len()];
     gather(control, ctx, &mut loci, |i, locus| {
         let molecules = std::mem::take(&mut locus.molecules);

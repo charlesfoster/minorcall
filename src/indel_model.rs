@@ -16,7 +16,7 @@ use crate::bam_io;
 use crate::chunk::Chunk;
 use crate::config::{CallerConfig, ReadKind};
 use crate::error_model::{estimate_dispersion_censored, fold_of, Censoring, FOLDS};
-use crate::indel::{cigar_events, haplotype, left_aligned, Event};
+use crate::indel::{cigar_events_at, haplotype, left_aligned, Event};
 use crate::reference::{base_index, is_acgt, Intervals};
 use crate::run_length::{self, Run, RunEvidence, RunLengthModel};
 use anyhow::{Context, Result};
@@ -420,7 +420,12 @@ fn spanning(depth: &[u32], ends: &[u32], a: usize, b: usize) -> u32 {
 }
 
 /// Read depth over the chunk and the indels whose aligned position lies in it.
-fn scan_chunk(reader: &mut bam::IndexedReader, chunk: &Chunk, cfg: &CallerConfig) -> Result<Scan> {
+fn scan_chunk(
+    reader: &mut bam::IndexedReader,
+    chunk: &Chunk,
+    primers: &Intervals,
+    cfg: &CallerConfig,
+) -> Result<Scan> {
     let (start, end) = (chunk.start as usize, chunk.end as usize);
     let mut steps = vec![0i32; end - start + 1];
     let mut scan = Scan {
@@ -432,6 +437,7 @@ fn scan_chunk(reader: &mut bam::IndexedReader, chunk: &Chunk, cfg: &CallerConfig
         runs: Vec::new(),
     };
     let long_reads = cfg.reads == ReadKind::Long;
+    let contig_primers = primers.of_contig(chunk.id);
     if long_reads {
         scan.runs = run_length::chunk_runs(chunk.seq, start, end);
     }
@@ -445,17 +451,34 @@ fn scan_chunk(reader: &mut bam::IndexedReader, chunk: &Chunk, cfg: &CallerConfig
         if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates) {
             continue;
         }
+        let span = if contig_primers.is_empty() {
+            (0, 0)
+        } else {
+            bam_io::aligned_span(&record)
+        };
+        let junction = if long_reads {
+            bam_io::junction_bounds(&record)
+        } else {
+            (0, record.seq_len())
+        };
         if long_reads {
+            let mask = run_length::ReadMask {
+                primers: contig_primers,
+                span,
+                junction,
+            };
             run_length::observe(
                 &mut scan.runs,
                 &record,
                 chunk.seq,
+                &mask,
                 SPAN_FLANK,
                 &mut query_at,
             );
         }
         let (mut ref_pos, mut query_pos) = (record.pos().max(0) as usize, 0usize);
         let mut has_indel = false;
+        let mut unmasked_end: Option<usize> = None;
         let (bases, qualities) = (record.seq(), record.qual());
         for &op in record.raw_cigar() {
             let len = (op >> 4) as usize;
@@ -468,13 +491,30 @@ fn scan_chunk(reader: &mut bam::IndexedReader, chunk: &Chunk, cfg: &CallerConfig
                     }
                     if op & 0xf == 2 {
                         has_indel = true;
+                        for p in lo..hi {
+                            if bam_io::in_primer_end(contig_primers, span, p as u64) {
+                                steps[p - start] -= 1;
+                                steps[p - start + 1] += 1;
+                            } else {
+                                unmasked_end = Some(p + 1);
+                            }
+                        }
                     } else {
                         for p in lo..hi {
                             let q = query_pos + (p - ref_pos);
+                            let masked = bam_io::in_primer_end(contig_primers, span, p as u64)
+                                || q < junction.0
+                                || q >= junction.1;
+                            if masked {
+                                steps[p - start] -= 1;
+                                steps[p - start + 1] += 1;
+                                continue;
+                            }
+                            unmasked_end = Some(p + 1);
                             let base = bases.encoded_base(q);
                             // A, C, G, T are 1, 2, 4, 8 in BAM's encoding.
                             if base.count_ones() == 1
-                                && qualities[q] >= cfg.min_baseq
+                                && bam_io::usable_bq(qualities[q], cfg.min_baseq)
                                 && b"=ACMGRSVTWYHKDBN"[base as usize]
                                     != chunk.seq[p].to_ascii_uppercase()
                             {
@@ -494,19 +534,25 @@ fn scan_chunk(reader: &mut bam::IndexedReader, chunk: &Chunk, cfg: &CallerConfig
                 _ => (),
             }
         }
-        if (start..end).contains(&ref_pos) {
-            scan.ends[ref_pos - start] += 1;
+        if let Some(unmasked) = unmasked_end.filter(|e| (start..end).contains(e)) {
+            scan.ends[unmasked - start] += 1;
         }
         if has_indel {
             let events = &mut scan.events;
             let first = record.pos().max(0) as usize;
-            cigar_events(
+            cigar_events_at(
                 &record,
                 chunk.seq,
                 cfg.max_indel_len,
                 &mut scan.too_long,
-                |e| {
-                    if e.start >= start && e.start < end {
+                |e, q| {
+                    if q < junction.0 || q >= junction.1 {
+                        return;
+                    }
+                    if e.start >= start
+                        && e.start < end
+                        && !bam_io::in_primer_end(contig_primers, span, e.start as u64)
+                    {
                         if let Some(aligned) = left_aligned(&e, chunk.seq) {
                             let spans = first + SPAN_FLANK <= aligned.start
                                 && aligned.span_end(chunk.seq) + SPAN_FLANK <= ref_pos;
@@ -530,7 +576,12 @@ fn scan_chunk(reader: &mut bam::IndexedReader, chunk: &Chunk, cfg: &CallerConfig
     Ok(scan)
 }
 
-fn scan_all(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Result<Vec<Scan>> {
+fn scan_all(
+    bam_path: &Path,
+    chunks: &[Chunk],
+    primers: &Intervals,
+    cfg: &CallerConfig,
+) -> Result<Vec<Scan>> {
     let next = AtomicUsize::new(0);
     let work = || -> Result<Vec<(usize, Scan)>> {
         let mut reader = bam::IndexedReader::from_path(bam_path)
@@ -541,7 +592,7 @@ fn scan_all(bam_path: &Path, chunks: &[Chunk], cfg: &CallerConfig) -> Result<Vec
             let Some(chunk) = chunks.get(i) else {
                 return Ok(mine);
             };
-            mine.push((i, scan_chunk(&mut reader, chunk, cfg)?));
+            mine.push((i, scan_chunk(&mut reader, chunk, primers, cfg)?));
         }
     };
     let workers = cfg.threads.clamp(1, chunks.len().max(1));
@@ -742,9 +793,10 @@ pub(crate) fn train(
     bam_path: &Path,
     chunks: &[Chunk],
     targets: Option<&Intervals>,
+    primers: &Intervals,
     cfg: &CallerConfig,
 ) -> Result<IndelModel> {
-    let scans = scan_all(bam_path, chunks, cfg)?;
+    let scans = scan_all(bam_path, chunks, primers, cfg)?;
     let contigs = chunks.iter().map(|c| c.tid as usize + 1).max().unwrap_or(0);
     let mut depth: Vec<Vec<u32>> = vec![Vec::new(); contigs];
     let mut ends: Vec<Vec<u32>> = vec![Vec::new(); contigs];

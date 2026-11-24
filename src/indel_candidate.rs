@@ -144,7 +144,7 @@ pub(crate) fn finish_indels(
 ) -> Result<()> {
     let (chunk, cfg) = (ctx.chunk, ctx.cfg);
     let mut candidates = Vec::with_capacity(tested.len());
-    for (mut candidate, carriers) in tested {
+    for (mut candidate, combos, carriers) in tested {
         summary.indel_candidate_alleles += 1;
         summary.af_bands.observe(
             true,
@@ -160,9 +160,11 @@ pub(crate) fn finish_indels(
             if let Some(link) = linkage_evidence(
                 bam,
                 chunk.tid,
+                chunk.id,
                 chunk.seq,
                 &candidate,
                 carriers,
+                ctx.primers,
                 cfg,
                 ctx.indel_tests,
             )? {
@@ -171,7 +173,7 @@ pub(crate) fn finish_indels(
                 summary.linkage_rescued_indels += 1;
             }
         }
-        candidates.push((candidate, carriers));
+        candidates.push((candidate, combos, carriers));
     }
     let long_reads = cfg.reads == ReadKind::Long;
     // One- and two-base indels recur at the same sites on long reads, at up to about 20%: below
@@ -183,7 +185,7 @@ pub(crate) fn finish_indels(
             && (c.count as f64) < SMALL_INDEL_FREE_AF * c.depth as f64
             && !c.run.is_some_and(|r| r.carries())
     };
-    for (c, _) in candidates.iter_mut() {
+    for (c, _, _) in candidates.iter_mut() {
         if long_reads && c.shifted {
             c.filters.push("SHIFTED_ALLELE");
         }
@@ -197,7 +199,10 @@ pub(crate) fn finish_indels(
         let passing: Vec<usize> = (0..candidates.len())
             .filter(|&i| candidates[i].0.filters.is_empty())
             .collect();
-        let events: Vec<&Event> = passing.iter().map(|&i| &candidates[i].0.event).collect();
+        let events: Vec<(&Event, &[Vec<usize>])> = passing
+            .iter()
+            .map(|&i| (&candidates[i].0.event, candidates[i].1.as_slice()))
+            .collect();
         let mut seen = vec![Vec::new(); passing.len()];
         for control in controls.iter_mut() {
             for (k, counts) in control_counts(control, ctx, model, &events)?
@@ -223,17 +228,19 @@ pub(crate) fn finish_indels(
             candidate.control = Some(evidence);
         }
     }
-    for (mut candidate, carriers) in candidates {
+    for (mut candidate, _, carriers) in candidates {
         // Long reads: a held indel whose reads are those of one haplotype passes without a control.
         if let Some(carriers) = carriers.filter(|_| haplotype_linkage_eligible(&candidate)) {
             summary.haplotype_linkage_tested_indels += 1;
             let evidence = haplotype_linkage(
                 bam,
                 chunk.tid,
+                chunk.id,
                 chunk.seq,
                 &candidate,
                 &carriers,
                 ctx.indel_model,
+                ctx.primers,
                 cfg,
             )?;
             if let Some(evidence) = evidence {

@@ -8,7 +8,7 @@
 //! filtered `IN_CONTROL` when a control shows it at a comparable fraction.
 
 use crate::bam_io;
-use crate::config::CallerConfig;
+use crate::config::{CallerConfig, ReadKind};
 use crate::read_identity::{molecule_key, KeyMap};
 use anyhow::Result;
 use rust_htslib::bam::{self, Read};
@@ -116,21 +116,26 @@ pub(crate) fn assess(
 }
 
 /// Molecules of a control with a usable base at `pos`, and those showing `alt`.
-/// Mates that disagree are left out, as in the sample.
+/// Mates that disagree are left out, as in the sample; bases from primers or
+/// beside a long split-read junction are excluded as in the sample.
 pub(crate) fn snv_counts(
     control: &mut bam::IndexedReader,
     tid: u32,
     pos: u64,
     alt: u8,
+    primer: Option<(u64, u64)>,
     cfg: &CallerConfig,
 ) -> Result<(usize, usize)> {
     control.fetch((tid, pos as i64, pos as i64 + 1))?;
     let mut bases: KeyMap<Option<u8>> = KeyMap::default();
     let mut record = bam::Record::new();
     let mut scratch = Vec::new();
+    let long_reads = cfg.reads == ReadKind::Long;
     while let Some(result) = control.read(&mut record) {
         result?;
-        if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates) {
+        if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates)
+            || primer.is_some_and(|p| bam_io::from_primer(&record, p))
+        {
             continue;
         }
         let (mut ref_pos, mut query_pos) = (record.pos().max(0) as u64, 0usize);
@@ -157,7 +162,12 @@ pub(crate) fn snv_counts(
         let Some(query) = query else {
             continue;
         };
-        if record.qual().get(query).is_none_or(|&q| q < cfg.min_baseq) {
+        if record
+            .qual()
+            .get(query)
+            .is_none_or(|&q| !bam_io::usable_bq(q, cfg.min_baseq))
+            || (long_reads && bam_io::beside_junction(&record, query))
+        {
             continue;
         }
         let base = record.seq()[query].to_ascii_uppercase();

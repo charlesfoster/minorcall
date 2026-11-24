@@ -4,17 +4,18 @@
 //! base-quality threshold and the quality cells of the error model normally use: which bases are
 //! doubtful. Most doubtful bases can be told from the alignment alone. On reads with real
 //! qualities, three in four bases next to an indel are below Q20 (R9.4.1; one in four elsewhere),
-//! as are bases next to a sporadic mismatch and bases of reads with many differences. Each base
-//! gets Q10 when it sits in or beside an indel (within [`INDEL_REACH`]), within [`MISMATCH_REACH`]
-//! of another base's sporadic mismatch, or in a read with more than [`MAX_READ_DIFFERENCES`]
-//! differences per aligned base; otherwise Q30. A mismatch is sporadic when under
-//! [`SPORADIC_SHARE`] of the reads at its position show the same base, so true variants, even
-//! clustered minor ones, do not mark their neighbours. A base's own mismatch never lowers its own
+//! as are bases beside a sporadic mismatch or sporadic indel and bases of reads with many sporadic
+//! differences. Each base gets Q10 when it sits in or beside a sporadic indel (within [`INDEL_REACH`]),
+//! within [`MISMATCH_REACH`] of another base's sporadic mismatch, or in a read with more than
+//! [`MAX_READ_DIFFERENCES`] sporadic mismatches or indels per aligned base; otherwise Q30. A mismatch
+//! or indel is sporadic when under [`SPORADIC_SHARE`] of the reads at its position show it, so true
+//! variants and divergent strains, even clustered minor ones, do not mark their reads or neighbours.
 //! quality. The error model then learns the rates of the two classes from the sample.
 
 use crate::reference::{read_fasta, Reference};
 use anyhow::{bail, Context, Result};
 use rust_htslib::bam::{self, Read};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,10 +38,12 @@ impl Drop for RequalifiedBam {
     }
 }
 
-/// Mismatch counts per position and base, and depth, of one contig.
+/// Mismatch and indel counts per position and contig.
 struct Tally {
     depth: Vec<u32>,
     alt: Vec<[u32; 4]>,
+    /// Primary-alignment indels: `(ref_pos, is_deletion, len) -> read count`.
+    indels: HashMap<(usize, bool, usize), u32>,
 }
 
 fn base_slot(b: u8) -> Option<usize> {
@@ -53,8 +56,13 @@ fn base_slot(b: u8) -> Option<usize> {
     }
 }
 
+fn has_qualities(rec: &bam::Record) -> bool {
+    let q = rec.qual();
+    !q.is_empty() && !q.iter().all(|&v| v == 255)
+}
+
 fn usable(rec: &bam::Record) -> bool {
-    !rec.is_unmapped() && rec.seq_len() > 0
+    !rec.is_unmapped() && rec.seq_len() > 0 && has_qualities(rec)
 }
 
 /// Writes `bam` with qualities rebuilt from the alignment to a temporary BAM, indexed.
@@ -76,10 +84,14 @@ pub fn requalify(reference: &Path, bam_path: &Path, threads: usize) -> Result<Re
         .iter()
         .map(|r| {
             let n = r.as_ref().map_or(0, Vec::len);
-            Tally { depth: vec![0; n], alt: vec![[0; 4]; n] }
+            Tally {
+                depth: vec![0; n],
+                alt: vec![[0; 4]; n],
+                indels: HashMap::new(),
+            }
         })
         .collect();
-    // Pass 1: depth and mismatching bases per position, primary alignments only.
+    // Pass 1: depth, mismatching bases and indels per position, primary alignments with qualities.
     let mut rec = bam::Record::new();
     while let Some(r) = reader.read(&mut rec) {
         r?;
@@ -90,18 +102,24 @@ pub fn requalify(reference: &Path, bam_path: &Path, threads: usize) -> Result<Re
         let Some(reference) = refs.get(tid).and_then(Option::as_ref) else { continue };
         let tally = &mut tallies[tid];
         let seq = rec.seq().as_bytes();
-        walk(&rec, |q, p| {
-            if let (Some(&rb), Some(&qb)) = (reference.get(p), seq.get(q)) {
-                tally.depth[p] += 1;
-                if qb.to_ascii_uppercase() != rb {
-                    if let Some(s) = base_slot(qb.to_ascii_uppercase()) {
-                        tally.alt[p][s] += 1;
+        walk(
+            &rec,
+            |q, p| {
+                if let (Some(&rb), Some(&qb)) = (reference.get(p), seq.get(q)) {
+                    tally.depth[p] += 1;
+                    if qb.to_ascii_uppercase() != rb {
+                        if let Some(s) = base_slot(qb.to_ascii_uppercase()) {
+                            tally.alt[p][s] += 1;
+                        }
                     }
                 }
-            }
-        });
+            },
+            |p, is_del, len| {
+                *tally.indels.entry((p, is_del, len)).or_default() += 1;
+            },
+        );
     }
-    // Pass 2: rewrite.
+    // Pass 2: rewrite reads that carry qualities; leave `*` (255) records untouched.
     let now = SystemTime::now().duration_since(UNIX_EPOCH).context("system clock")?.as_nanos();
     let path = std::env::temp_dir().join(format!("minorcall-requal-{}-{now}.bam", std::process::id()));
     let out = RequalifiedBam { path };
@@ -131,21 +149,33 @@ pub fn requalify(reference: &Path, bam_path: &Path, threads: usize) -> Result<Re
     Ok(out)
 }
 
-/// Calls `f(query index, reference position)` for every aligned (M, =, X) base.
-fn walk(rec: &bam::Record, mut f: impl FnMut(usize, usize)) {
+/// Calls `on_base(query, ref_pos)` for aligned bases and `on_indel(ref_pos, is_del, len)` for indels.
+fn walk(
+    rec: &bam::Record,
+    mut on_base: impl FnMut(usize, usize),
+    mut on_indel: impl FnMut(usize, bool, usize),
+) {
     let (mut q, mut p) = (0usize, rec.pos().max(0) as usize);
     for op in rec.raw_cigar() {
         let len = (op >> 4) as usize;
         match op & 0xf {
             0 | 7 | 8 => {
                 for i in 0..len {
-                    f(q + i, p + i);
+                    on_base(q + i, p + i);
                 }
                 q += len;
                 p += len;
             }
-            1 | 4 => q += len,
-            2 | 3 => p += len,
+            1 => {
+                on_indel(p, false, len);
+                q += len;
+            }
+            2 => {
+                on_indel(p, true, len);
+                p += len;
+            }
+            4 => q += len,
+            3 => p += len,
             _ => {}
         }
     }
@@ -176,6 +206,18 @@ fn distances(marks: &[bool]) -> Vec<usize> {
     d
 }
 
+fn is_sporadic_indel(tally: &Tally, p: usize, is_del: bool, len: usize) -> bool {
+    let count = tally.indels.get(&(p, is_del, len)).copied().unwrap_or(0);
+    let depth = tally
+        .depth
+        .get(p)
+        .copied()
+        .unwrap_or(0)
+        .max(tally.depth.get(p.saturating_sub(1)).copied().unwrap_or(0))
+        .max(count);
+    (count as f64) < SPORADIC_SHARE * depth as f64
+}
+
 fn rebuilt(rec: &bam::Record, reference: &[u8], tally: &Tally) -> Vec<u8> {
     let seq = rec.seq().as_bytes();
     let n = seq.len();
@@ -191,9 +233,11 @@ fn rebuilt(rec: &bam::Record, reference: &[u8], tally: &Tally) -> Vec<u8> {
                     let (Some(&rb), Some(&qb)) = (reference.get(pi), seq.get(qi)) else { continue };
                     let qb = qb.to_ascii_uppercase();
                     if qb != rb {
-                        differences += 1;
                         let same = base_slot(qb).map_or(0, |s| tally.alt[pi][s]);
-                        sporadic[qi] = (same as f64) < SPORADIC_SHARE * tally.depth[pi] as f64;
+                        if (same as f64) < SPORADIC_SHARE * tally.depth[pi] as f64 {
+                            sporadic[qi] = true;
+                            differences += 1;
+                        }
                     }
                 }
                 q += len;
@@ -201,20 +245,24 @@ fn rebuilt(rec: &bam::Record, reference: &[u8], tally: &Tally) -> Vec<u8> {
                 aligned += len;
             }
             1 => {
-                for flag in &mut indel[q.saturating_sub(1)..(q + len + 1).min(n)] {
-                    *flag = true;
+                if is_sporadic_indel(tally, p, false, len) {
+                    for flag in &mut indel[q.saturating_sub(1)..(q + len + 1).min(n)] {
+                        *flag = true;
+                    }
+                    differences += 1;
                 }
                 q += len;
-                differences += 1;
             }
             2 => {
-                for i in [q.wrapping_sub(1), q] {
-                    if i < n {
-                        indel[i] = true;
+                if is_sporadic_indel(tally, p, true, len) {
+                    for i in [q.wrapping_sub(1), q] {
+                        if i < n {
+                            indel[i] = true;
+                        }
                     }
+                    differences += 1;
                 }
                 p += len;
-                differences += 1;
             }
             4 => q += len,
             3 => p += len,
@@ -236,4 +284,52 @@ fn rebuilt(rec: &bam::Record, reference: &[u8], tally: &Tally) -> Vec<u8> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_htslib::bam::record::{Cigar, CigarString};
+
+    #[test]
+    fn divergent_strain_and_common_indels_keep_high_quality() {
+        let ref_seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT".to_vec();
+        // 52 bp reference; inject 10% shared substitutions + a 40% insertion at pos 26.
+        let mut alt_seq = ref_seq.clone();
+        for pos in [2, 6, 10, 14, 18, 22] {
+            alt_seq[pos] = if alt_seq[pos] == b'A' { b'G' } else { b'A' };
+        }
+        let n_bases = ref_seq.len();
+        let mut tally = Tally {
+            depth: vec![100; n_bases],
+            alt: vec![[0; 4]; n_bases],
+            indels: HashMap::new(),
+        };
+        for pos in [2, 6, 10, 14, 18, 22] {
+            tally.alt[pos][base_slot(alt_seq[pos]).unwrap()] = 50;
+        }
+        tally.indels.insert((26, false, 1), 40);
+        let mut rec = bam::Record::new();
+        let mut with_ins = alt_seq[..26].to_vec();
+        with_ins.push(b'C');
+        with_ins.extend_from_slice(&alt_seq[26..]);
+        let cigar = CigarString(vec![
+            Cigar::Match(26),
+            Cigar::Ins(1),
+            Cigar::Match((n_bases - 26) as u32),
+        ]);
+        rec.set(b"strain_b", Some(&cigar), &with_ins, &vec![20; with_ins.len()]);
+        rec.set_pos(0);
+        let q = rebuilt(&rec, &ref_seq, &tally);
+        assert!(q.iter().all(|&b| b == HIGH), "{q:?}");
+        // Missing-quality record is not usable and thus never overwritten.
+        let mut missing = bam::Record::new();
+        missing.set(
+            b"no_qual",
+            Some(&CigarString(vec![Cigar::Match(n_bases as u32)])),
+            &ref_seq,
+            &vec![255; n_bases],
+        );
+        assert!(!usable(&missing));
+    }
 }

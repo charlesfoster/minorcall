@@ -330,13 +330,22 @@ pub(crate) fn chunk_runs(seq: &[u8], start: usize, end: usize) -> Vec<Run> {
     runs
 }
 
+/// Per-read primer and split-read junction mask for [`observe`].
+pub(crate) struct ReadMask<'a> {
+    pub(crate) primers: &'a [(u64, u64)],
+    pub(crate) span: (u64, u64),
+    pub(crate) junction: (usize, usize),
+}
+
 /// Count, at each of `runs` (sorted) that the read's alignment spans with `flank` aligned bases
 /// either side, how many bases of the run's base the read shows between the reference bases on
 /// either side of the run, when both are aligned and match and only the run's base lies between.
+/// Skips bases at primer ends or beside a split-read join (`mask`).
 pub(crate) fn observe(
     runs: &mut [Run],
     record: &rust_htslib::bam::Record,
     seq: &[u8],
+    mask: &ReadMask<'_>,
     flank: usize,
     query_at: &mut Vec<u32>,
 ) {
@@ -362,9 +371,15 @@ pub(crate) fn observe(
         if run.start + run.len + flank > end {
             break;
         }
-        run.spanning += 1;
         let (left, right) = (run.start - 1 - EDGE, run.start + run.len + EDGE);
         let (ql, qr) = (query_at[left - first], query_at[right - first]);
+        if crate::bam_io::in_primer_end(mask.primers, mask.span, run.start as u64)
+            || (ql != u32::MAX && (ql as usize) < mask.junction.0)
+            || (qr != u32::MAX && (qr as usize) >= mask.junction.1)
+        {
+            continue;
+        }
+        run.spanning += 1;
         if ql == u32::MAX || qr == u32::MAX || (qr as usize) < ql as usize + 2 * EDGE + 1 {
             continue;
         }
