@@ -475,12 +475,14 @@ fn complete(row: &[u8], data: &Patterns, others: &[Vec<u8>], fallback: &[u8]) ->
     loop {
         let informed = known.iter().filter(|&&s| s != MISSING).count();
         let need = informed.min(3);
-        let active_others: Vec<&[u8]> = others
+        let other_diffs: Vec<Vec<usize>> = others
             .iter()
-            .filter(|o| {
-                (0..data.width).any(|s| known[s] != MISSING && o[s] != MISSING && known[s] != o[s])
+            .filter_map(|o| {
+                let cols: Vec<usize> = (0..data.width)
+                    .filter(|&s| known[s] != MISSING && o[s] != MISSING && known[s] != o[s])
+                    .collect();
+                (!cols.is_empty()).then_some(cols)
             })
-            .map(Vec::as_slice)
             .collect();
         let mut votes = vec![[0.0f64; 2]; data.width];
         for (r, &count) in data.rows.iter().zip(&data.counts) {
@@ -495,15 +497,10 @@ fn complete(row: &[u8], data: &Patterns, others: &[Vec<u8>], fallback: &[u8]) ->
                 }
             }
             if agree && shared >= need {
-                let distinguishes = active_others.iter().all(|o| {
-                    (0..data.width).any(|s| {
-                        r[s] != MISSING
-                            && known[s] != MISSING
-                            && o[s] != MISSING
-                            && known[s] != o[s]
-                    })
-                });
-                if !distinguishes {
+                if !other_diffs
+                    .iter()
+                    .all(|cols| cols.iter().any(|&s| r[s] != MISSING))
+                {
                     continue;
                 }
                 for (s, &x) in r.iter().enumerate() {
@@ -629,7 +626,7 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)
             ids: vec![None],
             seed_bits: Vec::new(),
         }
-    } else if cfg.reads.long_reads {
+    } else {
         let fallback = majority_haplotype(data);
         let unseeded = reconstruct(data, cfg, &[]);
         let total: f64 = seeds.iter().map(|s| s.1).sum();
@@ -683,20 +680,6 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)
             ids: (0..seeds.len()).map(Some).collect(),
             seed_bits: seeds.iter().map(|s| s.0.clone()).collect(),
         }
-    } else {
-        let fallback = majority_haplotype(data);
-        let total: f64 = seeds.iter().map(|s| s.1).sum();
-        Model {
-            robust: cfg.reads.long_reads,
-            haps: seeds
-                .iter()
-                .map(|(bits, _)| complete(bits, data, &[], &fallback))
-                .collect(),
-            pi: seeds.iter().map(|s| s.1 / total).collect(),
-            eps: cfg.error_rate,
-            ids: (0..seeds.len()).map(Some).collect(),
-            seed_bits: seeds.iter().map(|s| s.0.clone()).collect(),
-        }
     };
     let mut loglik = fit(&mut model, data, false, 200);
     // Drop seeds the window does not support, weakest first.
@@ -733,26 +716,15 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)
         }
         deficits.sort_by(|a, b| b.1.partial_cmp(&a.1).expect("finite"));
         let mut best: Option<(Vec<u8>, f64, f64)> = None; // haplotype, molecules it explains better, log-likelihood gain
-        for &(idx, _) in deficits
-            .iter()
-            .take(if cfg.reads.long_reads { CANDIDATES } else { 1 })
-        {
+        let n_cand = if cfg.reads.long_reads { CANDIDATES } else { 8 };
+        for &(idx, _) in deficits.iter().take(n_cand) {
             let row = &data.rows[idx];
             let nearest = model
                 .haps
                 .iter()
                 .min_by_key(|h| mismatches(row, h).1)
                 .expect("one haplotype at least");
-            let hap = complete(
-                row,
-                data,
-                if cfg.reads.long_reads {
-                    &model.haps
-                } else {
-                    &[]
-                },
-                nearest,
-            );
+            let hap = complete(row, data, &model.haps, nearest);
             let mask = hap_mask(&hap, data.words);
             let ln_share = (data.counts[idx] / data.total).clamp(0.01, 0.5).ln();
             let (mut better, mut gain) = (0.0, 0.0);
@@ -775,11 +747,6 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)
         }
         let Some((hap, better, _)) = best else {
             break;
-        };
-        let better = if cfg.reads.long_reads {
-            better
-        } else {
-            data.counts[deficits[0].0]
         };
         let share = (better / data.total).clamp(0.01, 0.5);
         let mut candidate = model.clone();
@@ -2535,7 +2502,7 @@ fn assign_reads_and_consensus(
             // frequent of them, and builds that one's consensus: a long row there would otherwise
             // have no depth. (Rarer ones may differ there at alleles not called.)
             let mut alike: Vec<usize> = Vec::new();
-            if !assigned && fits && k > 1 && cfg.reads.long_reads {
+            if !assigned && fits && k > 1 {
                 let same = |h: usize| {
                     mol_states.iter().all(|&(i, s)| {
                         !(s == haplotype::REF || s == haplotype::ALT)
@@ -2950,6 +2917,14 @@ pub fn run(
                 continue;
             }
             let own: Vec<usize> = component.members.iter().map(|&s| i + s).collect();
+            if chains
+                .iter()
+                .rev()
+                .take_while(|c| c.contig == contig)
+                .any(|c| own.iter().all(|s| c.sites.binary_search(s).is_ok()))
+            {
+                continue; // already covered within an earlier chain
+            }
             let mut chain = continues(&chains, &own, &contig, if long { 1 } else { 3 });
             if let Some(c) = chain {
                 if own.iter().all(|s| chains[c].sites.binary_search(s).is_ok()) {
@@ -3231,12 +3206,24 @@ pub fn run(
         } else {
             summary.single += 1;
         }
+        let row = (rare.bits, rare.freq, rare.lo, rare.hi);
+        if !long {
+            if let Some(existing) = blocks
+                .iter_mut()
+                .find(|b| b.contig == rare.contig && b.sites == rare.sites)
+            {
+                if !existing.rows.iter().any(|r| r.0 == row.0) {
+                    existing.rows.push(row);
+                }
+                continue;
+            }
+        }
         blocks.push(Block {
             told: Vec::new(),
             contig: rare.contig,
             sites: rare.sites,
             total: rare.weight / rare.windows as f64,
-            rows: vec![(rare.bits, rare.freq, rare.lo, rare.hi)],
+            rows: vec![row],
         });
     }
     blocks.sort_by(|a, b| (a.sites[0], a.sites.len()).cmp(&(b.sites[0], b.sites.len())));
@@ -4452,6 +4439,184 @@ mod tests {
         let kept = haplotype::load_sites(&vcf_path, &reference, &mut s_keep, true).unwrap();
         assert_eq!(kept.len(), 2);
         assert!(kept.iter().all(|s| s.siblings.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_read_overlapping_snv_del_and_window_dedup() {
+        use rust_htslib::bam::{
+            header::{Header, HeaderRecord},
+            record::{Cigar, CigarString, Record},
+            Format, Writer,
+        };
+        let dir = std::env::temp_dir().join(format!("minorcall_short_up_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let contig = "ctg";
+        // 1500 bp reference with two distant 2-site windows and one overlapping SNV+deletion pair:
+        // - sites at pos0=10 (SNV), 20 (Del of 3 bp across pos0 21..24), 22 (SNV inside that deletion!), 120 (SNV)
+        // - distant 2-site component at pos0=1200, 1240 covered by sliding windows without chaining across 120..1200
+        let ref_seq: Vec<u8> = b"ACGTACGTAC".iter().copied().cycle().take(1500).collect();
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(
+            &ref_path,
+            format!(">{contig}\n{}\n", std::str::from_utf8(&ref_seq).unwrap()),
+        )
+        .unwrap();
+        let alt_base = |b: u8| match b {
+            b'A' => b'C',
+            b'C' => b'G',
+            b'G' => b'T',
+            _ => b'A',
+        };
+        let vcf_path = dir.join("calls.vcf");
+        let mut vcf = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=ctg,length=1500>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        );
+        // 1-based: 11 (SNV), 21 (DEL of 3 bases ref[20..24]->ref[20]), 23 (SNV inside DEL), 121 (SNV), 1201 (SNV), 1241 (SNV)
+        for p0 in [10usize, 119, 1200, 1240] {
+            vcf.push_str(&format!(
+                "{contig}\t{}\t.\t{}\t{}\t.\tPASS\t.\n",
+                p0 + 1,
+                ref_seq[p0] as char,
+                alt_base(ref_seq[p0]) as char
+            ));
+            if p0 == 10 {
+                vcf.push_str(&format!(
+                    "{contig}\t21\t.\t{}\t{}\t.\tPASS\t.\n",
+                    std::str::from_utf8(&ref_seq[20..24]).unwrap(),
+                    ref_seq[20] as char
+                ));
+                vcf.push_str(&format!(
+                    "{contig}\t23\t.\t{}\t{}\t.\tPASS\t.\n",
+                    ref_seq[22] as char,
+                    alt_base(ref_seq[22]) as char
+                ));
+            }
+        }
+        std::fs::write(&vcf_path, vcf).unwrap();
+
+        let mut header = Header::new();
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", contig).push_tag(b"LN", 1500);
+        header.push_record(&sq);
+        let bam_path = dir.join("reads.bam");
+        {
+            let mut writer = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+            let write_read =
+                |w: &mut Writer, name: &str, pos0: i64, seq: &[u8], cigar: CigarString| {
+                    let mut rec = Record::new();
+                    rec.set(name.as_bytes(), Some(&cigar), seq, &vec![30u8; seq.len()]);
+                    rec.set_tid(0);
+                    rec.set_pos(pos0);
+                    rec.set_mapq(60);
+                    w.write(&rec).unwrap();
+                };
+            // Window 1 (0..200): 70 H1 (all ref), 20 H2 (del at 20 + alt at 120), 10 H3 (SNVs at 10 & 22)
+            for idx in 0..70usize {
+                write_read(
+                    &mut writer,
+                    &format!("w1_h1_{idx}"),
+                    0,
+                    &ref_seq[..200],
+                    CigarString(vec![Cigar::Match(200)]),
+                );
+            }
+            for idx in 0..20usize {
+                let mut s = ref_seq[..200].to_vec();
+                s[119] = alt_base(ref_seq[119]);
+                s.drain(21..24);
+                write_read(
+                    &mut writer,
+                    &format!("w1_h2_{idx}"),
+                    0,
+                    &s,
+                    CigarString(vec![Cigar::Match(21), Cigar::Del(3), Cigar::Match(176)]),
+                );
+            }
+            for idx in 0..10usize {
+                let mut s = ref_seq[..200].to_vec();
+                s[10] = alt_base(ref_seq[10]);
+                s[22] = alt_base(ref_seq[22]);
+                write_read(
+                    &mut writer,
+                    &format!("w1_h3_{idx}"),
+                    0,
+                    &s,
+                    CigarString(vec![Cigar::Match(200)]),
+                );
+            }
+            // Reads in 40..100 span only conserved stretch between H1 and H2/H3 -> fill H1 via `alike`
+            for idx in 0..20usize {
+                write_read(
+                    &mut writer,
+                    &format!("mid_shared_{idx}"),
+                    40,
+                    &ref_seq[40..100],
+                    CigarString(vec![Cigar::Match(60)]),
+                );
+            }
+            // Distant 2-site window (1150..1350): covered twice as sliding windows advance; must produce 1 block, not 2
+            for idx in 0..40usize {
+                write_read(
+                    &mut writer,
+                    &format!("w2_h1_{idx}"),
+                    1150,
+                    &ref_seq[1150..1350],
+                    CigarString(vec![Cigar::Match(200)]),
+                );
+            }
+            for idx in 0..20usize {
+                let mut s = ref_seq[1150..1350].to_vec();
+                s[1200 - 1150] = alt_base(ref_seq[1200]);
+                s[1240 - 1150] = alt_base(ref_seq[1240]);
+                write_read(
+                    &mut writer,
+                    &format!("w2_h2_{idx}"),
+                    1150,
+                    &s,
+                    CigarString(vec![Cigar::Match(200)]),
+                );
+            }
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        let out_tsv = dir.join("hap.tsv");
+        let cons_fa = dir.join("cons.fa");
+        let mut c = cfg();
+        c.reads.long_reads = false;
+        c.reads.max_span = 1000;
+        c.fasta = Some(cons_fa.clone());
+        c.fasta_mode = FastaMode::Consensus;
+        let summary = run(&ref_path, &bam_path, &vcf_path, &out_tsv, &c).unwrap();
+        assert_eq!(summary.sites, 6);
+        let tsv = std::fs::read_to_string(&out_tsv).unwrap();
+        let rows: Vec<&str> = tsv.lines().skip(1).collect();
+        // Block 1 has 3 haplotypes (H1 0000, H2 0101, H3 1010) over 4 sites; block 2 has 2 haplotypes over 2 sites (deduplicated).
+        let b1: Vec<&str> = rows.iter().copied().filter(|l| l.starts_with("1\t")).collect();
+        let b2: Vec<&str> = rows.iter().copied().filter(|l| l.starts_with("2\t")).collect();
+        assert_eq!(b1.len(), 3, "expected 3 block-1 haplotypes: {tsv}");
+        assert_eq!(b2.len(), 2, "expected deduplicated 2-site block 2: {tsv}");
+        assert!(rows.iter().all(|l| l.starts_with("1\t") || l.starts_with("2\t")), "unexpected extra block: {tsv}");
+        assert!(b1.iter().any(|l| l.contains("\t0101\t")));
+        assert!(b1.iter().any(|l| l.contains("\t1010\t")));
+
+        let fa = std::fs::read_to_string(&cons_fa).unwrap();
+        // H1 gets shared reads (`alike`), so pos 40..100 is non-N and consensus has no N bases;
+        // H2 has the 3-bp deletion (length 197 vs 200).
+        let mut seqs: Vec<String> = Vec::new();
+        for l in fa.lines() {
+            if l.starts_with('>') {
+                seqs.push(String::new());
+            } else if let Some(last) = seqs.last_mut() {
+                last.push_str(l);
+            }
+        }
+        assert_eq!(seqs.len(), 5);
+        assert_eq!(seqs[0].len(), 200);
+        assert!(!seqs[0].contains('N'));
+        assert_eq!(seqs[1].len(), 197);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

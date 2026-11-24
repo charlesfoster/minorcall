@@ -78,6 +78,22 @@ pub(crate) const INDEL_WIDENING_MAX_AF: f64 = 0.10;
 pub(crate) const LONG_STRAND_MAX_COUNT: usize = 30;
 pub(crate) const LONG_STRAND_ALPHA: f64 = 0.05;
 pub(crate) const LONG_STRAND_MIN_SHARE: f64 = 0.5;
+/// Long reads: filter an indel `MESSY_LOCUS` when at least this fraction of covering
+/// molecules carry neither the reference nor this allele while more than twice as many
+/// carry other alleles/haplotypes as carry this allele (preserving variants at >= 1/3 AF).
+pub(crate) const LONG_MESSY_OTHER_SHARE: f64 = 0.65;
+
+#[inline]
+pub(crate) fn is_messy_locus(
+    reads: crate::config::ReadKind,
+    depth: usize,
+    count: usize,
+    other_depth: usize,
+) -> bool {
+    reads == crate::config::ReadKind::Long
+        && other_depth as f64 >= LONG_MESSY_OTHER_SHARE * depth as f64
+        && other_depth > 2 * count
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shows {
@@ -847,6 +863,10 @@ fn judge(
             filters.push("STRAND_BIAS");
         }
     }
+    let other_depth = depth - ref_depth - count;
+    if is_messy_locus(cfg.reads, depth, count, other_depth) {
+        filters.push("MESSY_LOCUS");
+    }
     let pos0 = locus.vcf.pos as u64 - 1;
     let artifact_info = artifact_info(summary, sor, &filters, || {
         let alt: Vec<_> = support.iter().map(|m| &m.evidence).collect();
@@ -873,7 +893,7 @@ fn judge(
         depth,
         ref_depth,
         count,
-        other_depth: depth - ref_depth - count,
+        other_depth,
         forward,
         reverse,
         p,
@@ -1380,5 +1400,17 @@ mod tests {
         let longer = [&REFERENCE[4..28], b"TT".as_slice(), &REFERENCE[28..50]].concat();
         let cigar = vec![Cigar::Match(24), Cigar::Ins(2), Cigar::Match(22)];
         assert_eq!(shows(&read(4, cigar, &longer), &locus), Some(Shows::Other));
+    }
+
+    #[test]
+    fn long_read_messy_locus_guard_respects_read_kind_and_af() {
+        use crate::config::ReadKind;
+        // Short reads are never filtered by MESSY_LOCUS.
+        assert!(!is_messy_locus(ReadKind::Short, 100, 10, 80));
+        // Long reads with >= 65% other_depth and other_depth > 2 * count are filtered.
+        assert!(is_messy_locus(ReadKind::Long, 100, 10, 65));
+        assert!(!is_messy_locus(ReadKind::Long, 100, 10, 64));
+        // Variants at >= 1/3 allele fraction (other_depth <= 2 * count) are preserved.
+        assert!(!is_messy_locus(ReadKind::Long, 626, 218, 408));
     }
 }

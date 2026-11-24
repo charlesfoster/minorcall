@@ -1,5 +1,5 @@
 {% set name = "minorcall" %}
-{% set version = "0.2.0" %}  # TODO: set to the released version (the tag is v{{ version }})
+{% set version = "0.1.0" %}  # tag is v{{ version }}
 
 package:
   name: {{ name }}

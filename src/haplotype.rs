@@ -279,7 +279,8 @@ pub(crate) fn read_states(
     let mut segments: Vec<(i64, i64, usize)> = Vec::new(); // ref start, ref end, query start
     let mut inserts: Vec<(i64, Vec<u8>)> = Vec::new();
     let mut del_events: Vec<(i64, Vec<u8>)> = Vec::new();
-    let mut large_indels: Vec<(i64, i64)> = Vec::new();
+    let mut large_ins: Vec<(i64, i64, i64)> = Vec::new();
+    let mut large_del: Vec<(i64, i64, i64)> = Vec::new();
     let junction = if cfg.long_reads {
         bam_io::junction_bounds(rec)
     } else {
@@ -294,8 +295,8 @@ pub(crate) fn read_states(
                 q += n as usize;
             }
             Cigar::Ins(n) => {
-                if cfg.long_reads && (want_ins || want_del) && n >= 2 {
-                    large_indels.push((r, r));
+                if cfg.long_reads && want_ins && n >= 2 {
+                    large_ins.push((r, r, i64::from(n)));
                 }
                 if want_ins && q >= junction.0 && q + n as usize <= junction.1 {
                     let bases: Vec<u8> = (q..q + n as usize)
@@ -307,8 +308,8 @@ pub(crate) fn read_states(
                 q += n as usize;
             }
             Cigar::Del(n) => {
-                if cfg.long_reads && (want_ins || want_del) && n >= 2 {
-                    large_indels.push((r, r + i64::from(n)));
+                if cfg.long_reads && want_del && n >= 2 {
+                    large_del.push((r, r + i64::from(n), i64::from(n)));
                 }
                 if want_del && q >= junction.0 && q < junction.1 {
                     let end = ((r + i64::from(n)) as usize).min(reference.len());
@@ -328,15 +329,18 @@ pub(crate) fn read_states(
         let i = segments.partition_point(|&(_, e, _)| e <= a);
         segments.get(i).filter(|&&(s, _, _)| s <= a)
     };
-    let has_large_indel = |lo: i64, hi: i64| {
-        let i = large_indels.partition_point(|&(_, e)| e < lo);
-        large_indels.get(i).is_some_and(|&(s, _)| s <= hi)
+    let has_large_indel = |events: &[(i64, i64, i64)], lo: i64, hi: i64, min_len: i64| {
+        let i = events.partition_point(|&(_, e, _)| e < lo);
+        events[i..]
+            .iter()
+            .take_while(|&&(s, _, _)| s <= hi)
+            .any(|&(_, _, len)| len >= min_len)
     };
     let (first_start, last_end) = (
         segments.first().map_or(0, |x| x.0),
         segments.last().map_or(0, |x| x.1),
     );
-    let clean_ref = |a: i64, b: i64, event_len: i64| {
+    let clean_ref = |a: i64, b: i64, kind: Kind, event_len: i64| {
         holding(a).is_some_and(|&(s, e, qs)| {
             b < e
                 && (!cfg.long_reads
@@ -344,7 +348,13 @@ pub(crate) fn read_states(
                         && (e == last_end || e - 1 - b >= NEAR_INDEL)
                         && (event_len < 2 || {
                             let pad = (event_len + NEAR_INDEL).min(30);
-                            !has_large_indel(a - pad, b + pad)
+                            let min_len = (event_len / 2).max(2);
+                            let events = match kind {
+                                Kind::Ins => &large_ins[..],
+                                Kind::Del => &large_del[..],
+                                Kind::Snv => &[],
+                            };
+                            !has_large_indel(events, a - pad, b + pad, min_len)
                         })
                         && {
                             let qa = qs + (a - s) as usize;
@@ -388,7 +398,12 @@ pub(crate) fn read_states(
                 Kind::Ins => {
                     if inserts.contains(&site.event) {
                         ALT
-                    } else if clean_ref(site.pos0, site.pos0 + 1, site.event.1.len() as i64) {
+                    } else if clean_ref(
+                        site.pos0,
+                        site.pos0 + 1,
+                        Kind::Ins,
+                        site.event.1.len() as i64,
+                    ) {
                         REF
                     } else {
                         NA
@@ -398,7 +413,7 @@ pub(crate) fn read_states(
                     let len = site.event.1.len() as i64;
                     if del_events.contains(&site.event) {
                         ALT
-                    } else if clean_ref(site.pos0, site.pos0 + len, len) {
+                    } else if clean_ref(site.pos0, site.pos0 + len, Kind::Del, len) {
                         REF
                     } else {
                         NA
@@ -902,5 +917,62 @@ mod tests {
         );
         read_states(&err_1, &sites, reference, &long_cfg, &primers, &mut state);
         assert_eq!(state, vec![REF]);
+    }
+
+    #[test]
+    fn long_read_indel_pad_requires_same_kind_and_commensurate_size() {
+        let reference = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
+        let ins_seq = b"GGATCCAA".to_vec();
+        let mut alt = vec![reference[15]];
+        alt.extend_from_slice(&ins_seq);
+        let sites = vec![Site {
+            contig: "ctg".into(),
+            pos0: 15,
+            reference: vec![reference[15]],
+            alt,
+            kind: Kind::Ins,
+            event: (16, ins_seq),
+            siblings: Vec::new(),
+        }];
+        let primers = crate::reference::Intervals::default();
+        let long_cfg = HaplotypeConfig {
+            long_reads: true,
+            ..HaplotypeConfig::default()
+        };
+        let make = |cigar: CigarString, seq: &[u8]| {
+            let mut rec = bam::Record::new();
+            rec.set(b"r", Some(&cigar), seq, &vec![30u8; seq.len()]);
+            rec.set_tid(0);
+            rec.set_pos(0);
+            rec
+        };
+        let mut state = vec![NA; 1];
+
+        // Opposite-kind 8-bp deletion nearby does not mask Kind::Ins REF.
+        let del_seq = [&reference[..22], &reference[30..40]].concat();
+        let opp_del = make(
+            CigarString(vec![Cigar::Match(22), Cigar::Del(8), Cigar::Match(10)]),
+            &del_seq,
+        );
+        read_states(&opp_del, &sites, reference, &long_cfg, &primers, &mut state);
+        assert_eq!(state, vec![REF]);
+
+        // Same-kind 2-bp insertion near an 8-bp insertion (min_len=4) stays REF.
+        let ins2_seq = [&reference[..22], b"GG".as_slice(), &reference[22..40]].concat();
+        let small_ins = make(
+            CigarString(vec![Cigar::Match(22), Cigar::Ins(2), Cigar::Match(18)]),
+            &ins2_seq,
+        );
+        read_states(&small_ins, &sites, reference, &long_cfg, &primers, &mut state);
+        assert_eq!(state, vec![REF]);
+
+        // Same-kind commensurate 4-bp insertion near an 8-bp insertion masks to NA.
+        let ins4_seq = [&reference[..22], b"GGAT".as_slice(), &reference[22..40]].concat();
+        let comm_ins = make(
+            CigarString(vec![Cigar::Match(22), Cigar::Ins(4), Cigar::Match(18)]),
+            &ins4_seq,
+        );
+        read_states(&comm_ins, &sites, reference, &long_cfg, &primers, &mut state);
+        assert_eq!(state, vec![NA]);
     }
 }
