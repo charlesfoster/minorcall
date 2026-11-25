@@ -343,6 +343,9 @@ struct ReconstructArgs {
     /// sites.
     #[arg(long, value_enum)]
     fasta_mode: Option<FastaModeArg>,
+    /// Worker threads (deterministic output order).
+    #[arg(short, long, default_value_t = 1)]
+    threads: usize,
     /// Suppress terminal summary output.
     #[arg(short, long)]
     quiet: bool,
@@ -634,6 +637,7 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
             FastaModeArg::Sites => minorcall::reconstruct::FastaMode::Sites,
             FastaModeArg::Consensus => minorcall::reconstruct::FastaMode::Consensus,
         },
+        threads: args.threads,
     };
     let summary =
         minorcall::reconstruct::run(&args.reference, &args.bam, &args.vcf, &args.output, &cfg)?;

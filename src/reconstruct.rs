@@ -25,6 +25,7 @@ use rust_htslib::bam::{self, Read};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MISSING: u8 = 2;
 const BOOTSTRAP: usize = 100;
@@ -64,6 +65,8 @@ pub struct ReconstructConfig {
     pub fasta: Option<PathBuf>,
     /// How `--fasta` builds haplotype sequences (`sites` vs `consensus`).
     pub fasta_mode: FastaMode,
+    /// Worker threads (0 or 1 runs single-threaded; deterministic output order).
+    pub threads: usize,
 }
 
 #[derive(Debug, Default)]
@@ -144,23 +147,6 @@ impl Patterns {
             pos: Vec::new(),
             sibling_groups: Vec::new(),
             no_new: Vec::new(),
-        }
-    }
-
-    fn with_counts(&self, counts: Vec<f64>) -> Self {
-        let total = counts.iter().sum();
-        Self {
-            width: self.width,
-            words: self.words,
-            rows: self.rows.clone(),
-            obs: self.obs.clone(),
-            alt: self.alt.clone(),
-            seen: self.seen.clone(),
-            counts,
-            total,
-            pos: self.pos.clone(),
-            sibling_groups: self.sibling_groups.clone(),
-            no_new: self.no_new.clone(),
         }
     }
 }
@@ -306,6 +292,17 @@ fn resolve_siblings(
 /// Expectation-maximisation from the model's current values; returns the log-likelihood.
 /// With `fixed` the haplotypes stay as they are and only the weights are refitted; `eps` is never fitted.
 fn fit(model: &mut Model, data: &Patterns, fixed: bool, max_iter: usize) -> f64 {
+    fit_with_counts(model, data, &data.counts, data.total, fixed, max_iter)
+}
+
+fn fit_with_counts(
+    model: &mut Model,
+    data: &Patterns,
+    counts: &[f64],
+    total: f64,
+    fixed: bool,
+    max_iter: usize,
+) -> f64 {
     let (k, width) = (model.haps.len(), data.width);
     let mut previous = f64::NEG_INFINITY;
     let mut loglik = previous;
@@ -315,8 +312,7 @@ fn fit(model: &mut Model, data: &Patterns, fixed: bool, max_iter: usize) -> f64 
         let mut weight = vec![0.0; k];
         let mut votes = vec![[0.0f64; 2]; if fixed { 0 } else { k * width }];
         loglik = 0.0;
-        for i in 0..data.rows.len() {
-            let count = data.counts[i];
+        for (i, &count) in counts.iter().enumerate().take(data.rows.len()) {
             scorer.terms(data, i, &mut terms);
             let lse = log_sum_exp(&terms);
             loglik += count * lse;
@@ -341,7 +337,7 @@ fn fit(model: &mut Model, data: &Patterns, fixed: bool, max_iter: usize) -> f64 
             }
         }
         for h in 0..k {
-            model.pi[h] = (weight[h] / data.total).max(1e-12);
+            model.pi[h] = (weight[h] / total).max(1e-12);
             if !fixed {
                 let locked = model.ids[h].map(|j| model.seed_bits[j].as_slice());
                 for (s, (bit, &[w0, w1])) in model.haps[h]
@@ -561,7 +557,17 @@ fn complete(row: &[u8], data: &Patterns, others: &[Vec<u8>], fallback: &[u8]) ->
 /// haplotype on long reads) while the loss in likelihood is less than what keeping them apart is
 /// worth: a split of one real haplotype, which happens when few molecules span both halves, fits
 /// worse than the whole.
+#[cfg_attr(not(test), allow(dead_code))]
 fn merge_pairs(model: &mut Model, loglik: &mut f64, data: &Patterns) {
+    merge_pairs_with_threads(model, loglik, data, 1);
+}
+
+fn merge_pairs_with_threads(
+    model: &mut Model,
+    loglik: &mut f64,
+    data: &Patterns,
+    threads: usize,
+) {
     let ln_n = data.total.max(2.0).ln();
     loop {
         // Rank the pairs by the likelihood of the merged model before refitting it, and refit only
@@ -610,16 +616,65 @@ fn merge_pairs(model: &mut Model, loglik: &mut f64, data: &Patterns) {
             }
         }
         pairs.sort_by(|x, y| y.0.partial_cmp(&x.0).expect("finite"));
-        let mut best: Option<(f64, Model)> = None;
-        for (_, a, b, mut candidate) in pairs.into_iter().take(3) {
-            let apart = hamming(&model.haps[a], &model.haps[b]);
+        let mut top: Vec<(usize, usize, Model)> = pairs
+            .into_iter()
+            .take(3)
+            .map(|(_, a, b, candidate)| (a, b, candidate))
+            .collect();
+        let cur_ll = *loglik;
+        let model_haps = &model.haps;
+        let eval_cand = |a: usize, b: usize, mut candidate: Model| -> Option<(f64, Model)> {
+            let apart = hamming(&model_haps[a], &model_haps[b]);
             let ll = fit(&mut candidate, data, false, 200);
-            let margin = ll + 0.5 * (1 + apart) as f64 * ln_n - *loglik;
-            if closest_pair(&candidate.haps) > 0
-                && margin > 0.0
-                && best.as_ref().is_none_or(|(m, _)| margin > *m)
-            {
-                best = Some((margin, candidate));
+            let margin = ll + 0.5 * (1 + apart) as f64 * ln_n - cur_ll;
+            (closest_pair(&candidate.haps) > 0 && margin > 0.0).then_some((margin, candidate))
+        };
+        let mut best: Option<(f64, Model)> = None;
+        if threads > 1 && top.len() >= 2 && data.rows.len() >= 64 {
+            let n_workers = threads.min(top.len());
+            let chunk_size = top.len().div_ceil(n_workers);
+            let mut chunks: Vec<Vec<(usize, usize, Model)>> = Vec::with_capacity(n_workers);
+            while !top.is_empty() {
+                let take = top.len().min(chunk_size);
+                let rest = top.split_off(take);
+                chunks.push(top);
+                top = rest;
+            }
+            let eval_ref = &eval_cand;
+            let chunk_bests: Vec<Option<(f64, Model)>> = std::thread::scope(|s| {
+                let handles: Vec<_> = chunks
+                    .into_iter()
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let mut local_best: Option<(f64, Model)> = None;
+                            for (a, b, candidate) in chunk {
+                                if let Some((margin, candidate)) = eval_ref(a, b, candidate) {
+                                    if local_best.as_ref().is_none_or(|(m, _)| margin > *m) {
+                                        local_best = Some((margin, candidate));
+                                    }
+                                }
+                            }
+                            local_best
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("merge_pairs worker"))
+                    .collect()
+            });
+            for (margin, candidate) in chunk_bests.into_iter().flatten() {
+                if best.as_ref().is_none_or(|(m, _)| margin > *m) {
+                    best = Some((margin, candidate));
+                }
+            }
+        } else {
+            for (a, b, candidate) in top {
+                if let Some((margin, candidate)) = eval_cand(a, b, candidate) {
+                    if best.as_ref().is_none_or(|(m, _)| margin > *m) {
+                        best = Some((margin, candidate));
+                    }
+                }
             }
         }
         match best {
@@ -636,7 +691,17 @@ fn merge_pairs(model: &mut Model, loglik: &mut f64, data: &Patterns) {
 ///
 /// With `seeds` (haplotypes carried over from the neighbouring window, partly known) the fit starts
 /// from them, so each keeps its identity; a seed that the data does not support is dropped.
+#[cfg_attr(not(test), allow(dead_code))]
 fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)]) -> Model {
+    reconstruct_with_threads(data, cfg, seeds, cfg.threads.max(1))
+}
+
+fn reconstruct_with_threads(
+    data: &Patterns,
+    cfg: &ReconstructConfig,
+    seeds: &[(Vec<u8>, f64)],
+    threads: usize,
+) -> Model {
     let mut model = if seeds.is_empty() {
         Model {
             robust: cfg.reads.long_reads,
@@ -648,7 +713,7 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)
         }
     } else {
         let fallback = majority_haplotype(data);
-        let unseeded = reconstruct(data, cfg, &[]);
+        let unseeded = reconstruct_with_threads(data, cfg, &[], threads);
         let total: f64 = seeds.iter().map(|s| s.1).sum();
         let mut order: Vec<usize> = (0..seeds.len()).collect();
         order.sort_by(|&a, &b| seeds[b].1.partial_cmp(&seeds[a].1).expect("finite"));
@@ -737,7 +802,8 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)
         deficits.sort_by(|a, b| b.1.partial_cmp(&a.1).expect("finite"));
         let mut best: Option<(Vec<u8>, f64, f64)> = None; // haplotype, molecules it explains better, log-likelihood gain
         let n_cand = if cfg.reads.long_reads { CANDIDATES } else { 8 };
-        for &(idx, _) in deficits.iter().take(n_cand) {
+        let cand_indices: Vec<usize> = deficits.iter().take(n_cand).map(|&(idx, _)| idx).collect();
+        let score_cand = |idx: usize| -> (Vec<u8>, f64, f64) {
             let row = &data.rows[idx];
             let nearest = model
                 .haps
@@ -761,8 +827,44 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)
                     gain += data.counts[i] * (own - old_lse);
                 }
             }
-            if best.as_ref().is_none_or(|b| gain > b.2) {
-                best = Some((hap, better, gain));
+            (hap, better, gain)
+        };
+        if threads > 1 && cand_indices.len() >= 4 && data.rows.len() >= 64 {
+            let n_workers = threads.min(cand_indices.len());
+            let chunk_size = cand_indices.len().div_ceil(n_workers);
+            let score_ref = &score_cand;
+            let chunk_bests: Vec<Option<(Vec<u8>, f64, f64)>> = std::thread::scope(|s| {
+                let handles: Vec<_> = cand_indices
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let mut local_best: Option<(Vec<u8>, f64, f64)> = None;
+                            for &idx in chunk {
+                                let (hap, better, gain) = score_ref(idx);
+                                if local_best.as_ref().is_none_or(|b| gain > b.2) {
+                                    local_best = Some((hap, better, gain));
+                                }
+                            }
+                            local_best
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("candidate scoring worker"))
+                    .collect()
+            });
+            for (hap, better, gain) in chunk_bests.into_iter().flatten() {
+                if best.as_ref().is_none_or(|b| gain > b.2) {
+                    best = Some((hap, better, gain));
+                }
+            }
+        } else {
+            for idx in cand_indices {
+                let (hap, better, gain) = score_cand(idx);
+                if best.as_ref().is_none_or(|b| gain > b.2) {
+                    best = Some((hap, better, gain));
+                }
             }
         }
         let Some((hap, better, _)) = best else {
@@ -800,7 +902,7 @@ fn reconstruct(data: &Patterns, cfg: &ReconstructConfig, seeds: &[(Vec<u8>, f64)
         model = candidate;
         loglik = candidate_loglik;
     }
-    merge_pairs(&mut model, &mut loglik, data);
+    merge_pairs_with_threads(&mut model, &mut loglik, data, threads);
     model
 }
 
@@ -836,15 +938,23 @@ impl XorShift {
 /// Long reads: posterior share weighted by informed sites (`data.seen`) approximates base/depth
 /// share rather than unweighted molecule counts; short reads keep molecule counts unchanged.
 fn site_weighted_pi(model: &Model, data: &Patterns) -> Vec<f64> {
-    if !model.robust || model.haps.len() <= 1 || data.total <= 0.0 {
+    site_weighted_pi_with_counts(model, data, &data.counts, data.total)
+}
+
+fn site_weighted_pi_with_counts(
+    model: &Model,
+    data: &Patterns,
+    counts: &[f64],
+    total: f64,
+) -> Vec<f64> {
+    if !model.robust || model.haps.len() <= 1 || total <= 0.0 {
         return model.pi.clone();
     }
     let k = model.haps.len();
     let scorer = Scorer::new(model, data.words);
     let mut terms = vec![0.0; k];
     let mut weight = vec![0.0; k];
-    for i in 0..data.rows.len() {
-        let count = data.counts[i];
+    for (i, &count) in counts.iter().enumerate().take(data.rows.len()) {
         if count <= 0.0 {
             continue;
         }
@@ -868,21 +978,61 @@ fn site_weighted_pi(model: &Model, data: &Patterns) -> Vec<f64> {
 }
 
 /// 95% percentile interval of each haplotype's frequency, bootstrapping the molecules.
-fn frequency_intervals(model: &Model, data: &Patterns, seed: u64) -> Vec<(f64, f64)> {
+fn frequency_intervals(
+    model: &Model,
+    data: &Patterns,
+    seed: u64,
+    threads: usize,
+) -> Vec<(f64, f64)> {
     let mut rng = XorShift(seed | 1);
-    let mut draws: Vec<Vec<f64>> = vec![Vec::with_capacity(BOOTSTRAP); model.haps.len()];
+    let mut samples: Vec<(Vec<f64>, f64)> = Vec::with_capacity(BOOTSTRAP);
     for _ in 0..BOOTSTRAP {
         let counts: Vec<f64> = data.counts.iter().map(|&c| rng.poisson(c)).collect();
         let total: f64 = counts.iter().sum();
-        if total < 1.0 {
-            continue;
+        if total >= 1.0 {
+            samples.push((counts, total));
         }
-        let sample = data.with_counts(counts);
+    }
+    let eval_sample = |counts: &[f64], total: f64| -> Vec<f64> {
         let mut replicate = model.clone();
-        fit(&mut replicate, &sample, true, 60);
-        let pi = site_weighted_pi(&replicate, &sample);
-        for (h, p) in pi.iter().enumerate() {
-            draws[h].push(*p);
+        fit_with_counts(&mut replicate, data, counts, total, true, 60);
+        site_weighted_pi_with_counts(&replicate, data, counts, total)
+    };
+    let mut draws: Vec<Vec<f64>> = vec![Vec::with_capacity(samples.len()); model.haps.len()];
+    if threads > 1 && samples.len() >= 4 && data.rows.len() >= 32 {
+        let n_workers = threads.min(samples.len());
+        let chunk_size = samples.len().div_ceil(n_workers);
+        let eval_ref = &eval_sample;
+        let chunk_pis: Vec<Vec<Vec<f64>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = samples
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|(counts, total)| eval_ref(counts, *total))
+                            .collect::<Vec<Vec<f64>>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("bootstrap worker"))
+                .collect()
+        });
+        for pis in chunk_pis {
+            for pi in pis {
+                for (h, p) in pi.iter().enumerate() {
+                    draws[h].push(*p);
+                }
+            }
+        }
+    } else {
+        for (counts, total) in &samples {
+            let pi = eval_sample(counts, *total);
+            for (h, p) in pi.iter().enumerate() {
+                draws[h].push(*p);
+            }
         }
     }
     draws
@@ -2846,59 +2996,35 @@ fn write_haplotype_fasta(
     Ok(())
 }
 
-pub fn run(
-    reference_path: &Path,
-    bam_path: &Path,
-    vcf_path: &Path,
-    output: &Path,
+struct ContigOutput {
+    blocks: Vec<Block>,
+    windows: usize,
+    chained: usize,
+    single: usize,
+    local: usize,
+    rare: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_contig(
+    bam: &mut bam::IndexedReader,
+    reference: &HashMap<String, Vec<u8>>,
+    primers: &crate::reference::Intervals,
+    sites: &[Site],
+    range: (usize, usize),
+    max_ref: i64,
     cfg: &ReconstructConfig,
-) -> Result<ReconstructSummary> {
-    if !cfg.error_rate.is_finite() || !(0.0..1.0).contains(&cfg.error_rate) || cfg.error_rate == 0.0
-    {
-        bail!("--error-rate must be greater than 0 and less than 1");
-    }
-    let (_, reference) = crate::reference::read_fasta(reference_path)?;
-    let primers = match &cfg.reads.primers {
-        Some(path) => crate::reference::Intervals::read(path, &reference)?,
-        None => crate::reference::Intervals::default(),
-    };
-    let mut hap_summary = haplotype::HaplotypeSummary::default();
-    let mut sites = haplotype::load_sites(vcf_path, &reference, &mut hap_summary, true)?;
-    let mut bam = bam::IndexedReader::from_path(bam_path)
-        .with_context(|| format!("opening {}", bam_path.display()))?;
+    threads: usize,
+) -> Result<ContigOutput> {
     let header = bam.header().clone();
-    let masked = if cfg.reads.long_reads {
-        mask_deleted_sites(&mut bam, &mut sites, &cfg.reads)?
-    } else {
-        0
+    let mut out = ContigOutput {
+        blocks: Vec::new(),
+        windows: 0,
+        chained: 0,
+        single: 0,
+        local: 0,
+        rare: 0,
     };
-    // Long reads write noisy one- and two-base indels (especially homopolymer run lengths or
-    // high-error classes) inconsistently from read to read, so as phasing sites they split true
-    // haplotypes into false near-copies. Sample-clean small indels are kept for phasing; noisy ones
-    // stay in the consensus FASTA, which is built from the reads.
-    let small_indels = if cfg.reads.long_reads {
-        let before = sites.len();
-        sites.retain(|s| {
-            s.kind == haplotype::Kind::Snv || s.event.1.len() > 2 || is_clean_small_indel(s)
-        });
-        before - sites.len()
-    } else {
-        0
-    };
-    let mut summary = ReconstructSummary {
-        masked,
-        small_indels,
-        sites: sites.len(),
-        unsupported: hap_summary.unsupported,
-        conflicting: hap_summary.multiallelic,
-        kept_local: cfg.keep_local,
-        ..Default::default()
-    };
-    let max_ref = sites
-        .iter()
-        .map(|s| s.reference.len() as i64)
-        .max()
-        .unwrap_or(1);
     let mut cache: Option<ReadCache> = None;
     let mut fitted: Vec<Fitted> = Vec::new();
     let mut chains: Vec<Chain> = Vec::new();
@@ -2907,8 +3033,8 @@ pub fn run(
     // Long reads: how far left of a window a join looks for alleles that tell its haplotypes apart.
     let lookback = if long { cfg.reads.max_span } else { 0 };
     let min_fraction = cfg.reads.min_haplotype_fraction;
-    let mut i = 0usize;
-    while i < sites.len() {
+    let mut i = range.0;
+    while i < range.1 {
         let contig = sites[i].contig.clone();
         if cache
             .as_ref()
@@ -2925,18 +3051,18 @@ pub fn run(
                 from -= 1;
             }
             let mut built = ReadCache::build(
-                &mut bam, tid, &reference, &sites, from, &cfg.reads, &primers, max_ref,
+                bam, tid, reference, sites, from, &cfg.reads, primers, max_ref,
             )?;
             if built.to <= i {
                 built = ReadCache::build(
-                    &mut bam, tid, &reference, &sites, i, &cfg.reads, &primers, max_ref,
+                    bam, tid, reference, sites, i, &cfg.reads, primers, max_ref,
                 )?;
             }
             cache = Some(built);
         }
         let cache_ref = cache.as_ref().expect("cache built above");
-        let (j, lo, hi) = haplotype::window_bounds(&sites, i, cfg.reads.max_span);
-        summary.windows += 1;
+        let (j, lo, hi) = haplotype::window_bounds(sites, i, cfg.reads.max_span);
+        out.windows += 1;
         let molecules = molecule_rows(cache_ref, i, j, lo, hi);
         for component in components(&molecules, j + 1 - i, cfg.reads.min_molecules) {
             if component.members.len() < 2 {
@@ -2958,7 +3084,7 @@ pub fn run(
                 }
             }
             // The component's own patterns: molecules that inform at least one of its alleles.
-            let own_data = component_patterns(&molecules, &component.members, &own, &sites, long);
+            let own_data = component_patterns(&molecules, &component.members, &own, sites, long);
             // A haplotype's identity is carried forward only if the window can tell it from the
             // others: of two that agree over the overlap, the rarer is left to be found again.
             let mut carried: Vec<usize> = Vec::new();
@@ -3010,7 +3136,7 @@ pub fn run(
                     if !carried.is_empty() {
                         let rows = molecule_rows(cache_ref, first, j, sites[first].pos0.max(0), hi);
                         let cols: Vec<usize> = wide_sites.iter().map(|&s| s - first).collect();
-                        let mut data = component_patterns(&rows, &cols, &wide_sites, &sites, long);
+                        let mut data = component_patterns(&rows, &cols, &wide_sites, sites, long);
                         data.no_new[..back.len()].fill(true);
                         wide = Some((data, wide_sites, back.len()));
                     }
@@ -3040,7 +3166,7 @@ pub fn run(
                         })
                         .collect()
                 });
-                let model = reconstruct(&data, cfg, &seeds);
+                let model = reconstruct_with_threads(&data, cfg, &seeds, threads);
                 let Some(c) = chain.filter(|_| !checked.is_empty()) else {
                     break model;
                 };
@@ -3068,7 +3194,7 @@ pub fn run(
                 sealed.extend(torn);
                 checked.retain(|(a, k)| carried.contains(a) && carried.contains(k));
                 if carried.is_empty() {
-                    data = component_patterns(&molecules, &component.members, &own, &sites, long);
+                    data = component_patterns(&molecules, &component.members, &own, sites, long);
                     component_sites = own.clone();
                     start = 0;
                 }
@@ -3084,8 +3210,12 @@ pub fn run(
             }
             let ids: Vec<Option<usize>> =
                 model.ids.iter().map(|id| id.map(|j| carried[j])).collect();
-            let intervals =
-                frequency_intervals(&model, &data, 0x9E37_79B9_7F4A_7C15 ^ (i as u64) << 8);
+            let intervals = frequency_intervals(
+                &model,
+                &data,
+                0x9E37_79B9_7F4A_7C15 ^ (i as u64) << 8,
+                threads,
+            );
             let freq = site_weighted_pi(&model, &data);
             let index = fitted.len();
             fitted.push(Fitted {
@@ -3125,17 +3255,16 @@ pub fn run(
                 }
             }
         }
-        i = next_start(&sites, i, j, cfg.reads.max_span);
+        i = next_start(sites, i, j, cfg.reads.max_span);
     }
-    let mut blocks: Vec<Block> = Vec::new();
     for chain in chains {
         if !long {
             if chain.windows >= 2 {
-                summary.chained += 1;
+                out.chained += 1;
             } else {
-                summary.single += 1;
+                out.single += 1;
             }
-            blocks.push(Block {
+            out.blocks.push(Block {
                 told: Vec::new(),
                 contig: chain.contig,
                 sites: chain.sites,
@@ -3180,7 +3309,7 @@ pub fn run(
         for (hap, told) in all.into_iter().zip(told) {
             // One seen in a single window below 5% is the least reliable output.
             if chain.windows >= 2 && hap.windows < 2 && hap.freq < 0.05 {
-                summary.local += 1;
+                out.local += 1;
                 if !cfg.keep_local {
                     continue;
                 }
@@ -3194,18 +3323,18 @@ pub fn run(
             haps.sort_by(|a, b| b.0.freq.partial_cmp(&a.0.freq).expect("finite"));
             let windows = haps.iter().map(|h| h.0.windows).max().unwrap_or(1);
             if windows < 2 {
-                summary.single += 1;
+                out.single += 1;
             } else if from > 0 || end < chain.sites.len() {
-                summary.rare += 1;
+                out.rare += 1;
             } else {
-                summary.chained += 1;
+                out.chained += 1;
             }
             let total = haps
                 .iter()
                 .map(|h| h.0.weight / h.0.windows as f64)
                 .sum::<f64>()
                 / haps.len() as f64;
-            blocks.push(Block {
+            out.blocks.push(Block {
                 contig: chain.contig.clone(),
                 sites: chain.sites[from..end].to_vec(),
                 total,
@@ -3223,18 +3352,19 @@ pub fn run(
     for rare in chain_rare(&residual, &fitted) {
         // One seen in a single window below 5% is the least reliable output.
         if rare.windows < 2 && rare.freq < 0.05 {
-            summary.local += 1;
+            out.local += 1;
             if !cfg.keep_local {
                 continue;
             }
         } else if rare.windows >= 2 {
-            summary.rare += 1;
+            out.rare += 1;
         } else {
-            summary.single += 1;
+            out.single += 1;
         }
         let row = (rare.bits, rare.freq, rare.lo, rare.hi);
         if !long {
-            if let Some(existing) = blocks
+            if let Some(existing) = out
+                .blocks
                 .iter_mut()
                 .find(|b| b.contig == rare.contig && b.sites == rare.sites)
             {
@@ -3244,13 +3374,170 @@ pub fn run(
                 continue;
             }
         }
-        blocks.push(Block {
+        out.blocks.push(Block {
             told: Vec::new(),
             contig: rare.contig,
             sites: rare.sites,
             total: rare.weight / rare.windows as f64,
             rows: vec![row],
         });
+    }
+    Ok(out)
+}
+
+pub fn run(
+    reference_path: &Path,
+    bam_path: &Path,
+    vcf_path: &Path,
+    output: &Path,
+    cfg: &ReconstructConfig,
+) -> Result<ReconstructSummary> {
+    if !cfg.error_rate.is_finite() || !(0.0..1.0).contains(&cfg.error_rate) || cfg.error_rate == 0.0
+    {
+        bail!("--error-rate must be greater than 0 and less than 1");
+    }
+    let threads = cfg.threads.max(1);
+    let (_, reference) = crate::reference::read_fasta(reference_path)?;
+    let primers = match &cfg.reads.primers {
+        Some(path) => crate::reference::Intervals::read(path, &reference)?,
+        None => crate::reference::Intervals::default(),
+    };
+    let mut hap_summary = haplotype::HaplotypeSummary::default();
+    let mut sites = haplotype::load_sites(vcf_path, &reference, &mut hap_summary, true)?;
+    let mut bam = bam::IndexedReader::from_path(bam_path)
+        .with_context(|| format!("opening {}", bam_path.display()))?;
+    if threads > 1 {
+        bam.set_threads(threads)?;
+    }
+    let masked = if cfg.reads.long_reads {
+        mask_deleted_sites(&mut bam, &mut sites, &cfg.reads)?
+    } else {
+        0
+    };
+    // Long reads write noisy one- and two-base indels (especially homopolymer run lengths or
+    // high-error classes) inconsistently from read to read, so as phasing sites they split true
+    // haplotypes into false near-copies. Sample-clean small indels are kept for phasing; noisy ones
+    // stay in the consensus FASTA, which is built from the reads.
+    let small_indels = if cfg.reads.long_reads {
+        let before = sites.len();
+        sites.retain(|s| {
+            s.kind == haplotype::Kind::Snv || s.event.1.len() > 2 || is_clean_small_indel(s)
+        });
+        before - sites.len()
+    } else {
+        0
+    };
+    let mut summary = ReconstructSummary {
+        masked,
+        small_indels,
+        sites: sites.len(),
+        unsupported: hap_summary.unsupported,
+        conflicting: hap_summary.multiallelic,
+        kept_local: cfg.keep_local,
+        ..Default::default()
+    };
+    let max_ref = sites
+        .iter()
+        .map(|s| s.reference.len() as i64)
+        .max()
+        .unwrap_or(1);
+    let mut contig_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < sites.len() {
+        let c = &sites[start].contig;
+        let mut end = start + 1;
+        while end < sites.len() && sites[end].contig == *c {
+            end += 1;
+        }
+        contig_ranges.push((start, end));
+        start = end;
+    }
+    let mut seen_contigs: HashSet<&str> = HashSet::with_capacity(contig_ranges.len());
+    let all_distinct = contig_ranges
+        .iter()
+        .all(|&(s, _)| seen_contigs.insert(sites[s].contig.as_str()));
+    let run_ranges = if all_distinct {
+        contig_ranges
+    } else if sites.is_empty() {
+        Vec::new()
+    } else {
+        vec![(0, sites.len())]
+    };
+    let mut blocks: Vec<Block> = Vec::new();
+    if threads > 1 && run_ranges.len() > 1 {
+        let n_workers = threads.min(run_ranges.len());
+        let inner_threads = (threads / n_workers).max(1);
+        let next_idx = AtomicUsize::new(0);
+        let worker_results: Vec<Result<Vec<(usize, ContigOutput)>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..n_workers)
+                .map(|_| {
+                    s.spawn(|| -> Result<Vec<(usize, ContigOutput)>> {
+                        let mut worker_bam = bam::IndexedReader::from_path(bam_path)
+                            .with_context(|| format!("opening {}", bam_path.display()))?;
+                        if inner_threads > 1 {
+                            worker_bam.set_threads(inner_threads)?;
+                        }
+                        let mut out = Vec::new();
+                        loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= run_ranges.len() {
+                                break;
+                            }
+                            let res = reconstruct_contig(
+                                &mut worker_bam,
+                                &reference,
+                                &primers,
+                                &sites,
+                                run_ranges[idx],
+                                max_ref,
+                                cfg,
+                                inner_threads,
+                            )?;
+                            out.push((idx, res));
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("contig worker"))
+                .collect()
+        });
+        let mut ordered: Vec<Option<ContigOutput>> =
+            (0..run_ranges.len()).map(|_| None).collect();
+        for worker_out in worker_results {
+            for (idx, res) in worker_out? {
+                ordered[idx] = Some(res);
+            }
+        }
+        for res in ordered.into_iter().flatten() {
+            summary.windows += res.windows;
+            summary.chained += res.chained;
+            summary.single += res.single;
+            summary.local += res.local;
+            summary.rare += res.rare;
+            blocks.extend(res.blocks);
+        }
+    } else {
+        for range in run_ranges {
+            let res = reconstruct_contig(
+                &mut bam,
+                &reference,
+                &primers,
+                &sites,
+                range,
+                max_ref,
+                cfg,
+                threads,
+            )?;
+            summary.windows += res.windows;
+            summary.chained += res.chained;
+            summary.single += res.single;
+            summary.local += res.local;
+            summary.rare += res.rare;
+            blocks.extend(res.blocks);
+        }
     }
     blocks.sort_by(|a, b| (a.sites[0], a.sites.len()).cmp(&(b.sites[0], b.sites.len())));
     let mut out = std::io::BufWriter::new(
@@ -3388,6 +3675,7 @@ mod tests {
             read_assignments: None,
             fasta: None,
             fasta_mode: FastaMode::default(),
+            threads: 1,
         }
     }
 
@@ -4715,5 +5003,199 @@ mod tests {
         let third_party = mk(None, None, None);
         assert!(!is_clean_small_indel(&third_party));
         assert!(is_noisy_indel(&third_party));
+    }
+
+    #[test]
+    fn multithreaded_reconstruct_and_bootstrap_are_bit_identical() {
+        let h1 = vec![0u8; 10];
+        let h2 = vec![1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
+        let h3 = vec![0, 0, 0, 0, 0, 1, 1, 1, 1, 1];
+        let mut rows: Vec<(Vec<u8>, f64)> = vec![
+            (h1.clone(), 500.0),
+            (h2.clone(), 300.0),
+            (h3.clone(), 200.0),
+        ];
+        // Add >= 80 distinct error / partial rows so candidate scoring, bootstrap, and merge_pairs
+        // all enter their parallel paths (>= 64 rows, >= 4 candidates/replicates).
+        for (base, c) in [(&h1, 2.0), (&h2, 1.0), (&h3, 1.0)] {
+            for a in 0..10 {
+                let mut r = base.clone();
+                r[a] ^= 1;
+                rows.push((r, c));
+            }
+            for a in 0..7 {
+                let mut r = base.clone();
+                r[a] ^= 1;
+                r[(a + 3) % 10] ^= 1;
+                rows.push((r, 1.0));
+            }
+        }
+        for start in 0..6 {
+            let mut r = vec![MISSING; 10];
+            for item in r.iter_mut().skip(start).take(4) {
+                *item = 0;
+            }
+            rows.push((r, 10.0));
+        }
+        for s in 0..35 {
+            let mut r = h1.clone();
+            r[s % 10] = MISSING;
+            r[(s * 3 + 1) % 10] ^= 1;
+            r[(s * 7 + 2) % 10] ^= 1;
+            rows.push((r, 1.0));
+        }
+        let d = Patterns::new(
+            10,
+            rows.iter().map(|(r, _)| r.clone()).collect(),
+            rows.iter().map(|(_, c)| *c).collect(),
+        );
+        assert!(d.rows.len() >= 64);
+
+        let mut c1 = cfg();
+        c1.reads.long_reads = true;
+        c1.threads = 1;
+        let m1 = reconstruct_with_threads(&d, &c1, &[], 1);
+        let m4 = reconstruct_with_threads(&d, &c1, &[], 4);
+        assert_eq!(m1.haps.len(), 3, "{:?}", m1.haps);
+        assert_eq!(m1.haps, m4.haps);
+        assert_eq!(m1.ids, m4.ids);
+        assert_eq!(
+            m1.pi.iter().map(|p| p.to_bits()).collect::<Vec<_>>(),
+            m4.pi.iter().map(|p| p.to_bits()).collect::<Vec<_>>()
+        );
+
+        let ci1 = frequency_intervals(&m1, &d, 0x9E37_79B9_7F4A_7C15, 1);
+        let ci4 = frequency_intervals(&m4, &d, 0x9E37_79B9_7F4A_7C15, 4);
+        let bits1: Vec<(u64, u64)> = ci1.iter().map(|&(l, h)| (l.to_bits(), h.to_bits())).collect();
+        let bits4: Vec<(u64, u64)> = ci4.iter().map(|&(l, h)| (l.to_bits(), h.to_bits())).collect();
+        assert_eq!(bits1, bits4);
+
+        // Directly exercise `merge_pairs_with_threads` parallel path (`top.len() >= 2`).
+        let mut split1 = m1.clone();
+        let mut dup = h1.clone();
+        dup[0] ^= 1;
+        split1.haps.push(dup);
+        split1.pi = vec![0.49, 0.30, 0.20, 0.01];
+        split1.ids.push(None);
+        let mut split4 = split1.clone();
+        let mut ll1 = total_loglik(&split1, &d);
+        let mut ll4 = total_loglik(&split4, &d);
+        merge_pairs_with_threads(&mut split1, &mut ll1, &d, 1);
+        merge_pairs_with_threads(&mut split4, &mut ll4, &d, 4);
+        assert_eq!(split1.haps, split4.haps);
+        assert_eq!(ll1.to_bits(), ll4.to_bits());
+        assert_eq!(
+            split1.pi.iter().map(|p| p.to_bits()).collect::<Vec<_>>(),
+            split4.pi.iter().map(|p| p.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn multithreaded_run_matches_single_threaded_across_contigs() {
+        use rust_htslib::bam::{
+            header::{Header, HeaderRecord},
+            record::{Cigar, CigarString, Record},
+            Format, Writer,
+        };
+        let dir = std::env::temp_dir().join(format!("minorcall_mt_run_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ref_seq: Vec<u8> = b"ACGTACGTAC".iter().copied().cycle().take(400).collect();
+        let ref_str = std::str::from_utf8(&ref_seq).unwrap();
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(&ref_path, format!(">ctg1\n{ref_str}\n>ctg2\n{ref_str}\n")).unwrap();
+        let alt_base = |b: u8| match b {
+            b'A' => b'C',
+            b'C' => b'G',
+            b'G' => b'T',
+            _ => b'A',
+        };
+        let vcf_path = dir.join("calls.vcf");
+        let mut vcf = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=ctg1,length=400>\n##contig=<ID=ctg2,length=400>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        );
+        for ctg in ["ctg1", "ctg2"] {
+            for p0 in [50usize, 120, 210] {
+                vcf.push_str(&format!(
+                    "{ctg}\t{}\t.\t{}\t{}\t.\tPASS\t.\n",
+                    p0 + 1,
+                    ref_seq[p0] as char,
+                    alt_base(ref_seq[p0]) as char
+                ));
+            }
+        }
+        std::fs::write(&vcf_path, vcf).unwrap();
+
+        let mut header = Header::new();
+        for ctg in ["ctg1", "ctg2"] {
+            let mut sq = HeaderRecord::new(b"SQ");
+            sq.push_tag(b"SN", ctg).push_tag(b"LN", 400);
+            header.push_record(&sq);
+        }
+        let bam_path = dir.join("reads.bam");
+        {
+            let mut writer = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+            let write_read = |w: &mut Writer, tid: i32, name: &str, seq: &[u8]| {
+                let mut rec = Record::new();
+                rec.set(
+                    name.as_bytes(),
+                    Some(&CigarString(vec![Cigar::Match(seq.len() as u32)])),
+                    seq,
+                    &vec![30u8; seq.len()],
+                );
+                rec.set_tid(tid);
+                rec.set_pos(0);
+                rec.set_mapq(60);
+                w.write(&rec).unwrap();
+            };
+            for (tid, label, n_alt) in [(0i32, "c1", 25usize), (1i32, "c2", 30usize)] {
+                for idx in 0..(100 - n_alt) {
+                    write_read(&mut writer, tid, &format!("{label}_h1_{idx}"), &ref_seq);
+                }
+                let mut alt_seq = ref_seq.clone();
+                for p0 in [50usize, 120, 210] {
+                    alt_seq[p0] = alt_base(ref_seq[p0]);
+                }
+                for idx in 0..n_alt {
+                    write_read(&mut writer, tid, &format!("{label}_h2_{idx}"), &alt_seq);
+                }
+            }
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        let run_with = |threads: usize, tag: &str| {
+            let out_tsv = dir.join(format!("{tag}.tsv"));
+            let out_fa = dir.join(format!("{tag}.fa"));
+            let out_assign = dir.join(format!("{tag}_assign.tsv"));
+            let mut c = cfg();
+            c.reads.long_reads = true;
+            c.reads.max_span = 2000;
+            c.fasta = Some(out_fa.clone());
+            c.fasta_mode = FastaMode::Consensus;
+            c.read_assignments = Some(out_assign.clone());
+            c.threads = threads;
+            let summary = run(&ref_path, &bam_path, &vcf_path, &out_tsv, &c).unwrap();
+            (
+                summary,
+                std::fs::read(&out_tsv).unwrap(),
+                std::fs::read(&out_fa).unwrap(),
+                std::fs::read(&out_assign).unwrap(),
+            )
+        };
+        let (s1, t1, f1, a1) = run_with(1, "t1");
+        let (s4, t4, f4, a4) = run_with(4, "t4");
+        assert_eq!(s1.sites, s4.sites);
+        assert_eq!(s1.components, 2);
+        assert_eq!(s1.components, s4.components);
+        assert_eq!(s1.haplotypes, s4.haplotypes);
+        assert_eq!(s1.windows, s4.windows);
+        assert_eq!(s1.single, s4.single);
+        assert_eq!(s1.assigned_reads, s4.assigned_reads);
+        assert_eq!(s1.unassigned_reads, s4.unassigned_reads);
+        assert_eq!(t1, t4);
+        assert_eq!(f1, f4);
+        assert_eq!(a1, a4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
