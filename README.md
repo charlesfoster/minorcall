@@ -1,6 +1,6 @@
 # minorcall
 
-`minorcall` calls low-frequency SNVs and short indels in viral sequencing data from one coordinate-sorted, indexed BAM and its reference FASTA. It writes VCF, BGZF VCF or BCF, plus an audit JSON that records settings, test counts and what was excluded. Its SNV error test follows the LoFreq 2.1.5 construction, with a sample-calibrated error model; indels are counted by comparing reads with the haplotypes an allele implies; a control sample can be used to remove recurrent artefacts; and it needs no external program. Four downstream commands work on its output, typically run in sequence: `replicates` (keep alleles concordant across technical replicates), `reconstruct` or `haplotype` (infer haplotypes across windows or count exact read-backed local patterns), and `annotate` (add amino-acid consequences for each allele and for reconstructed haplotypes).
+`minorcall` calls low-frequency SNVs and short indels in viral sequencing data from one coordinate-sorted, indexed BAM and its reference FASTA. It writes VCF, BGZF VCF or BCF, plus an audit JSON that records settings, test counts and what was excluded. Its SNV error test follows the LoFreq 2.1.5 construction, with a sample-calibrated error model; indels are counted by comparing reads with the haplotypes an allele implies; a control sample can be used to remove recurrent artefacts; and it needs no external program. Four downstream commands work on its output, typically run in sequence: `replicates` (keep alleles concordant across technical replicates), `consensus` (build a population consensus FASTA with low-depth BAM masking and optional IUPAC/chain output), `reconstruct` or `haplotype` (infer haplotypes across windows or count exact read-backed local patterns), and `annotate` (add amino-acid consequences for each allele and for reconstructed haplotypes).
 
 ## Build and run
 
@@ -40,7 +40,7 @@ A bioconda recipe is in `packaging/bioconda/` for when a release is tagged.
 | Calling goals | `--min-af`, `--min-af-indel`, `--profile surveillance\|within-host\|ultra-low` |
 | Indels | on by default; `--no-indels` for substitutions only, `--max-indel-len` 50. On Nanopore reads, indels of one or two bases below 40% need `--control` to PASS (see below) |
 | Control samples | `--control BAM` (repeatable): a control prepared like the sample that cannot contain its variants; alleles it also carries are filtered `IN_CONTROL` |
-| Genotype (advanced) | `--genotype-min-af F`: also write a haploid `GT` (1 where the alternate fraction is at least F, else 0), for `bcftools consensus`. Not what minorcall is designed to report; it warns |
+| Genotype (advanced) | `--genotype-min-af F`: also write a haploid `GT` (1 where the alternate fraction is at least F, else 0), for external tools such as `bcftools consensus` (`minorcall consensus` works directly without `GT`) |
 | Performance and output | `-t/--threads` 1 (output order is deterministic), `--no-default-filter` (also write filtered candidates), `-q/--quiet`, `-v/--verbose`, `--no-color`. The terminal shows one line per note; the full report, with the explanation under each, is written to `OUTPUT.log` (and to the terminal with `--verbose`) |
 
 Short indels are called by default, because a substitutions-only default would silently miss events such as the spike furin-site deletion in cell-culture passages. They are the less validated half of the tool and a main source of low-fraction noise: one-base insertions and deletions beside homopolymer runs (polymerase or reverse-transcriptase slippage) recur at the same sites at 1 to 3% in amplicon and RT-PCR data. Indel records carry `HRUN`/`HRUNB`, the report counts the PASS indels that look like slippage, and you can drop them with `bcftools view -e 'INFO/HRUN>=3 && INFO/AF<0.03'`, or skip indels with `--no-indels`.
@@ -102,8 +102,9 @@ A control is a sample prepared and sequenced like the one being called that cann
 A typical workflow runs the commands in order:
 
 1. **`minorcall call`** on one sample (or on each technical replicate, followed by **`minorcall replicates`**).
-2. **`minorcall reconstruct`** for viral quasispecies reconstruction across windows, consensus FASTA sequences (`--fasta`), and per-read assignments (`--read-assignments`) — or **`minorcall haplotype`** when you want direct, model-free physical counts of alleles spanned end-to-end by single molecules.
-3. **`minorcall annotate`** to add amino-acid consequences per allele, with `--bam` for observed codons, or with `--haplotypes` and `--haplotype-effects` using the haplotype table from `reconstruct` or `haplotype`.
+2. **`minorcall consensus`** for a population consensus FASTA (applying variants at `--min-af`, masking `< --min-depth` from `--bam` or `--mask` BED, optional `--iupac-min-af`, `--trim-ns`, and UCSC `--chain` liftover).
+3. **`minorcall reconstruct`** for viral quasispecies reconstruction across windows, consensus FASTA sequences (`--fasta`), and per-read assignments (`--read-assignments`) — or **`minorcall haplotype`** when you want direct, model-free physical counts of alleles spanned end-to-end by single molecules.
+4. **`minorcall annotate`** to add amino-acid consequences per allele, with `--bam` for observed codons, or with `--haplotypes` and `--haplotype-effects` using the haplotype table from `reconstruct` or `haplotype`.
 
 `replicates` keeps alleles that PASS in several **technical replicates** of one sample (the same sample prepared or sequenced more than once). Do not use it on biological replicates, whose real variants differ. Call with `--no-default-filter` so filtered candidates count as evidence; `--min-replicates N` relaxes "all".
 
@@ -150,7 +151,15 @@ LoFreq is the mature, widely used caller; minorcall is newer and has been valida
 
 ## A consensus sequence
 
-minorcall reports allele fractions in a mixed population and writes no genotype by default. For a consensus, `--genotype-min-af 0.5` adds a haploid `GT` (1 where the alternate fraction is at least 0.5, else 0), and `bcftools consensus` uses it only when told which sample and haplotype to read:
+`minorcall consensus` builds a population consensus FASTA directly from the VCF/VCF.GZ/BCF (`PASS` records by default) without needing `bgzip`, `tabix`, `--genotype-min-af`, or `bcftools consensus`:
+
+```sh
+minorcall consensus --reference ref.fa --vcf calls.vcf --bam sorted.bam -o consensus.fa
+```
+
+Pass `--bam` so sites below `--min-depth` (default `10`, respecting `--primers`, MAPQ/BQ, and long-read junction/indel filters) are masked to `N` (`--mask-char N|-|lower`), rather than silently falling back to the reference; high-depth true deletions count toward depth so they are applied instead of masked. Optional flags include `--min-af 0.5`, `--indel-min-af`, `--no-indels`, `--iupac-min-af F` (opt-in frequency-driven IUPAC ambiguity codes), `--ambiguous-indel skip|mask`, `--mask BED`, `--trim-ns`, `--prefix` / `--name`, `--chain out.chain`, and `-t/--threads`.
+
+For external `bcftools consensus` compatibility, `call --genotype-min-af 0.5` also writes a haploid `GT` (1 where the alternate fraction is at least 0.5, else 0):
 
 ```sh
 minorcall call -r ref.fa -b sorted.bam -o calls.vcf.gz --genotype-min-af 0.5
@@ -158,7 +167,7 @@ bcftools index calls.vcf.gz
 bcftools consensus -f ref.fa -s SAMPLE -H 1 calls.vcf.gz > consensus.fa
 ```
 
-Without `-s` and `-H 1`, `bcftools consensus` applies records whatever their `GT`. This is a convenience, not a genotype call: it is useful for building a consensus but is not what minorcall was designed for, and a 0 or 1 hides the fraction. Use only the PASS records (the default output).
+Use only the PASS records (the default output).
 
 ## Verify and convert
 

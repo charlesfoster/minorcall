@@ -15,6 +15,7 @@ pub mod artifact;
 mod bam_io;
 mod chunk;
 mod config;
+pub mod consensus;
 mod control;
 pub mod coverage;
 mod error_model;

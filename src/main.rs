@@ -119,6 +119,13 @@ enum Command {
     /// `--bam` adds the residues molecules actually show at each codon, and `--haplotypes`
     /// applies the alleles of each `minorcall haplotype` or `minorcall reconstruct` result together.
     Annotate(AnnotateArgs),
+    /// Build a consensus FASTA genome from called variants (and optional BAM depth masking).
+    ///
+    /// Applies VCF variants reaching --min-af (respecting AFALL on SNVs with spanning deletions),
+    /// optionally emits frequency-driven IUPAC ambiguity codes (--iupac-min-af), masks low-depth
+    /// positions when --bam is given (and any --mask BED intervals), and optionally writes a UCSC
+    /// liftover --chain file.
+    Consensus(ConsensusArgs),
 }
 
 #[derive(Args)]
@@ -359,6 +366,103 @@ enum FastaModeArg {
     Consensus,
 }
 
+#[derive(Copy, Clone, ValueEnum)]
+enum MaskCharArg {
+    /// Uppercase N
+    #[value(name = "N", alias = "n")]
+    N,
+    /// Hyphen '-'
+    #[value(name = "-", alias = "dash")]
+    Dash,
+    /// Lowercase reference base
+    #[value(name = "lower", alias = "lc")]
+    Lower,
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum AmbiguousIndelArg {
+    /// Keep reference when an indel falls between --iupac-min-af and --indel-min-af
+    Skip,
+    /// Mask the affected bases with --mask-char when an indel falls between --iupac-min-af and --indel-min-af
+    Mask,
+}
+
+#[derive(Args)]
+struct ConsensusArgs {
+    /// Reference FASTA.
+    #[arg(short, long, required = true, help_heading = "Input and output")]
+    reference: PathBuf,
+    /// Input VCF, VCF.GZ or BCF (PASS alleles are used by default).
+    #[arg(long, required = true, help_heading = "Input and output")]
+    vcf: PathBuf,
+    /// Optional coordinate-sorted, indexed BAM for low-depth masking and coverage metrics.
+    #[arg(short, long, help_heading = "Input and output")]
+    bam: Option<PathBuf>,
+    /// Optional BED of intervals to mask (0-based half-open).
+    #[arg(long, help_heading = "Masking and ambiguity")]
+    mask: Option<PathBuf>,
+    /// Output consensus FASTA path; '-' writes FASTA to stdout.
+    #[arg(short, long, required = true, help_heading = "Input and output")]
+    output: PathBuf,
+    /// Optional path to write a UCSC chain liftover file mapping reference to consensus ('-' for stdout).
+    #[arg(short, long, help_heading = "Input and output")]
+    chain: Option<PathBuf>,
+    /// Minimum allele fraction to apply a variant [default: 0.5].
+    #[arg(long, default_value_t = 0.5, help_heading = "Variant selection")]
+    min_af: f64,
+    /// Minimum allele fraction for indels [default: same as --min-af].
+    #[arg(long, help_heading = "Variant selection")]
+    indel_min_af: Option<f64>,
+    /// Apply SNVs (and length-preserving MNVs) only; skip insertions and deletions.
+    #[arg(long, help_heading = "Variant selection")]
+    no_indels: bool,
+    /// Include non-PASS VCF records instead of restricting to PASS.
+    #[arg(long, help_heading = "Variant selection")]
+    include_filtered: bool,
+    /// Mask sites with usable BAM depth below this count (requires --bam; 0 disables depth masking).
+    #[arg(long, default_value_t = 10, help_heading = "Masking and ambiguity")]
+    min_depth: usize,
+    /// Emit IUPAC ambiguity codes at unmasked SNVs where at least two alleles reach this fraction.
+    #[arg(long, value_name = "F", help_heading = "Masking and ambiguity")]
+    iupac_min_af: Option<f64>,
+    /// Handling of indels between --iupac-min-af and --indel-min-af.
+    #[arg(long, value_enum, default_value = "skip", help_heading = "Masking and ambiguity")]
+    ambiguous_indel: AmbiguousIndelArg,
+    /// Character used at masked sites ('N', '-', or 'lower' for lowercase reference).
+    #[arg(long, value_enum, default_value = "N", allow_hyphen_values = true, help_heading = "Masking and ambiguity")]
+    mask_char: MaskCharArg,
+    /// Strip leading and trailing N / '-' bases from each contig (and clip --chain coordinates).
+    #[arg(long, help_heading = "Masking and ambiguity")]
+    trim_ns: bool,
+    /// Minimum mapping quality when reading --bam.
+    #[arg(long, default_value_t = 20, help_heading = "Read filters (--bam)")]
+    min_mapq: u8,
+    /// Minimum base quality when reading --bam [default: 20 short reads; 10 long reads].
+    #[arg(long, help_heading = "Read filters (--bam)")]
+    min_baseq: Option<u8>,
+    /// Include reads marked as duplicates when reading --bam.
+    #[arg(long, help_heading = "Read filters (--bam)")]
+    include_duplicates: bool,
+    /// Sequencing platform when reading --bam (affects default --min-baseq and junction/indel masking).
+    #[arg(long, value_enum, default_value = "auto", help_heading = "Read filters (--bam)")]
+    platform: PlatformArg,
+    /// BED of primer intervals to mask at read ends when reading --bam.
+    #[arg(long, help_heading = "Read filters (--bam)")]
+    primers: Option<PathBuf>,
+    /// Output FASTA sequence name for a single-contig reference.
+    #[arg(long, help_heading = "Formatting and performance")]
+    name: Option<String>,
+    /// Prefix prepended to every output FASTA contig name (e.g. '<SAMPLE>_').
+    #[arg(long, help_heading = "Formatting and performance")]
+    prefix: Option<String>,
+    /// Worker threads (deterministic contig output order).
+    #[arg(short, long, default_value_t = 1, help_heading = "Formatting and performance")]
+    threads: usize,
+    /// Suppress terminal summary output.
+    #[arg(short, long, help_heading = "Formatting and performance")]
+    quiet: bool,
+}
+
 #[derive(Args)]
 struct ReplicatesArgs {
     /// Two or more VCF, VCF.GZ or BCF files from `minorcall call` (one per technical replicate).
@@ -540,6 +644,7 @@ fn main() -> Result<()> {
         Command::Haplotype(args) => run_haplotype(args),
         Command::Reconstruct(args) => run_reconstruct(args),
         Command::Annotate(args) => run_annotate(args),
+        Command::Consensus(args) => run_consensus(args),
     }
 }
 
@@ -673,6 +778,58 @@ fn run_haplotype(args: HaplotypeArgs) -> Result<()> {
     Ok(())
 }
 
+fn run_consensus(args: ConsensusArgs) -> Result<()> {
+    let (long_reads, min_baseq) = if let Some(bam_path) = &args.bam {
+        let detection = long_reads(&args.platform, bam_path, args.quiet)?;
+        if detection.qualities == minorcall::preflight::BaseQualities::Missing {
+            bail!(
+                "{} carries no base qualities (`*` in SAM): minorcall needs them; align the reads from FASTQ",
+                bam_path.display()
+            );
+        }
+        let lr = detection.reads == ReadKind::Long;
+        let base_bq = args.min_baseq.unwrap_or(if lr { 10 } else { 20 });
+        (lr, detection.qualities.effective_min_baseq(base_bq))
+    } else {
+        let lr = matches!(args.platform, PlatformArg::Ont | PlatformArg::Hifi);
+        (lr, args.min_baseq.unwrap_or(if lr { 10 } else { 20 }))
+    };
+    let cfg = minorcall::consensus::ConsensusConfig {
+        bam: args.bam,
+        mask: args.mask,
+        primers: args.primers,
+        chain: args.chain,
+        min_af: args.min_af,
+        indel_min_af: args.indel_min_af,
+        no_indels: args.no_indels,
+        include_filtered: args.include_filtered,
+        min_depth: args.min_depth,
+        iupac_min_af: args.iupac_min_af,
+        ambiguous_indel: match args.ambiguous_indel {
+            AmbiguousIndelArg::Skip => minorcall::consensus::AmbiguousIndel::Skip,
+            AmbiguousIndelArg::Mask => minorcall::consensus::AmbiguousIndel::Mask,
+        },
+        mask_char: match args.mask_char {
+            MaskCharArg::N => minorcall::consensus::MaskChar::N,
+            MaskCharArg::Dash => minorcall::consensus::MaskChar::Dash,
+            MaskCharArg::Lower => minorcall::consensus::MaskChar::Lower,
+        },
+        trim_ns: args.trim_ns,
+        min_mapq: args.min_mapq,
+        min_baseq,
+        exclude_duplicates: !args.include_duplicates,
+        long_reads,
+        name: args.name,
+        prefix: args.prefix,
+        threads: args.threads,
+    };
+    let summary = minorcall::consensus::run(&args.reference, &args.vcf, &args.output, &cfg)?;
+    if !args.quiet {
+        eprint!("{}", minorcall::consensus::render_summary(&summary));
+    }
+    Ok(())
+}
+
 fn run_replicates(args: ReplicatesArgs) -> Result<()> {
     let cfg = minorcall::replicates::ReplicateConfig {
         min_replicates: args.min_replicates,
@@ -695,7 +852,7 @@ where
         let first = args[1].to_string_lossy();
         let is_command = matches!(
             first.as_ref(),
-            "call" | "replicates" | "haplotype" | "reconstruct" | "annotate"
+            "call" | "replicates" | "haplotype" | "reconstruct" | "annotate" | "consensus"
         );
         let is_global_help = matches!(first.as_ref(), "--help" | "-h" | "--version" | "-V");
         if !is_command && !is_global_help {

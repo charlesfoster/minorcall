@@ -266,6 +266,97 @@ class EndToEnd(unittest.TestCase):
                 eff_lines = eff.read_text().splitlines()
                 self.assertTrue(any(l.endswith("\tyes") for l in eff_lines[1:]), eff_lines)
 
+    def test_consensus_bam_mask_iupac_and_chain_matches_bcftools(self):
+        """End-to-end call -> consensus (--bam, --iupac-min-af, --trim-ns, --chain) and bcftools parity."""
+        with tempfile.TemporaryDirectory() as name:
+            d = pathlib.Path(name)
+            ref = "".join(["ACGT"[i % 4] for i in range(200)])
+            recs = []
+            # Reads cover only 20..180 (leaving 0..20 and 180..200 at 0x depth).
+            for i in range(50):
+                seq = list(ref[20:180])
+                if i < 35:  # 70% alt at ref pos0=50 (G->C) + 30% ref -> IUPAC 'S' at >= 0.2
+                    seq[50 - 20] = "C"
+                if i < 45:  # 90% alt at ref pos0=90 (G->T) -> 'T'
+                    seq[90 - 20] = "T"
+                flag = 16 if i % 2 else 0
+                recs.append(f"r_{i:03d}\t{flag}\tvirus\t21\t60\t160M\t*\t0\t0\t{''.join(seq)}\t{'F' * 160}\n")
+            fasta, bam = finish(d, "virus", ref, recs)
+            vcf = d / "calls.vcf"
+            subprocess.run([str(self.binary), "call", "-r", str(fasta), "-b", str(bam), "-o", str(vcf), "-q"], check=True)
+
+            outputs = {}
+            for th in ("1", "4"):
+                fa = d / f"cons_t{th}.fa"
+                ch = d / f"cons_t{th}.chain"
+                proc = subprocess.run([
+                    str(self.binary), "consensus", "-r", str(fasta), "--vcf", str(vcf), "-b", str(bam),
+                    "--iupac-min-af", "0.2", "--trim-ns", "-c", str(ch), "-t", th, "-o", str(fa),
+                ], capture_output=True, text=True, check=True)
+                self.assertIn("Consensus:", proc.stderr)
+                self.assertIn("1 IUPAC", proc.stderr)
+                outputs[th] = (fa.read_text(), ch.read_text())
+            self.assertEqual(outputs["1"], outputs["4"])
+
+            cons_seq = "".join(outputs["1"][0].splitlines()[1:])
+            self.assertEqual(len(cons_seq), 160)
+            self.assertEqual(cons_seq[50 - 20], "S")
+            self.assertEqual(cons_seq[90 - 20], "T")
+            self.assertNotIn("N", cons_seq)
+
+            # VCF-only FASTA and UCSC --chain parity against bcftools consensus -c.
+            bref = d / "bref.fa"
+            bref.write_text(">ctg1\nACGTACGTACGTACGTACGT\n")
+            bvcf = d / "bvcf.vcf"
+            bvcf.write_text(
+                "##fileformat=VCFv4.2\n##contig=<ID=ctg1,length=20>\n"
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                "ctg1\t4\t.\tT\tTAA\t.\tPASS\t.\n"
+                "ctg1\t10\t.\tCGT\tC\t.\tPASS\t.\n"
+                "ctg1\t16\t.\tT\tA\t.\tPASS\t.\n"
+            )
+            bvcf_gz = d / "bvcf.vcf.gz"
+            subprocess.run(["bcftools", "view", "-Oz", "-o", str(bvcf_gz), str(bvcf)], check=True)
+            subprocess.run(["bcftools", "index", str(bvcf_gz)], check=True)
+            bcf_fa, bcf_ch = d / "bcf.fa", d / "bcf.chain"
+            subprocess.run([
+                "bcftools", "consensus", "-f", str(bref), "-c", str(bcf_ch),
+                "-o", str(bcf_fa), str(bvcf_gz),
+            ], capture_output=True, check=True)
+            mc_fa, mc_ch = d / "mc.fa", d / "mc.chain"
+            subprocess.run([
+                str(self.binary), "consensus", "-r", str(bref), "--vcf", str(bvcf_gz),
+                "-c", str(mc_ch), "-o", str(mc_fa), "-q",
+            ], check=True)
+            self.assertEqual(mc_fa.read_text(), bcf_fa.read_text())
+            self.assertEqual(mc_ch.read_text(), bcf_ch.read_text())
+
+            # --prefix renames both FASTA headers and chain qName consistently.
+            bcf_p_fa = d / "bcf_p.fa"
+            subprocess.run([
+                "bcftools", "consensus", "-f", str(bref), "-p", "S1_",
+                "-o", str(bcf_p_fa), str(bvcf_gz),
+            ], capture_output=True, check=True)
+            mc_p_fa, mc_p_ch = d / "mc_p.fa", d / "mc_p.chain"
+            subprocess.run([
+                str(self.binary), "consensus", "-r", str(bref), "--vcf", str(bvcf_gz),
+                "-c", str(mc_p_ch), "--prefix", "S1_", "-o", str(mc_p_fa), "-q",
+            ], check=True)
+            self.assertEqual(mc_p_fa.read_text(), bcf_p_fa.read_text())
+            self.assertIn(" S1_ctg1 ", mc_p_ch.read_text())
+
+            # BAM without base qualities (`*` -> 255) is refused explicitly rather than masking all bases to N.
+            (d / "star").mkdir()
+            _, star_bam = finish(d / "star", "virus", ref, [
+                f"s_0\t0\tvirus\t21\t60\t160M\t*\t0\t0\t{ref[20:180]}\t*\n",
+            ])
+            star_proc = subprocess.run([
+                str(self.binary), "consensus", "-r", str(fasta), "--vcf", str(vcf),
+                "-b", str(star_bam), "-o", str(d / "star.fa"), "-q",
+            ], capture_output=True, text=True)
+            self.assertNotEqual(star_proc.returncode, 0)
+            self.assertIn("no base qualities", star_proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
