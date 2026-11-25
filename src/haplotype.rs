@@ -87,6 +87,12 @@ pub(crate) struct Site {
     /// SNVs: the other alternate bases listed at this position; a read that shows one of them does
     /// not carry this allele. Empty unless multiallelic SNVs are kept.
     pub(crate) siblings: Vec<u8>,
+    /// Indels: VCF INFO/IEQ (class error Phred) when present.
+    pub(crate) ieq: Option<f64>,
+    /// Indels: VCF INFO/OD / INFO/DP when both are present and DP > 0.
+    pub(crate) od_frac: Option<f64>,
+    /// Indels: VCF INFO/HRUN (reference homopolymer run length) when present.
+    pub(crate) hrun: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -160,7 +166,37 @@ pub(crate) fn load_sites(
         let alleles = record.alleles();
         let reference_allele: Vec<u8> = alleles[0].to_ascii_uppercase();
         let pos0 = record.pos();
-        for alt in alleles.iter().skip(1) {
+        let dp = record
+            .info(b"DP")
+            .integer()
+            .ok()
+            .flatten()
+            .and_then(|v| v.first().copied())
+            .filter(|&x| x > 0);
+        let od = record
+            .info(b"OD")
+            .integer()
+            .ok()
+            .flatten()
+            .and_then(|v| v.first().copied())
+            .filter(|&x| x >= 0);
+        let od_frac = dp.zip(od).map(|(d, o)| f64::from(o) / f64::from(d));
+        let hrun = record
+            .info(b"HRUN")
+            .integer()
+            .ok()
+            .flatten()
+            .and_then(|v| v.first().copied())
+            .filter(|&x| x >= 0)
+            .map(|x| x as usize);
+        let ieq_vals: Vec<f32> = record
+            .info(b"IEQ")
+            .float()
+            .ok()
+            .flatten()
+            .map(|v| v.to_vec())
+            .unwrap_or_default();
+        for (alt_idx, alt) in alleles.iter().skip(1).enumerate() {
             let alt = alt.to_ascii_uppercase();
             summary.sites += 1;
             let in_range = (pos0 as usize + reference_allele.len()) <= seq.len()
@@ -189,6 +225,12 @@ pub(crate) fn load_sites(
                 summary.unsupported += 1;
                 continue;
             };
+            let ieq = ieq_vals
+                .get(alt_idx)
+                .or_else(|| ieq_vals.first())
+                .copied()
+                .map(f64::from)
+                .filter(|v| v.is_finite());
             sites.push(Site {
                 contig: contig.clone(),
                 pos0,
@@ -197,6 +239,9 @@ pub(crate) fn load_sites(
                 kind,
                 event,
                 siblings: Vec::new(),
+                ieq,
+                od_frac,
+                hrun,
             });
         }
     }
@@ -799,6 +844,9 @@ mod tests {
                 kind: Kind::Ins,
                 event: (16, b"GGA".to_vec()),
                 siblings: Vec::new(),
+                ieq: None,
+                od_frac: None,
+                hrun: None,
             },
             Site {
                 contig: "ctg".into(),
@@ -808,6 +856,9 @@ mod tests {
                 kind: Kind::Del,
                 event: (16, reference[16..19].to_vec()),
                 siblings: Vec::new(),
+                ieq: None,
+                od_frac: None,
+                hrun: None,
             },
         ];
         let primers = crate::reference::Intervals::default();
@@ -876,6 +927,9 @@ mod tests {
             kind: Kind::Ins,
             event: (16, ins_seq),
             siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
         }];
         let primers = crate::reference::Intervals::default();
         let long_cfg = HaplotypeConfig {
@@ -933,6 +987,9 @@ mod tests {
             kind: Kind::Ins,
             event: (16, ins_seq),
             siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
         }];
         let primers = crate::reference::Intervals::default();
         let long_cfg = HaplotypeConfig {

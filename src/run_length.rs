@@ -115,12 +115,12 @@ fn length_class(len: usize) -> usize {
 const MIN_NULL_RUNS: usize = 50;
 pub(crate) const NULL_QUANTILE: f64 = 0.99;
 /// Without a control, a one- or two-base indel in a run passes on the run-length estimate when the
-/// candidate's length has at least [`MAJOR_AF`] of the molecules, or [`MINOR_AF`] and
-/// [`TAIL_FACTOR`] times the spread of its class in a run of at most [`MINOR_MAX_RUN`] bases, with
-/// a likelihood ratio of at least [`MIN_LR`]. Chosen on the tuning sets and pure runs so that the
-/// pure runs gain no false pass bar one 33% insertion in both halves of the Twist wild type.
+/// candidate's length has at least [`MAJOR_AF`] of the molecules, or [`MINOR_AF`] (two-base runs) /
+/// [`MINOR_AF_RUN3`] (three-to-six-base runs) and [`TAIL_FACTOR`] times the spread of its class in a
+/// run of at most [`MINOR_MAX_RUN`] bases, with a likelihood ratio of at least [`MIN_LR`].
 pub(crate) const MAJOR_AF: f64 = 0.5;
 pub(crate) const MINOR_AF: f64 = 0.15;
+pub(crate) const MINOR_AF_RUN3: f64 = 0.05;
 pub(crate) const TAIL_FACTOR: f64 = 2.5;
 pub(crate) const MIN_LR: f64 = 60.0;
 /// Longer runs stutter more than the spread of their class (4 or more bases) shows: there only
@@ -510,10 +510,64 @@ impl RunLengthModel {
             lr: (2.0 * (ll - ll0)).max(0.0),
             dominant,
             minor_af: if run.len <= MINOR_MAX_RUN {
-                MINOR_AF.max(TAIL_FACTOR * self.tails[j][length_class(run.len)])
+                let floor = if run.len >= 3 {
+                    MINOR_AF_RUN3
+                } else {
+                    MINOR_AF
+                };
+                floor.max(TAIL_FACTOR * self.tails[j][length_class(run.len)])
             } else {
                 MAJOR_AF
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_model(tail_len2: f64, tail_len3: f64, tail_len4: f64) -> RunLengthModel {
+        let k = vec![[[0.0; BINS]; MAX_RUN + 1]; 4];
+        let mut tails = [[0.0; LENGTH_CLASSES]; COMPONENTS];
+        for row in &mut tails {
+            row[0] = tail_len2;
+            row[1] = tail_len3;
+            row[2] = tail_len4;
+        }
+        let make_run = |start: usize, len: usize| Run {
+            start,
+            base: 0,
+            len,
+            reads: RunReads { counts: [0; BINS] },
+            spanning: 100,
+        };
+        RunLengthModel {
+            kernels: vec![k; FOLDS],
+            runs: vec![vec![
+                make_run(10, 2),
+                make_run(20, 3),
+                make_run(30, 5),
+                make_run(40, 7),
+            ]],
+            shares: vec![vec![([0.0; COMPONENTS], 0.0); 4]],
+            tails,
+        }
+    }
+
+    #[test]
+    fn minor_af_floor_adapts_for_runs_three_to_six_and_keeps_two_base_floor() {
+        // Low background tail (2.5 * 0.01 = 0.025): len=2 keeps 0.15, len=3..=6 drops to 0.05.
+        let clean = synthetic_model(0.01, 0.01, 0.01);
+        assert!((clean.assess(0, 0, -1).minor_af - MINOR_AF).abs() < 1e-12);
+        assert!((clean.assess(0, 1, -1).minor_af - MINOR_AF_RUN3).abs() < 1e-12);
+        assert!((clean.assess(0, 2, 1).minor_af - MINOR_AF_RUN3).abs() < 1e-12);
+        assert!((clean.assess(0, 3, -1).minor_af - MAJOR_AF).abs() < 1e-12);
+
+        // Noisy background tail (2.5 * 0.08 = 0.20): tail factor still dominates above 0.05/0.15.
+        let noisy = synthetic_model(0.08, 0.08, 0.08);
+        assert!((noisy.assess(0, 0, -1).minor_af - 0.20).abs() < 1e-12);
+        assert!((noisy.assess(0, 1, -1).minor_af - 0.20).abs() < 1e-12);
+        assert!((noisy.assess(0, 2, 1).minor_af - 0.20).abs() < 1e-12);
     }
 }

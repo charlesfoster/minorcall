@@ -443,8 +443,28 @@ fn differs_only_at(a: &[u8], b: &[u8], marked: &[bool], pos: &[i64]) -> bool {
     event_marked
 }
 
-/// An insertion or deletion of one or two bases, or of one base repeated (a homopolymer's length).
+/// Long reads: a 2-bp indel is clean enough to phase when the VCF carries minorcall's
+/// sample-measured error metrics showing low class error (`IEQ >= 25.0`), low other-allele noise
+/// (`OD/DP <= 0.15`), and no homopolymer run of 3+ bases (`HRUN <= 2`). One-base indels remain
+/// excluded from phasing and are resolved in the consensus FASTA.
+const CLEAN_PHASE_MIN_IEQ: f64 = 25.0;
+const CLEAN_PHASE_MAX_OD_FRAC: f64 = 0.15;
+const CLEAN_PHASE_MAX_HRUN: usize = 2;
+
+fn is_clean_small_indel(site: &Site) -> bool {
+    site.kind != haplotype::Kind::Snv
+        && site.event.1.len() == 2
+        && site.ieq.is_some_and(|q| q >= CLEAN_PHASE_MIN_IEQ)
+        && site.od_frac.is_some_and(|f| f <= CLEAN_PHASE_MAX_OD_FRAC)
+        && site.hrun.is_some_and(|h| h <= CLEAN_PHASE_MAX_HRUN)
+}
+
+/// An insertion or deletion of one or two bases (unless clean on sample metrics), or of one
+/// base repeated (a homopolymer's length).
 fn is_noisy_indel(site: &Site) -> bool {
+    if site.kind == haplotype::Kind::Snv || is_clean_small_indel(site) {
+        return false;
+    }
     let (long, short) = if site.reference.len() > site.alt.len() {
         (&site.reference, &site.alt)
     } else {
@@ -1514,9 +1534,10 @@ const CONSENSUS_MIN_FRACTION: f64 = 0.80;
 
 /// Mask long-read sites within `MASK_WINDOW` bp of any reference position where at least
 /// `MASK_DELETED` of covering reads delete the base (requiring at least 10 covering reads).
-/// A PASS deletion of at least `MASK_KEEP_DEL` bases with no other indel allele within the window
-/// is kept: it can be frequent enough to make the mask itself. Shorter deletions are masked like
-/// substitutions, since per-read homopolymer noise there splits haplotypes into near-copies.
+/// A PASS deletion of at least `MASK_KEEP_DEL` bases (or a clean 1–2 bp deletion on sample metrics)
+/// with no other indel allele within the window is kept: it can be frequent enough to make the mask
+/// itself. Noisy shorter deletions are masked like substitutions, since per-read noise there splits
+/// haplotypes into near-copies.
 fn mask_deleted_sites(
     bam: &mut bam::IndexedReader,
     sites: &mut Vec<Site>,
@@ -1630,7 +1651,9 @@ fn mask_deleted_sites(
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            if s.kind != haplotype::Kind::Del || s.event.1.len() < MASK_KEEP_DEL {
+            if s.kind != haplotype::Kind::Del
+                || (s.event.1.len() < MASK_KEEP_DEL && !is_clean_small_indel(s))
+            {
                 return false;
             }
             let (lo, hi) = indel_span(s);
@@ -2849,12 +2872,15 @@ pub fn run(
     } else {
         0
     };
-    // Long reads write one- and two-base indels inconsistently from read to read (homopolymer
-    // run lengths), so as phasing sites they split true haplotypes into false near-copies. They
+    // Long reads write noisy one- and two-base indels (especially homopolymer run lengths or
+    // high-error classes) inconsistently from read to read, so as phasing sites they split true
+    // haplotypes into false near-copies. Sample-clean small indels are kept for phasing; noisy ones
     // stay in the consensus FASTA, which is built from the reads.
     let small_indels = if cfg.reads.long_reads {
         let before = sites.len();
-        sites.retain(|s| s.kind == haplotype::Kind::Snv || s.event.1.len() > 2);
+        sites.retain(|s| {
+            s.kind == haplotype::Kind::Snv || s.event.1.len() > 2 || is_clean_small_indel(s)
+        });
         before - sites.len()
     } else {
         0
@@ -3984,6 +4010,9 @@ mod tests {
             kind: haplotype::Kind::Snv,
             event: (0, Vec::new()),
             siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
         };
         let del = |len: usize| Site {
             contig: contig.into(),
@@ -3993,6 +4022,9 @@ mod tests {
             kind: haplotype::Kind::Del,
             event: (35, ref_seq[35..35 + len].to_vec()),
             siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
         };
         let ins = Site {
             contig: contig.into(),
@@ -4002,6 +4034,9 @@ mod tests {
             kind: haplotype::Kind::Ins,
             event: (43, b"T".to_vec()),
             siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
         };
         let mask = |mut sites: Vec<Site>| {
             let mut mask_bam = bam::IndexedReader::from_path(&bam_path).unwrap();
@@ -4029,6 +4064,9 @@ mod tests {
                 kind: haplotype::Kind::Snv,
                 event: (0, Vec::new()),
                 siblings: Vec::new(),
+                ieq: None,
+                od_frac: None,
+                hrun: None,
             })
             .collect();
         let single_block = Block {
@@ -4245,6 +4283,9 @@ mod tests {
                 kind: haplotype::Kind::Snv,
                 event: (0, Vec::new()),
                 siblings: Vec::new(),
+                ieq: None,
+                od_frac: None,
+                hrun: None,
             },
             Site {
                 contig: "c".into(),
@@ -4254,6 +4295,9 @@ mod tests {
                 kind: haplotype::Kind::Snv,
                 event: (0, Vec::new()),
                 siblings: Vec::new(),
+                ieq: None,
+                od_frac: None,
+                hrun: None,
             },
         ];
         let cons = build_consensus_sequence(&ref_seq, &block_sites, &[1, 0], &pileup, 5, 0.80);
@@ -4294,6 +4338,9 @@ mod tests {
             kind: haplotype::Kind::Del,
             event: (1, b"A".to_vec()),
             siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
         }];
         let cons = build_consensus_sequence(ref_seq, &sites, &[1], &pileup, 5, 0.8);
         assert_eq!(cons.seq, b"CAAAAG");
@@ -4335,6 +4382,9 @@ mod tests {
             kind: haplotype::Kind::Snv,
             event: (0, Vec::new()),
             siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
         }];
         let cons = build_consensus_sequence(ref_seq, &sites, &[0], &pileup, 5, 0.8);
         assert_eq!(cons.seq, b"ACGTANGT");
@@ -4618,5 +4668,52 @@ mod tests {
         assert!(!seqs[0].contains('N'));
         assert_eq!(seqs[1].len(), 197);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_small_indel_gate_distinguishes_clean_noisy_and_third_party_sites() {
+        let mk = |ieq: Option<f64>, od_frac: Option<f64>, hrun: Option<usize>| Site {
+            contig: "c".into(),
+            pos0: 10,
+            reference: b"GAA".to_vec(),
+            alt: b"G".to_vec(),
+            kind: haplotype::Kind::Del,
+            event: (11, b"AA".to_vec()),
+            siblings: Vec::new(),
+            ieq,
+            od_frac,
+            hrun,
+        };
+        // Clean non-homopolymer 2-bp R10-like site: passes clean gate and is not marked noisy.
+        let clean = mk(Some(26.0), Some(0.08), Some(1));
+        assert!(is_clean_small_indel(&clean));
+        assert!(!is_noisy_indel(&clean));
+
+        // Clean 1-bp site stays excluded from phasing (left to consensus FASTA).
+        let one_bp = Site {
+            reference: b"GA".to_vec(),
+            event: (11, b"A".to_vec()),
+            ..mk(Some(30.0), Some(0.05), Some(1))
+        };
+        assert!(!is_clean_small_indel(&one_bp));
+        assert!(is_noisy_indel(&one_bp));
+
+        // Homopolymer >= 3 bp stays excluded & noisy even when IEQ/OD look good.
+        let hp3 = mk(Some(26.0), Some(0.08), Some(3));
+        assert!(!is_clean_small_indel(&hp3));
+        assert!(is_noisy_indel(&hp3));
+
+        // High other-allele noise or low class IEQ stays excluded & noisy.
+        let noisy_od = mk(Some(26.0), Some(0.20), Some(1));
+        assert!(!is_clean_small_indel(&noisy_od));
+        assert!(is_noisy_indel(&noisy_od));
+        let noisy_ieq = mk(Some(24.0), Some(0.08), Some(1));
+        assert!(!is_clean_small_indel(&noisy_ieq));
+        assert!(is_noisy_indel(&noisy_ieq));
+
+        // Third-party VCF without minorcall INFO tags falls back to conservative exclusion.
+        let third_party = mk(None, None, None);
+        assert!(!is_clean_small_indel(&third_party));
+        assert!(is_noisy_indel(&third_party));
     }
 }
