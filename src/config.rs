@@ -69,7 +69,7 @@ pub struct CallerConfig {
     pub min_alt_count: usize,
     pub alpha: f64,
     pub strand_alpha: f64,
-    /// The pileup fails explicitly at this depth; it never silently downsamples.
+    /// Maximum read depth per region before deterministic molecule subsampling.
     pub max_depth: usize,
     pub exclude_duplicates: bool,
     /// Number of independent indexed-BAM workers. Output order is deterministic.
@@ -112,7 +112,7 @@ impl Default for CallerConfig {
             min_alt_count: 2,
             alpha: 0.05,
             strand_alpha: 0.001,
-            max_depth: 1_000_000,
+            max_depth: 100_000,
             exclude_duplicates: true,
             threads: 1,
             chunk_size: 2_000,

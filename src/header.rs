@@ -3,6 +3,7 @@
 use crate::artifact;
 use crate::config::{CallerConfig, ReadKind};
 use crate::reference::Reference;
+use crate::summary::DepthCapSummary;
 use anyhow::Result;
 use std::io::Write;
 
@@ -177,6 +178,7 @@ pub(crate) fn write_header(
     ntests: u64,
     sample: &str,
     cfg: &CallerConfig,
+    depth_capping: Option<DepthCapSummary>,
 ) -> Result<()> {
     writeln!(out, "##fileformat=VCFv4.5")?;
     writeln!(
@@ -207,6 +209,11 @@ pub(crate) fn write_header(
     writeln!(out, "##minorcall_min_mapq={}", cfg.min_mapq)?;
     writeln!(out, "##minorcall_min_baseq={}", cfg.min_baseq)?;
     writeln!(out, "##minorcall_min_depth={}", cfg.min_depth)?;
+    writeln!(out, "##minorcall_max_depth={}", cfg.max_depth)?;
+    if let Some(dc) = depth_capping.filter(|dc| dc.capped_bins > 0) {
+        writeln!(out, "##minorcall_depth_capped=true")?;
+        writeln!(out, "##minorcall_peak_raw_depth={}", dc.peak_raw_depth)?;
+    }
     writeln!(out, "##minorcall_min_alt_count={}", cfg.min_alt_count)?;
     // Always recorded, including 0 (no floor), so a reader of the VCF can tell.
     writeln!(out, "##minorcall_min_af={}", cfg.min_af)?;
@@ -255,7 +262,7 @@ pub(crate) fn write_header(
     let long_indels = long_reads && cfg.call_indels;
     for (id, description) in FILTERS {
         if long_reads && *id == "STRAND_BIAS" {
-            writeln!(out, "##FILTER=<ID={id},Description=\"{description}. Long reads also: forward/reverse split against the strand ratio of all molecules at the site, two-sided binomial p below {}, and from {} molecules on one strand under {} of the molecules that ratio predicts\">", crate::indel_caller::LONG_STRAND_ALPHA, crate::indel_caller::LONG_STRAND_MAX_COUNT, crate::indel_caller::LONG_STRAND_MIN_SHARE)?;
+            writeln!(out, "##FILTER=<ID={id},Description=\"{description}. Long reads also: forward/reverse split against the strand ratio of all molecules at the site, two-sided binomial p below {}, when SOR exceeds {} or one strand holds under {} of the molecules that ratio predicts\">", crate::site_test::LONG_STRAND_ALPHA, crate::site_test::LONG_STRAND_SKEW_SOR, crate::site_test::LONG_STRAND_MIN_SHARE)?;
         } else {
             writeln!(out, "##FILTER=<ID={id},Description=\"{description}\">")?;
         }

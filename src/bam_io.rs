@@ -60,7 +60,31 @@ fn call_indel_intervals(record: &Record, margin: usize, mut f: impl FnMut(usize,
     }
 }
 
+/// Sorted, merged half-open query intervals `[lo, hi)` within `margin` query bases of an internal indel.
+pub(crate) fn indel_neighbor_intervals(record: &Record, margin: usize) -> Box<[(u32, u32)]> {
+    if margin == 0 {
+        return Box::new([]);
+    }
+    let len = record.seq_len();
+    let mut intervals: Vec<(u32, u32)> = Vec::new();
+    call_indel_intervals(record, margin, |lo, hi| {
+        let lo = lo.min(len) as u32;
+        let hi = hi.min(len) as u32;
+        if lo < hi {
+            if let Some(last) = intervals.last_mut() {
+                if lo <= last.1 {
+                    last.1 = last.1.max(hi);
+                    return;
+                }
+            }
+            intervals.push((lo, hi));
+        }
+    });
+    intervals.into_boxed_slice()
+}
+
 /// Marks alignment quality slots within `margin` query bases of an internal indel as `sentinel`.
+#[cfg(test)]
 pub(crate) fn mask_indel_neighbors(record: &Record, errors: &mut [u16], sentinel: u16, margin: usize) {
     if margin == 0 {
         return;
@@ -74,6 +98,7 @@ pub(crate) fn mask_indel_neighbors(record: &Record, errors: &mut [u16], sentinel
 }
 
 /// Whether `qpos` lies within `margin` query bases of an internal alignment indel.
+#[cfg(test)]
 pub(crate) fn beside_indel(record: &Record, qpos: usize, margin: usize) -> bool {
     if margin == 0 {
         return false;
@@ -171,7 +196,7 @@ pub(crate) fn in_primer_end(primers: &[(u64, u64)], span: (u64, u64), pos: u64) 
 }
 
 #[inline]
-fn from_primer_span((start, end): (u64, u64), primer: (u64, u64)) -> bool {
+pub(crate) fn from_primer_span((start, end): (u64, u64), primer: (u64, u64)) -> bool {
     (start + PRIMER_SLACK >= primer.0 && start < primer.1)
         || (end <= primer.1 + PRIMER_SLACK && end > primer.0)
 }
@@ -182,4 +207,53 @@ fn from_primer_span((start, end): (u64, u64), primer: (u64, u64)) -> bool {
 /// outside (the neighbouring amplicon of a tiled scheme) is template there.
 pub(crate) fn from_primer(record: &Record, primer: (u64, u64)) -> bool {
     from_primer_span(aligned_span(record), primer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_htslib::bam::record::{Cigar, CigarString};
+
+    #[test]
+    fn indel_neighbor_intervals_matches_dense_mask() {
+        let cigar = CigarString(vec![
+            Cigar::SoftClip(4),
+            Cigar::Ins(2), // before any aligned base -> not internal
+            Cigar::Match(10),
+            Cigar::Ins(3),
+            Cigar::Match(8),
+            Cigar::Del(4),
+            Cigar::Match(3),
+            Cigar::Ins(1),
+            Cigar::Match(7),
+            Cigar::SoftClip(5),
+        ]);
+        let qlen: usize = cigar
+            .iter()
+            .filter_map(|op| match *op {
+                Cigar::Match(n)
+                | Cigar::Equal(n)
+                | Cigar::Diff(n)
+                | Cigar::Ins(n)
+                | Cigar::SoftClip(n) => Some(n as usize),
+                _ => None,
+            })
+            .sum();
+        let mut rec = Record::new();
+        rec.set(b"r", Some(&cigar), &vec![b'A'; qlen], &vec![30u8; qlen]);
+        rec.set_pos(0);
+
+        let sentinel = u16::MAX - 1;
+        let mut dense = vec![0u16; qlen];
+        mask_indel_neighbors(&rec, &mut dense, sentinel, LONG_SNV_INDEL_MARGIN);
+        let intervals = indel_neighbor_intervals(&rec, LONG_SNV_INDEL_MARGIN);
+        let in_intervals = |q: usize| {
+            let q = q as u32;
+            let i = intervals.partition_point(|&(lo, _)| lo <= q);
+            i > 0 && q < intervals[i - 1].1
+        };
+        for (q, &val) in dense.iter().enumerate() {
+            assert_eq!(in_intervals(q), val == sentinel, "mismatch at qpos={q}");
+        }
+    }
 }

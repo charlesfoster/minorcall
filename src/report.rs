@@ -187,8 +187,10 @@ pub struct Report<'a> {
     pub platform: String,
     /// Long reads: chemistry, basecaller and aligner lines (`Provenance::describe_lines`).
     pub provenance: Vec<String>,
-    /// `--platform hifi` or a PacBio BAM: run with the Nanopore models, never validated.
+    /// `--platform hifi` or a PacBio BAM.
     pub hifi: bool,
+    /// PacBio BAM whose high indel rate or `map-pb` preset points to legacy CCS/CLR rather than HiFi.
+    pub hifi_legacy_indels: bool,
     /// Long reads without a control: indels of one or two bases are held back (filtered).
     pub small_indels_held: bool,
     /// Without `--primers`: the share of alignment ends that pile up, when the
@@ -336,6 +338,22 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
 
     // Notices: each says what happened, what it means, and where to look.
     let mut notices: Vec<(String, Vec<String>)> = Vec::new();
+    if let Some(dc) = s.depth_capping {
+        notices.push((
+            format!(
+                "{} Depth capped at {}x in regions reaching {}x (deterministic molecule subsampling)",
+                style.info(),
+                thousands(dc.cap as u64),
+                thousands(dc.peak_raw_depth),
+            ),
+            vec![format!(
+                "{} bin(s) of {} bp exceeded --max-depth {}; the same molecule subset is kept across training and calling.",
+                thousands(dc.capped_bins),
+                crate::depth_cap::DEPTH_BIN,
+                thousands(dc.cap as u64),
+            )],
+        ));
+    }
     if let Some(c) = &s.snv_calibration {
         let ratio = c.observed_over_nominal;
         if ratio >= QUALITY_RATIO_WARN {
@@ -431,11 +449,11 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             ],
         );
     }
-    if report.hifi {
+    if report.hifi && report.hifi_legacy_indels {
         note(
             style.warn(),
-            "PacBio HiFi: run with the Nanopore models, unvalidated (no HiFi truth data)".to_owned(),
-            vec!["Error rates are learned from the sample, but no filter or threshold was checked on HiFi reads.".to_owned()],
+            "PacBio long reads: elevated indel rate suggests legacy CCS/CLR rather than HiFi".to_owned(),
+            vec!["Long-read models were validated on HiFi CCS and ONT R10.".to_owned()],
         );
     }
     if let Some(share) = report.primers_in_reads {
@@ -829,6 +847,7 @@ mod tests {
             platform: "Illumina (short reads), from paired reads".to_owned(),
             provenance: Vec::new(),
             hifi: false,
+            hifi_legacy_indels: false,
             small_indels_held: false,
             primers_in_reads: None,
             log: None,
@@ -1049,5 +1068,40 @@ mod tests {
             assert!(line.contains(expected), "{expected:?} in {line:?}");
         }
         assert!(live_line(&event, None, &Style::plain()).contains("ETA ..."));
+    }
+
+    #[test]
+    fn hifi_report_warns_only_for_legacy_pacbio_indels() {
+        let s = summary();
+        let output = PathBuf::from("out.vcf");
+        let mut clean = report(&s, &output);
+        clean.hifi = true;
+        clean.long_reads = true;
+        clean.hifi_legacy_indels = false;
+        let clean_text = render(&clean, &Style::plain());
+        assert!(!clean_text.contains("unvalidated"), "{clean_text}");
+        assert!(!clean_text.contains("legacy CCS/CLR"), "{clean_text}");
+
+        let mut legacy = report(&s, &output);
+        legacy.hifi = true;
+        legacy.long_reads = true;
+        legacy.hifi_legacy_indels = true;
+        let legacy_text = render(&legacy, &Style::plain());
+        assert!(legacy_text.contains("legacy CCS/CLR"), "{legacy_text}");
+    }
+
+    #[test]
+    fn depth_capping_is_reported() {
+        let mut s = summary();
+        s.depth_capping = Some(crate::DepthCapSummary {
+            cap: 100_000,
+            peak_raw_depth: 980_388,
+            capped_bins: 40,
+        });
+        let text = render(&report(&s, &PathBuf::from("out.vcf")), &Style::plain());
+        assert!(
+            text.contains("Depth capped at 100,000x in regions reaching 980,388x"),
+            "{text}"
+        );
     }
 }

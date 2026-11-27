@@ -128,6 +128,74 @@ fn primer_index(primers: &[(u64, u64)], x: i64) -> u32 {
     }
 }
 
+fn frag_and_stratum(
+    rec: &Record,
+    start: i64,
+    ref_pos: i64,
+    primers: &[(u64, u64)],
+) -> ((i64, i64), u32) {
+    let frag = if rec.is_paired() && !rec.is_mate_unmapped() && rec.mtid() == rec.tid() {
+        let tlen = rec.insert_size();
+        if tlen > 0 {
+            (start, start + tlen)
+        } else if tlen < 0 {
+            (rec.mpos(), ref_pos)
+        } else {
+            (start, ref_pos)
+        }
+    } else {
+        (start, ref_pos)
+    };
+    let stratum = if primers.is_empty() {
+        0
+    } else {
+        let n = primers.len() as u32 + 1;
+        primer_index(primers, frag.0) * n + primer_index(primers, frag.1 - 1)
+    };
+    (frag, stratum)
+}
+
+/// Read-level fragment span and hard-clip geometry cached once per read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadGeometry {
+    frag: (i64, i64),
+    stratum: u32,
+    lead: i64,
+    trail_base: i64,
+}
+
+impl ReadGeometry {
+    /// Builds cached geometry from a precomputed reference `end_pos` and hard-clip lengths.
+    pub(crate) fn from_record_with_span(
+        rec: &Record,
+        end_pos: i64,
+        lead_hard_clip: u32,
+        trail_hard_clip: u32,
+        primers: &[(u64, u64)],
+    ) -> Self {
+        let (frag, stratum) = frag_and_stratum(rec, rec.pos(), end_pos, primers);
+        Self {
+            frag,
+            stratum,
+            lead: i64::from(lead_hard_clip),
+            trail_base: rec.seq_len() as i64 - 1 + i64::from(trail_hard_clip),
+        }
+    }
+
+    /// Evaluates [`ReadEvidence`] at query offset `qpos` in O(1) without scanning CIGAR.
+    #[inline]
+    pub(crate) fn at(&self, qpos: usize) -> ReadEvidence {
+        let q = qpos as i64;
+        let from_start = q + self.lead;
+        let from_end = self.trail_base - q;
+        ReadEvidence {
+            frag: self.frag,
+            end_distance: from_start.min(from_end).clamp(0, END_CAP as i64) as u16,
+            stratum: self.stratum,
+        }
+    }
+}
+
 impl ReadEvidence {
     /// Evidence from the base at query position `qpos` of `rec`. `primers` are
     /// the contig's merged primer intervals, empty without `--primers`.
@@ -145,12 +213,12 @@ impl ReadEvidence {
         let start = rec.pos();
         let mut ref_pos = start;
         // Hard-clipped bases are not in the record but were part of the read.
-        let (mut lead, mut trail, mut aligned) = (0i64, 0i64, false);
+        let (mut lead, mut trail, mut aligned) = (0u32, 0u32, false);
         for &op in rec.raw_cigar() {
-            let len = (op >> 4) as i64;
+            let len = op >> 4;
             match op & 0xf {
                 0 | 2 | 3 | 7 | 8 => {
-                    ref_pos += len;
+                    ref_pos += i64::from(len);
                     aligned = true;
                 }
                 5 if aligned => trail += len,
@@ -158,33 +226,7 @@ impl ReadEvidence {
                 _ => (),
             }
         }
-        let query_len = rec.seq_len() as i64;
-        let from_start = qpos as i64 + lead;
-        let from_end = query_len - 1 - qpos as i64 + trail;
-        let end_distance = from_start.min(from_end).clamp(0, END_CAP as i64) as u16;
-        let frag = if rec.is_paired() && !rec.is_mate_unmapped() && rec.mtid() == rec.tid() {
-            let tlen = rec.insert_size();
-            if tlen > 0 {
-                (start, start + tlen)
-            } else if tlen < 0 {
-                (rec.mpos(), ref_pos)
-            } else {
-                (start, ref_pos)
-            }
-        } else {
-            (start, ref_pos)
-        };
-        let stratum = if primers.is_empty() {
-            0
-        } else {
-            let n = primers.len() as u32 + 1;
-            primer_index(primers, frag.0) * n + primer_index(primers, frag.1 - 1)
-        };
-        Self {
-            frag,
-            end_distance,
-            stratum,
-        }
+        ReadGeometry::from_record_with_span(rec, ref_pos, lead, trail, primers).at(qpos)
     }
 }
 
@@ -570,5 +612,59 @@ mod tests {
         let (mean, pool_mean, p) = position_p(&alt, &pool, &mut Rng::new(5));
         assert!(mean < 3.0 && pool_mean > 30.0);
         assert!(p < 0.001, "{p}");
+    }
+
+    #[test]
+    fn read_geometry_matches_from_record_across_clips_pairs_and_primers() {
+        use rust_htslib::bam::record::{Cigar, CigarString};
+        let primers = [(5u64, 25u64), (110, 140)];
+        let make = |flag: u16, pos: i64, mpos: i64, tlen: i64, cigar: Vec<Cigar>| {
+            let qlen: usize = cigar
+                .iter()
+                .filter_map(|op| match *op {
+                    Cigar::Match(n) | Cigar::Ins(n) | Cigar::SoftClip(n) => Some(n as usize),
+                    _ => None,
+                })
+                .sum();
+            let mut r = Record::new();
+            r.set(b"p", Some(&CigarString(cigar)), &vec![b'A'; qlen], &vec![30; qlen]);
+            r.set_flags(flag);
+            r.set_tid(0);
+            r.set_pos(pos);
+            r.set_mtid(0);
+            r.set_mpos(mpos);
+            r.set_insert_size(tlen);
+            r
+        };
+        let cases = [
+            // Unpaired with hard+soft clips and internal deletion
+            make(0, 10, -1, 0, vec![Cigar::HardClip(7), Cigar::SoftClip(3), Cigar::Match(20), Cigar::Del(4), Cigar::Match(15), Cigar::HardClip(9)]),
+            // Forward mate with positive TLEN
+            make(0x41 | 0x2, 12, 90, 125, vec![Cigar::Match(30)]),
+            // Reverse mate with negative TLEN
+            make(0x81 | 0x10 | 0x2, 90, 12, -125, vec![Cigar::SoftClip(4), Cigar::Match(25), Cigar::HardClip(6)]),
+            // Mate on same pos / TLEN = 0
+            make(0x41, 105, 105, 0, vec![Cigar::Match(25)]),
+        ];
+        for r in &cases {
+            let mut ref_pos = r.pos();
+            let (mut lead, mut trail, mut aligned) = (0u32, 0u32, false);
+            for &op in r.raw_cigar() {
+                let len = op >> 4;
+                match op & 0xf {
+                    0 | 2 | 3 | 7 | 8 => {
+                        ref_pos += i64::from(len);
+                        aligned = true;
+                    }
+                    5 if aligned => trail += len,
+                    5 => lead += len,
+                    _ => {}
+                }
+            }
+            let geom = ReadGeometry::from_record_with_span(r, ref_pos, lead, trail, &primers);
+            for qpos in 0..r.seq_len() {
+                assert_eq!(geom.at(qpos), ReadEvidence::from_record(r, qpos, &primers));
+            }
+        }
     }
 }

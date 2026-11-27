@@ -23,6 +23,8 @@
 use crate::bam_io;
 use crate::chunk::Chunk;
 use crate::config::{CallerConfig, ReadKind};
+use crate::depth_cap::DepthCap;
+use crate::pileup::ColumnPileup;
 use crate::reference::{base_index, is_acgt, Intervals};
 use crate::snv_caller::Observation;
 use crate::snv_model::{
@@ -30,7 +32,7 @@ use crate::snv_model::{
     VARIANT_SITE_COUNT, VARIANT_SITE_FRACTION,
 };
 use anyhow::{Context, Result};
-use rust_htslib::{bam, bam::Read};
+use rust_htslib::bam;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -65,8 +67,12 @@ const WINSOR_MIN: usize = 5;
 const WINSOR_FRACTION: f64 = 0.01;
 const MULTIPLIER_RANGE: (f64, f64) = (0.1, 50.0);
 
-pub(crate) fn fold_of(tid: u32, pos: u64) -> usize {
-    ((tid as u64 * 7919 + pos / BLOCK) % FOLDS as u64) as usize
+pub(crate) fn block_size(total_ref_bp: u64) -> u64 {
+    (total_ref_bp / FOLDS as u64).clamp(50, BLOCK)
+}
+
+pub(crate) fn fold_of(tid: u32, pos: u64, block_bp: u64) -> usize {
+    ((tid as u64 * 7919 + pos / block_bp.max(1)) % FOLDS as u64) as usize
 }
 
 fn quality_bin(q: u8) -> usize {
@@ -105,7 +111,7 @@ pub(crate) struct SiteContext {
 }
 
 impl SiteContext {
-    pub(crate) fn new(seq: &[u8], tid: u32, pos: u64) -> Self {
+    pub(crate) fn new(seq: &[u8], tid: u32, pos: u64, block_bp: u64) -> Self {
         let p = pos as i64;
         let (m2, m1, r, n1, n2) = (
             at(seq, p - 2),
@@ -116,7 +122,7 @@ impl SiteContext {
         );
         let pack = |a: usize, b: usize, c: usize, d: usize| (a * 64 + b * 16 + c * 4 + d) as u8;
         Self {
-            fold: fold_of(tid, pos) as u8,
+            fold: fold_of(tid, pos, block_bp) as u8,
             reference: r as u8,
             forward: pack(m2, m1, r, n1),
             reverse: pack(3 - n2, 3 - n1, 3 - r, 3 - m1),
@@ -188,18 +194,23 @@ fn scan_chunk(
     targets: Option<&Intervals>,
     primers: &Intervals,
     cfg: &CallerConfig,
+    depth_cap: &DepthCap,
     visit: &mut Visit<'_>,
 ) -> Result<()> {
-    reader
-        .fetch((chunk.tid, chunk.start as i64, chunk.end as i64))
-        .with_context(|| format!("fetching {}:{}-{}", chunk.id, chunk.start, chunk.end))?;
-    let mut pileups = reader.pileup();
-    pileups.set_max_depth(cfg.max_depth as u32);
+    let mut pileups = ColumnPileup::new(
+        reader,
+        chunk.tid,
+        chunk.start,
+        chunk.end,
+        true,
+        cfg.reads == ReadKind::Long,
+        cfg.min_mapq,
+        cfg.exclude_duplicates,
+        depth_cap,
+    )?;
     let mut observed: Vec<ReadBase> = Vec::new();
-    for pileup in pileups {
-        let pileup = pileup.with_context(|| format!("reading pileup for {}", chunk.id))?;
-        let pos = pileup.pos() as u64;
-        if pos < chunk.start || pos >= chunk.end || pos as usize >= chunk.seq.len() {
+    while let Some(pos) = pileups.next_column()? {
+        if pos as usize >= chunk.seq.len() {
             continue;
         }
         let ref_base = chunk.seq[pos as usize];
@@ -209,12 +220,9 @@ fn scan_chunk(
         let primer = primers.interval(chunk.id, pos);
         observed.clear();
         let mut per_base = [0usize; 4];
-        for aln in pileup.alignments() {
-            let Some(qpos) = aln.qpos() else { continue };
-            let rec = aln.record();
-            if bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
-                continue;
-            }
+        for aln in pileups.entries() {
+            let Some(qpos) = aln.qpos else { continue };
+            let rec = aln.record;
             let seq = rec.seq();
             let (true, Some(&bq)) = (qpos < seq.len(), rec.qual().get(qpos)) else {
                 continue;
@@ -223,10 +231,9 @@ fn scan_chunk(
             if !is_acgt(base) || bq == 255 || bq < cfg.min_baseq {
                 continue;
             }
-            if primer.is_some_and(|p| bam_io::from_primer(&rec, p))
-                || (cfg.reads == ReadKind::Long
-                    && (bam_io::beside_junction(&rec, qpos)
-                        || bam_io::beside_indel(&rec, qpos, bam_io::LONG_SNV_INDEL_MARGIN)))
+            if primer.is_some_and(|p| bam_io::from_primer_span((rec.pos().max(0) as u64, aln.end_pos), p))
+                || aln.junction_masked
+                || aln.indel_masked
             {
                 continue;
             }
@@ -320,6 +327,8 @@ fn count_chunks(
     targets: Option<&Intervals>,
     primers: &Intervals,
     cfg: &CallerConfig,
+    depth_cap: &DepthCap,
+    block_bp: u64,
 ) -> Result<Vec<FoldCounts>> {
     let next = AtomicUsize::new(0);
     let workers = cfg.threads.min(chunks.len()).max(1);
@@ -340,8 +349,9 @@ fn count_chunks(
                             targets,
                             primers,
                             cfg,
+                            depth_cap,
                             &mut |pos, r, observed, variant_like| {
-                                let site = SiteContext::new(chunk.seq, chunk.tid, pos);
+                                let site = SiteContext::new(chunk.seq, chunk.tid, pos, block_bp);
                                 let fold = &mut folds[site.fold as usize];
                                 if variant_like {
                                     fold.plain.excluded_sites += 1;
@@ -526,6 +536,7 @@ pub(crate) struct ContextModel {
     /// Gamma variance of the site-level error multiplier.
     dispersion: f64,
     contextual: bool,
+    block_bp: u64,
 }
 
 const FACTOR_NAMES: [&str; FACTORS] = [
@@ -601,7 +612,7 @@ impl ErrorModel {
     }
 
     pub(crate) fn site(&self, seq: &[u8], tid: u32, pos: u64) -> SiteContext {
-        SiteContext::new(seq, tid, pos)
+        SiteContext::new(seq, tid, pos, self.0.block_bp)
     }
 
     /// Fill `probs` with the error probability of each molecule showing `alt`
@@ -675,18 +686,15 @@ pub(crate) fn widen_scored_tail(
     let Some((ln_wide, ln_narrow)) = dispersion_tails(count, total, scaled, phi) else {
         return (p, ln_p);
     };
-    let ln_scored = (ln_p + ln_wide - ln_narrow).min(0.0).max(ln_p);
-    if p > P_FLOOR {
-        // The Poisson-binomial tail times how much wider the site-varying tail
-        // is than the Poisson one.
-        (
-            (p.ln() + ln_wide - ln_narrow).min(0.0).exp().max(p),
-            ln_scored,
-        )
-    } else {
-        // The exact tail underflowed; the wide tail alone decides.
-        (ln_wide.exp().clamp(P_FLOOR, 1.0), ln_scored)
+    if !ln_p.is_finite() {
+        return if ln_p.is_sign_negative() {
+            (P_FLOOR, ln_p)
+        } else {
+            (1.0, 0.0)
+        };
     }
+    let ln_scored = (ln_p + ln_wide - ln_narrow).min(0.0).max(ln_p);
+    (ln_scored.exp().clamp(P_FLOOR, 1.0), ln_scored)
 }
 
 // ---------------------------------------------------------- special functions
@@ -807,12 +815,16 @@ pub(crate) struct Censoring<F: Fn(f64) -> u32> {
     pub contamination: f64,
 }
 
+fn dispersion_censor(mu: f64) -> u32 {
+    DISPERSION_CENSOR.max((3.0 + (2.0 * mu).ceil()).min(1e9) as u32)
+}
+
 /// [`estimate_dispersion`] for `(count, expected count, multiplicity)` triples.
 fn estimate_dispersion_weighted(stats: impl Iterator<Item = (u32, f64, u64)>) -> f64 {
     estimate_dispersion_censored(
         stats,
         &Censoring {
-            cap: |_| DISPERSION_CENSOR,
+            cap: dispersion_censor,
             contamination: CONTAMINATION,
         },
     )
@@ -938,8 +950,11 @@ pub(crate) fn train(
     targets: Option<&Intervals>,
     primers: &Intervals,
     cfg: &CallerConfig,
+    depth_cap: &DepthCap,
 ) -> Result<(ErrorModel, SnvCalibrationSummary, ContextSummary)> {
-    let folds = count_chunks(bam_path, chunks, targets, primers, cfg)?;
+    let total_bp: u64 = chunks.iter().map(|c| c.end - c.start).sum();
+    let block_bp = block_size(total_bp);
+    let folds = count_chunks(bam_path, chunks, targets, primers, cfg, depth_cap, block_bp)?;
     let mut total = FoldCounts::new();
     for f in &folds {
         total.merge(f);
@@ -1018,16 +1033,17 @@ pub(crate) fn train(
         folds: models,
         dispersion: 0.0,
         contextual: active[1..].iter().any(|&a| a),
+        block_bp,
     };
 
     // Second pass: per-site counts against cross-fitted expectations give the
     // site-to-site variation of the error rate.
-    let stats = site_statistics(bam_path, chunks, targets, primers, cfg, &model)?;
+    let stats = site_statistics(bam_path, chunks, targets, primers, cfg, depth_cap, &model)?;
     let pairs = stats;
     model.dispersion = estimate_dispersion(&pairs);
     let summary = ContextSummary {
         folds: FOLDS as u32,
-        block_bp: BLOCK,
+        block_bp: model.block_bp,
         training_sites: total.plain.sites,
         heldout_mismatches: mismatches,
         heldout_loglik_gain: joint_gain.iter().sum(),
@@ -1047,6 +1063,7 @@ fn site_statistics(
     targets: Option<&Intervals>,
     primers: &Intervals,
     cfg: &CallerConfig,
+    depth_cap: &DepthCap,
     model: &ContextModel,
 ) -> Result<Vec<(u32, f64)>> {
     let next = AtomicUsize::new(0);
@@ -1070,12 +1087,13 @@ fn site_statistics(
                             targets,
                             primers,
                             cfg,
+                            depth_cap,
                             &mut |pos, r, observed, variant_like| {
                                 // On larger genomes alternate blocks suffice.
-                                if variant_like || (thin && (pos / BLOCK) % 2 == 1) {
+                                if variant_like || (thin && (pos / model.block_bp) % 2 == 1) {
                                     return;
                                 }
-                                let site = SiteContext::new(chunk.seq, chunk.tid, pos);
+                                let site = SiteContext::new(chunk.seq, chunk.tid, pos, model.block_bp);
                                 let mut k = [0u32; 4];
                                 let mut mu = [0f64; 4];
                                 for o in observed {
@@ -1132,7 +1150,7 @@ mod tests {
     fn reverse_reads_see_the_complemented_following_bases() {
         // Reference ...A C G T A... around the G at index 2.
         let seq = b"ACGTA";
-        let site = SiteContext::new(seq, 0, 2);
+        let site = SiteContext::new(seq, 0, 2, BLOCK);
         // Forward: p2 = A, p1 = C, r = G, n1 = T.
         assert_eq!(site.forward as usize, 16 + 2 * 4 + 3);
         // Reverse read shows revcomp: ...T A C G T... so before C(=comp G) come
@@ -1168,6 +1186,7 @@ mod tests {
             folds: Vec::new(),
             dispersion: 0.5,
             contextual: false,
+            block_bp: BLOCK,
         });
         // A count at or below its expectation is untouched.
         assert_eq!(model.widen(0.4, 2, 5.0, 5.0), 0.4);
@@ -1177,7 +1196,7 @@ mod tests {
         // The part that is not scaled by the site (mapping error) is not widened.
         assert!(model.widen(narrow, 12, 3.0, 0.3) < wide);
         // A 200-read allele stays a call: the tail is tiny, not one.
-        let huge = model.widen(P_FLOOR, 200, 0.5, 0.5);
+        let (huge, _) = model.widen_scored(P_FLOOR, ln_count_tail(200, 0.5, 0.0), 200, 0.5, 0.5);
         assert!(huge < 1e-20, "{huge}");
         let tail = ln_count_tail(14, 0.5, 0.0).exp();
         let moderate = model.widen(tail, 14, 0.5, 0.5);
@@ -1190,6 +1209,7 @@ mod tests {
             folds: Vec::new(),
             dispersion: 0.0,
             contextual: false,
+            block_bp: BLOCK,
         });
         assert_eq!(plain.widen(narrow, 12, 3.0, 3.0), narrow);
     }
@@ -1200,6 +1220,7 @@ mod tests {
             folds: Vec::new(),
             dispersion: 0.5,
             contextual: false,
+            block_bp: BLOCK,
         });
         // Above the floor the log score is the log of the decision tail.
         let narrow = ln_count_tail(12, 3.0, 0.0).exp();
@@ -1288,5 +1309,63 @@ mod tests {
     fn parallel_results_keep_job_order() {
         let out = parallel(7, 3, |i| i * i);
         assert_eq!(out, vec![0, 1, 4, 9, 16, 25, 36]);
+    }
+
+    #[test]
+    fn dispersion_is_recovered_at_high_mean() {
+        // Deterministic gamma-Poisson quantile sample at ultra-deep mean: mu = 25.0, phi = 0.35.
+        let (mu, phi): (f64, f64) = (25.0, 0.35);
+        let r = 1.0 / phi;
+        let q = mu / (r + mu);
+        let mut stats = Vec::new();
+        let mut pmf = (r * (r / (r + mu)).ln()).exp();
+        let n = 200_000.0;
+        for k in 0..200u32 {
+            let count = (pmf * n).round() as usize;
+            stats.extend(std::iter::repeat_n((k, mu), count));
+            pmf *= (k as f64 + r) / (k as f64 + 1.0) * q;
+        }
+        let est = estimate_dispersion(&stats);
+        assert!((est - phi).abs() < 0.05, "{est}");
+    }
+
+    #[test]
+    fn widen_scored_tail_is_monotone_across_p_floor() {
+        let model = ErrorModel(ContextModel {
+            folds: Vec::new(),
+            dispersion: 0.5,
+            contextual: false,
+            block_bp: BLOCK,
+        });
+        let ln_ps: [f64; 8] = [-65.0, -68.0, -69.0, -69.07, -69.08, -70.0, -75.0, -90.0];
+        let mut prev_p = 1.0;
+        let mut prev_ln = 0.0;
+        for ln_p in ln_ps {
+            let p_in = ln_p.exp().clamp(P_FLOOR, 1.0);
+            let (p_out, ln_out) = model.widen_scored(p_in, ln_p, 30, 1.0, 0.5);
+            assert!(p_out <= prev_p, "p jumped up: {p_out} > {prev_p} at ln_p={ln_p}");
+            assert!(
+                ln_out <= prev_ln,
+                "ln jumped up: {ln_out} > {prev_ln} at ln_p={ln_p}"
+            );
+            if p_out > P_FLOOR {
+                assert!((ln_out - p_out.ln()).abs() < 1e-12);
+            }
+            prev_p = p_out;
+            prev_ln = ln_out;
+        }
+    }
+
+    #[test]
+    fn block_size_scales_for_short_amplicons_and_keeps_1kb_for_genomes() {
+        assert_eq!(block_size(0), 50);
+        assert_eq!(block_size(100), 50);
+        assert_eq!(block_size(1_000), 200);
+        assert_eq!(block_size(5_000), 1_000);
+        assert_eq!(block_size(30_000), 1_000);
+        let b = block_size(1_000);
+        let folds: std::collections::HashSet<usize> =
+            (0..1_000).map(|pos| fold_of(0, pos, b)).collect();
+        assert_eq!(folds.len(), FOLDS);
     }
 }

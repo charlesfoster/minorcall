@@ -1,7 +1,7 @@
 //! Reference FASTA and BED interval handling.
 
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -19,12 +19,15 @@ pub(crate) fn missing_contig(id: &str, reference: &Reference) -> anyhow::Error {
     )
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Intervals(HashMap<String, Vec<(u64, u64)>>);
 impl Intervals {
     pub(crate) fn read(path: &Path, reference: &HashMap<String, Vec<u8>>) -> Result<Self> {
         let f = File::open(path).with_context(|| format!("opening BED {}", path.display()))?;
         let mut result = Self::default();
+        let mut total_rows = 0usize;
+        let mut matched_rows = 0usize;
+        let mut absent_contigs: BTreeSet<String> = BTreeSet::new();
         for (line_no, line) in BufReader::new(f).lines().enumerate() {
             let line = line?;
             let line = line.trim();
@@ -43,35 +46,51 @@ impl Intervals {
                     line_no + 1
                 );
             }
-            let len = reference
-                .get(fields[0])
-                .ok_or_else(|| {
-                    anyhow!(
-                        "{}:{}: BED contig {} absent from FASTA",
-                        path.display(),
-                        line_no + 1,
-                        fields[0]
-                    )
-                })?
-                .len() as u64;
             let start: u64 = fields[1].parse().with_context(|| {
                 format!("{}:{}: invalid BED start", path.display(), line_no + 1)
             })?;
             let end: u64 = fields[2]
                 .parse()
                 .with_context(|| format!("{}:{}: invalid BED end", path.display(), line_no + 1))?;
-            if start >= end || end > len {
+            if start >= end {
                 bail!(
                     "{}:{}: BED interval outside contig or empty",
                     path.display(),
                     line_no + 1
                 );
             }
+            total_rows += 1;
+            let Some(seq) = reference.get(fields[0]) else {
+                absent_contigs.insert(fields[0].to_owned());
+                continue;
+            };
+            let len = seq.len() as u64;
+            if end > len {
+                bail!(
+                    "{}:{}: BED interval outside contig or empty",
+                    path.display(),
+                    line_no + 1
+                );
+            }
+            matched_rows += 1;
             result
                 .0
                 .entry(fields[0].to_owned())
                 .or_default()
                 .push((start, end));
+        }
+        if total_rows > 0 && matched_rows == 0 {
+            let mut bed_contigs: Vec<&str> = absent_contigs.iter().map(String::as_str).collect();
+            bed_contigs.truncate(5);
+            let mut known: Vec<&str> = reference.keys().map(String::as_str).collect();
+            known.sort_unstable();
+            known.truncate(5);
+            bail!(
+                "{}: none of the BED contigs ({}) are in the reference FASTA (which has {}); check that BED contig names match the reference FASTA",
+                path.display(),
+                bed_contigs.join(", "),
+                known.join(", ")
+            );
         }
         for intervals in result.0.values_mut() {
             intervals.sort_unstable();
@@ -165,5 +184,65 @@ pub(crate) fn base_index(base: u8) -> usize {
         b'C' => 1,
         b'G' => 2,
         _ => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_bed(name: &str, body: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall_ref_{}_{}_{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.bed");
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn multi_species_bed_keeps_matching_contigs() {
+        let reference = HashMap::from([("NC_002645.1".to_owned(), vec![b'A'; 1000])]);
+        let bed = temp_bed(
+            "multispecies",
+            "NC_002645.1\t10\t40\tP1\nNC_005831.2\t20\t50\tP2\nNC_006577.2\t30\t60\tP3\n",
+        );
+        let intervals = Intervals::read(&bed, &reference).unwrap();
+        assert_eq!(intervals.of_contig("NC_002645.1"), &[(10, 40)]);
+        assert!(intervals.of_contig("NC_005831.2").is_empty());
+        let _ = std::fs::remove_dir_all(bed.parent().unwrap());
+    }
+
+    #[test]
+    fn non_empty_bed_with_zero_matching_contigs_errors_clearly() {
+        let reference = HashMap::from([("NC_002645.1".to_owned(), vec![b'A'; 1000])]);
+        let bed = temp_bed(
+            "nomatch",
+            "NC_005831.2\t20\t50\tP1\nNC_006577.2\t30\t60\tP2\n",
+        );
+        let err = Intervals::read(&bed, &reference).unwrap_err().to_string();
+        assert!(err.contains("none of the BED contigs"), "{err}");
+        assert!(err.contains("NC_005831.2"), "{err}");
+        assert!(err.contains("NC_002645.1"), "{err}");
+        let _ = std::fs::remove_dir_all(bed.parent().unwrap());
+    }
+
+    #[test]
+    fn malformed_bed_row_on_absent_contig_still_errors() {
+        let reference = HashMap::from([("NC_002645.1".to_owned(), vec![b'A'; 1000])]);
+        let bed1 = temp_bed("bad_cols", "OTHER\t10\n");
+        assert!(Intervals::read(&bed1, &reference).is_err());
+        let _ = std::fs::remove_dir_all(bed1.parent().unwrap());
+
+        let bed2 = temp_bed("bad_coords", "OTHER\t50\t20\nNC_002645.1\t10\t40\n");
+        assert!(Intervals::read(&bed2, &reference).is_err());
+        let _ = std::fs::remove_dir_all(bed2.parent().unwrap());
     }
 }

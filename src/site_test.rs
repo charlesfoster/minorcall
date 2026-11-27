@@ -107,6 +107,35 @@ pub(crate) fn statistical_filters(
     filters
 }
 
+/// Long reads: systematic pore errors lean strongly to one strand relative to
+/// the reads covering the site, whereas an arbitrary low-count cutoff filters
+/// genuinely two-stranded minor alleles (`7:9`, `16:8`, `17:8`) when a site is
+/// only mildly strand-skewed.
+pub(crate) const LONG_STRAND_ALPHA: f64 = 0.05;
+pub(crate) const LONG_STRAND_MIN_SHARE: f64 = 0.5;
+pub(crate) const LONG_STRAND_SKEW_SOR: f64 = 2.0;
+
+/// Whether a long-read allele shows a one-strand skew strong enough to be a
+/// systematic pore error rather than sampling fluctuation.
+pub(crate) fn long_strand_bias(
+    count: usize,
+    forward: usize,
+    depth: usize,
+    site_forward_count: usize,
+    sor: f64,
+) -> bool {
+    if depth == 0 || count == 0 {
+        return false;
+    }
+    let reverse = count.saturating_sub(forward);
+    let site_forward = site_forward_count as f64 / depth as f64;
+    let expected = count as f64 * site_forward;
+    let large = (forward as f64) < LONG_STRAND_MIN_SHARE * expected
+        || (reverse as f64) < LONG_STRAND_MIN_SHARE * (count as f64 - expected);
+    (sor > LONG_STRAND_SKEW_SOR || large)
+        && stats::binomial_two_sided(forward, count, site_forward) < LONG_STRAND_ALPHA
+}
+
 /// The strand odds ratio and, for statistically significant alleles, the
 /// artefact assessment from `assess`, as INFO text.
 pub(crate) fn artifact_info(
@@ -132,5 +161,24 @@ pub(crate) fn filter_fields(filters: &[&str]) -> (String, String) {
         let filter = filters.join(";");
         let per_allele = filter.replace(';', "&");
         (filter, per_allele)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_strand_bias_flags_one_strand_errors_and_spares_balanced_minor_alleles() {
+        // Low-count strictly one-stranded (6:0, SOR=3.91) and biased moderate-count (9:30,
+        // SOR=2.36) calls are still caught without a count < 30 cutoff.
+        assert!(long_strand_bias(6, 6, 120, 58, 3.91));
+        assert!(long_strand_bias(39, 9, 400, 192, 2.36));
+        assert!(long_strand_bias(39, 9, 400, 175, 2.36));
+
+        // Two-stranded minor alleles at slightly skewed sites are not filtered.
+        assert!(!long_strand_bias(16, 7, 100, 75, 0.50));
+        assert!(!long_strand_bias(25, 17, 125, 45, 1.72));
+        assert!(!long_strand_bias(24, 16, 120, 48, 1.29));
     }
 }

@@ -6,7 +6,8 @@ use crate::chunk::ChunkContext;
 use crate::config::ReadKind;
 use crate::error_model::{ErrorModel, SiteContext};
 use crate::linkage;
-use crate::read_identity::{molecule_key, read_key, KeyMap, SiteMolecules};
+use crate::pileup::ColumnPileup;
+use crate::read_identity::{molecule_key, KeyMap, SiteMolecules};
 use crate::reference::{base_index, is_acgt};
 use crate::sensitivity;
 use crate::site_test::{
@@ -16,7 +17,6 @@ use crate::site_test::{
 use crate::stats::phred_error;
 use crate::summary::CallSummary;
 use anyhow::{bail, Result};
-use rust_htslib::bam::pileup::Pileup;
 use rust_htslib::bam::record::{Aux, Record};
 use std::collections::{btree_map, hash_map, BTreeMap};
 use std::ffi::CString;
@@ -79,35 +79,40 @@ impl Observation {
 
 /// Marks a base with no usable alignment-quality estimate.
 const NO_ALIGNMENT_ERROR: u16 = u16::MAX;
-/// Marks a long-read base skipped because it lies beside an alignment indel.
-const INDEL_MASKED_ERROR: u16 = u16::MAX - 1;
 
-/// What the pileup loop needs to remember about one read: the per-base
-/// alignment-error estimate, held as two quality bytes per base (16 times
-/// smaller than one `f64` plus a tag), and the molecule the read belongs to.
+/// Compact alignment-error representation per active read.
+pub(crate) enum AlignmentErrors {
+    None,
+    Baq(Box<[u16]>),
+}
+
+/// What the pileup loop needs to remember about one read: its alignment-error
+/// representation, molecule identity, and fragment/hard-clip geometry.
 pub(crate) struct CachedAlignment {
-    pub(crate) errors: Box<[u16]>,
+    pub(crate) errors: AlignmentErrors,
     pub(crate) molecule: u32,
+    pub(crate) geometry: artifact::ReadGeometry,
 }
 
 impl CachedAlignment {
     /// Alignment error at read offset `qpos`, `None` if it is missing.
     pub(crate) fn error_at(&self, qpos: usize) -> Option<f64> {
-        let code = *self.errors.get(qpos)?;
-        if code == NO_ALIGNMENT_ERROR || code == INDEL_MASKED_ERROR {
-            return None;
+        match &self.errors {
+            AlignmentErrors::None => Some(0.0),
+            AlignmentErrors::Baq(codes) => {
+                let code = *codes.get(qpos)?;
+                if code == NO_ALIGNMENT_ERROR {
+                    return None;
+                }
+                let pb = phred_error((code >> 8) as u8);
+                let pj = phred_error(code as u8);
+                Some(if pb >= 1.0 {
+                    0.0
+                } else {
+                    ((pj - pb) / (1.0 - pb)).clamp(0.0, 1.0)
+                })
+            }
         }
-        let pb = phred_error((code >> 8) as u8);
-        let pj = phred_error(code as u8);
-        Some(if pb >= 1.0 {
-            0.0
-        } else {
-            ((pj - pb) / (1.0 - pb)).clamp(0.0, 1.0)
-        })
-    }
-
-    pub(crate) fn is_indel_masked(&self, qpos: usize) -> bool {
-        self.errors.get(qpos).copied() == Some(INDEL_MASKED_ERROR)
     }
 }
 
@@ -133,51 +138,56 @@ impl AlignmentCache {
     }
     /// The cached alignment of `r`, estimated on first sight. `misaligned` says
     /// whether the read may be misaligned (see [`alignment_errors`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn get(
         &mut self,
+        uid: u64,
         r: &Record,
+        end_pos: u64,
+        lead_hard_clip: u32,
+        trail_hard_clip: u32,
+        primers: &[(u64, u64)],
         reference: &CString,
         reference_len: usize,
         misaligned: Option<impl FnOnce(u64) -> bool>,
     ) -> Result<&CachedAlignment> {
-        let key = read_key(&mut self.scratch, r);
+        let key = u128::from(uid);
         match self.by_read.entry(key) {
             hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             hash_map::Entry::Vacant(slot) => {
-                let end = r.cigar().end_pos().max(r.pos()) as u64;
-                let has_indel = r.raw_cigar().iter().any(|op| matches!(op & 0xf, 1 | 2));
-                let is_long = misaligned.is_none();
-                let mut errors = if misaligned.is_some_and(|beside| has_indel || beside(end)) {
-                    alignment_errors(r, reference, reference_len)?
+                let errors = if let Some(beside) = misaligned {
+                    let has_indel = r.raw_cigar().iter().any(|op| matches!(op & 0xf, 1 | 2));
+                    if has_indel || beside(end_pos) {
+                        AlignmentErrors::Baq(alignment_errors(r, reference, reference_len)?)
+                    } else {
+                        AlignmentErrors::None
+                    }
                 } else {
-                    // No sign of an indel in or around the read, or long reads, where
-                    // every read has indels and the model does not apply: the bases
-                    // are taken where the aligner put them.
-                    r.qual()
-                        .iter()
-                        .map(|&q| u16::from(q) << 8 | u16::from(q))
-                        .collect()
+                    AlignmentErrors::None
                 };
-                if is_long && has_indel {
-                    bam_io::mask_indel_neighbors(
-                        r,
-                        &mut errors,
-                        INDEL_MASKED_ERROR,
-                        bam_io::LONG_SNV_INDEL_MARGIN,
-                    );
-                }
+                let geometry = artifact::ReadGeometry::from_record_with_span(
+                    r,
+                    end_pos as i64,
+                    lead_hard_clip,
+                    trail_hard_clip,
+                    primers,
+                );
                 let next_id = self.molecules.len() as u32;
                 let molecule = *self
                     .molecules
                     .entry(molecule_key(&mut self.scratch, r))
                     .or_insert(next_id);
-                match self.by_end.entry(end) {
+                match self.by_end.entry(end_pos) {
                     btree_map::Entry::Occupied(mut o) => o.get_mut().push(key),
                     btree_map::Entry::Vacant(v) => {
                         v.insert(vec![key]);
                     }
                 }
-                Ok(slot.insert(CachedAlignment { errors, molecule }))
+                Ok(slot.insert(CachedAlignment {
+                    errors,
+                    molecule,
+                    geometry,
+                }))
             }
         }
     }
@@ -352,7 +362,7 @@ impl SnvCaller {
     /// allele that is observed.
     pub(crate) fn call_site(
         &mut self,
-        pileup: &Pileup,
+        pileup: &ColumnPileup,
         ctx: &ChunkContext,
         reference_c: &CString,
         model: &ErrorModel,
@@ -360,7 +370,7 @@ impl SnvCaller {
         records: &mut Vec<RecordLine>,
     ) -> Result<()> {
         let chunk = ctx.chunk;
-        let pos = pileup.pos() as u64;
+        let pos = pileup.pos();
         let ref_base = chunk.seq[pos as usize];
         summary.visited_sites += 1;
         self.collect_observations(pileup, ctx, reference_c, summary)?;
@@ -443,35 +453,35 @@ impl SnvCaller {
     /// `spanning_del` with the molecules that delete it.
     fn collect_observations(
         &mut self,
-        pileup: &Pileup,
+        pileup: &ColumnPileup,
         ctx: &ChunkContext,
         reference_c: &CString,
         summary: &mut CallSummary,
     ) -> Result<()> {
         let (chunk, cfg) = (ctx.chunk, ctx.cfg);
         let id = chunk.id;
-        let pos = pileup.pos() as u64;
+        let pos = pileup.pos();
         self.sites.begin();
         self.spanning_del.clear();
         self.indel_masked.clear();
         let primers = ctx.primers.of_contig(id);
         let primer = ctx.primers.interval(id, pos);
-        let from_primer = |rec: &Record| primer.is_some_and(|p| bam_io::from_primer(rec, p));
-        for aln in pileup.alignments() {
-            let Some(qpos) = aln.qpos() else {
-                if aln.is_del() {
-                    let rec = aln.record();
-                    if !bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates)
-                        && !from_primer(&rec)
-                    {
-                        self.spanning_del
-                            .push(molecule_key(&mut self.del_scratch, &rec));
-                    }
+        let from_primer = |rec: &Record, end_pos: u64| {
+            primer.is_some_and(|p| bam_io::from_primer_span((rec.pos().max(0) as u64, end_pos), p))
+        };
+        for aln in pileup.entries() {
+            let rec = aln.record;
+            let Some(qpos) = aln.qpos else {
+                if aln.is_del
+                    && !bam_io::is_unusable(rec, cfg.min_mapq, cfg.exclude_duplicates)
+                    && !from_primer(rec, aln.end_pos)
+                {
+                    self.spanning_del
+                        .push(molecule_key(&mut self.del_scratch, rec));
                 }
                 continue;
             };
-            let rec = aln.record();
-            if bam_io::is_discarded(&rec, cfg.exclude_duplicates) {
+            if bam_io::is_discarded(rec, cfg.exclude_duplicates) {
                 summary.filtered_alignments += 1;
                 continue;
             }
@@ -506,26 +516,36 @@ impl SnvCaller {
                 summary.skipped_quality_observations += 1;
                 continue;
             }
-            if from_primer(&rec) {
+            if from_primer(rec, aln.end_pos) {
                 summary.primer_bases += 1;
                 summary.skipped_quality_observations += 1;
                 continue;
             }
-            if cfg.reads == ReadKind::Long && bam_io::beside_junction(&rec, qpos) {
+            if aln.junction_masked {
                 summary.junction_bases += 1;
                 summary.skipped_quality_observations += 1;
+                continue;
+            }
+            if aln.indel_masked {
+                self.indel_masked
+                    .push(molecule_key(&mut self.del_scratch, rec));
                 continue;
             }
             let beside = (cfg.reads == ReadKind::Short).then_some(|end| {
                 ctx.indel_model
                     .beside_indel(chunk.tid, rec.pos().max(0) as u64, end)
             });
-            let alignment = self.cache.get(&rec, reference_c, chunk.seq.len(), beside)?;
-            if alignment.is_indel_masked(qpos) {
-                self.indel_masked
-                    .push(molecule_key(&mut self.del_scratch, &rec));
-                continue;
-            }
+            let alignment = self.cache.get(
+                aln.uid,
+                rec,
+                aln.end_pos,
+                aln.lead_hard_clip,
+                aln.trail_hard_clip,
+                primers,
+                reference_c,
+                chunk.seq.len(),
+                beside,
+            )?;
             let Some(alignment_error) = alignment.error_at(qpos) else {
                 summary.missing_alignment_qualities += 1;
                 summary.skipped_quality_observations += 1;
@@ -547,7 +567,7 @@ impl SnvCaller {
                     })
                     .min(u16::MAX as usize) as u16,
                     second: rec.is_last_in_template(),
-                    evidence: artifact::ReadEvidence::from_record(&rec, qpos, primers),
+                    evidence: alignment.geometry.at(qpos),
                 },
                 &mut summary.discordant_overlaps,
             );
@@ -560,7 +580,7 @@ impl SnvCaller {
     /// filtered and filtered records are not wanted.
     fn call_allele(
         &mut self,
-        pileup: &Pileup,
+        pileup: &ColumnPileup,
         ctx: &ChunkContext,
         model: &ErrorModel,
         s: &SiteCounts,
@@ -601,18 +621,11 @@ impl SnvCaller {
         let strand = strands.test();
         let (strand_p, sor) = (strand.p, strand.sor);
         let mut filters = statistical_filters(cfg, depth, count, method, corrected, strand_p, sor);
-        if cfg.reads == ReadKind::Long && !filters.contains(&"STRAND_BIAS") {
-            let site_forward = s.forward as f64 / depth as f64;
-            let expected = count as f64 * site_forward;
-            let large = (forward as f64) < crate::indel_caller::LONG_STRAND_MIN_SHARE * expected
-                || (reverse as f64)
-                    < crate::indel_caller::LONG_STRAND_MIN_SHARE * (count as f64 - expected);
-            if (count < crate::indel_caller::LONG_STRAND_MAX_COUNT || large)
-                && crate::stats::binomial_two_sided(forward, count, site_forward)
-                    < crate::indel_caller::LONG_STRAND_ALPHA
-            {
-                filters.push("STRAND_BIAS");
-            }
+        if cfg.reads == ReadKind::Long
+            && !filters.contains(&"STRAND_BIAS")
+            && site_test::long_strand_bias(count, forward, depth, s.forward, sor)
+        {
+            filters.push("STRAND_BIAS");
         }
         let mut read_end = false;
         let artifact_info = artifact_info(summary, sor, &filters, || {
@@ -717,8 +730,9 @@ mod tests {
         let c_reference = CString::new(&reference[..]).unwrap();
         let errors = alignment_errors(&r, &c_reference, reference.len()).unwrap();
         let cache = CachedAlignment {
-            errors,
+            errors: AlignmentErrors::Baq(errors),
             molecule: 0,
+            geometry: artifact::ReadGeometry::from_record_with_span(&r, 50, 0, 0, &[]),
         };
         for qpos in 0..sequence.len() {
             let e = cache.error_at(qpos).unwrap();

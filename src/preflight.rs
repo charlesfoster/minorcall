@@ -91,6 +91,32 @@ mod tests {
         assert!(!ok("calls.vcf", OutputFormat::VcfGz));
         assert!(!ok("missing_directory/calls.vcf", OutputFormat::Vcf));
     }
+
+    #[test]
+    fn hifi_description_distinguishes_clean_ccs_and_legacy_pacbio() {
+        let detection = |indels_per_kb, evidence: &str| ReadDetection {
+            reads: ReadKind::Long,
+            platform: Platform::HiFi,
+            evidence: evidence.to_owned(),
+            indels_per_kb,
+            median_aligned_length: 15_000,
+            sampled_reads: 1_000,
+            provenance: provenance(&[], &[], &BTreeSet::new()),
+            qualities: BaseQualities::Informative,
+        };
+        let clean = detection(0.3, "read-group PL:PACBIO");
+        assert!(!clean.hifi_legacy_indels());
+        assert!(clean.describe().contains("PacBio HiFi (long-read models)"));
+
+        let legacy_rate = detection(8.5, "read-group PL:PACBIO");
+        assert!(legacy_rate.hifi_legacy_indels());
+        assert!(legacy_rate
+            .describe()
+            .contains("elevated indel rate suggests non-HiFi/legacy CCS or CLR"));
+
+        let legacy_preset = detection(0.8, "minimap2 preset map-pb in the BAM header");
+        assert!(legacy_preset.hifi_legacy_indels());
+    }
 }
 
 /// Primary alignments looked at to tell the kind of reads.
@@ -100,8 +126,9 @@ const READ_KIND_SAMPLE: usize = 20_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
     Illumina,
+    /// Oxford Nanopore (long reads).
     Nanopore,
-    /// PacBio HiFi: runs the Nanopore models, which were never checked on HiFi data.
+    /// PacBio HiFi: long-read models.
     HiFi,
     /// Told only from read length or indel rate, which say short or long but not the platform.
     Unknown,
@@ -189,16 +216,23 @@ impl BaseQualities {
 }
 
 impl ReadDetection {
+    /// Whether a PacBio detection shows an elevated indel rate or `map-pb` preset pointing to legacy CCS/CLR rather than HiFi.
+    pub fn hifi_legacy_indels(&self) -> bool {
+        self.platform == Platform::HiFi
+            && (self.indels_per_kb >= 5.0 || self.evidence.contains("map-pb"))
+    }
+
     /// One line for reports: platform, the evidence and the measured indel rate.
     pub fn describe(&self) -> String {
         let what = match (self.platform, self.reads) {
             (Platform::Illumina, _) => "Illumina (short reads)",
             (Platform::Nanopore, _) => "Oxford Nanopore (long reads)",
-            (Platform::HiFi, _) => {
-                "PacBio HiFi (long reads, run with the Nanopore models; unvalidated)"
+            (Platform::HiFi, _) if self.hifi_legacy_indels() => {
+                "PacBio long reads (long-read models; elevated indel rate suggests non-HiFi/legacy CCS or CLR)"
             }
+            (Platform::HiFi, _) => "PacBio HiFi (long-read models)",
             (Platform::Unknown, ReadKind::Short) => "short reads (Illumina models)",
-            (Platform::Unknown, ReadKind::Long) => "long reads (Nanopore models)",
+            (Platform::Unknown, ReadKind::Long) => "long reads (long-read models)",
         };
         let mut line = format!(
             "{what}, from {}; {:.2} indels per aligned kb outside common indels, median aligned length {} bp ({} reads sampled)",

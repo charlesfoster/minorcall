@@ -1880,6 +1880,8 @@ struct HapPileup {
     counts: Vec<PosCounts>,
     /// Normalized insertions by anchor position, with their read counts in first-seen order.
     insertions: HashMap<i64, Vec<(Vec<u8>, u32)>>,
+    /// Raw deleted reference spans `[start, end)` with their read counts.
+    raw_deletions: HashMap<(usize, usize), u32>,
 }
 
 impl HapPileup {
@@ -1930,6 +1932,10 @@ impl HapPileup {
         }
     }
 
+    fn add_deletion(&mut self, start: usize, end: usize) {
+        *self.raw_deletions.entry((start, end)).or_insert(0) += 1;
+    }
+
     fn insertion_count(&self, pos: i64, bases: &[u8]) -> u32 {
         self.insertions
             .get(&pos)
@@ -1938,8 +1944,8 @@ impl HapPileup {
     }
 }
 
-/// Accumulates one alignment's bases, deletions, and normalized insertions into `pileup`,
-/// applying the same quality, primer, and long-read misalignment filters as `haplotype::read_states`.
+/// Accumulates one alignment's bases, whole deletions, and normalized insertions into `pileup`,
+/// applying quality, primer, and long-read split-junction filters.
 fn accumulate_read(
     rec: &bam::Record,
     ref_seq: &[u8],
@@ -1949,7 +1955,6 @@ fn accumulate_read(
     pileup: &mut HapPileup,
 ) {
     use bam::record::Cigar;
-    const NEAR_INDEL: i64 = 2;
 
     let seq = rec.seq();
     let seq_bytes = seq.as_bytes();
@@ -1978,10 +1983,6 @@ fn accumulate_read(
             Cigar::HardClip(_) | Cigar::Pad(_) => {}
         }
     }
-    let (first_start, last_end) = (
-        segments.first().map_or(0, |x| x.0),
-        segments.last().map_or(0, |x| x.1),
-    );
     let clamp = |p: i64| p.clamp(0, ref_seq.len() as i64) as usize;
     pileup.cover(clamp(rec.pos()), clamp(r));
     // Looked up once per read: these are tested at every base.
@@ -2010,10 +2011,7 @@ fn accumulate_read(
                 continue;
             }
             let qi = seg_qs + (pos - seg_s) as usize;
-            let misaligned = cfg.long_reads
-                && ((seg_s != first_start && pos - seg_s < NEAR_INDEL)
-                    || (seg_e != last_end && seg_e - 1 - pos < NEAR_INDEL)
-                    || beside_junction(qi));
+            let misaligned = cfg.long_reads && beside_junction(qi);
             if misaligned
                 || qi >= qual.len()
                 || !crate::bam_io::usable_bq(qual[qi], cons_min_bq)
@@ -2042,6 +2040,9 @@ fn accumulate_read(
             let c = pileup.at_mut(pos as usize);
             c.del += 1;
             c.depth += 1;
+        }
+        if start < end && !in_primer_at(start) && !in_primer_at(end - 1) {
+            pileup.add_deletion(start as usize, end as usize);
         }
     }
 
@@ -2158,48 +2159,195 @@ fn build_consensus_sequence(
     let mut n_ambig = 0usize;
     let mut uncalled_diffs = 0usize;
     let mut conflicts = 0usize;
-    let mut in_uncalled_del = false;
 
-    // Track per-deletion-event conflict checks so a multi-base deletion counts at most once.
-    let mut del_conflict_checked = vec![false; called_dels.len()];
-    // Called deletions by start, swept along the sequence: those holding the current position.
-    let mut del_order: Vec<usize> = (0..called_dels.len()).collect();
-    del_order.sort_by_key(|&di| called_dels[di].0);
-    let (mut next_del, mut open_dels) = (0usize, Vec::new());
-
-    // A gap may be aligned to the right of its left-normalized VCF position in a repeat.
-    // Recognize that observed run as the called event before treating it as a new deletion.
-    let supported = |p: usize| {
-        let c = pileup.at(p);
-        c.depth as usize >= min_depth && (c.del as f64 / c.depth as f64) >= min_frac
+    // Group raw deletions in [ext_start, ext_end) by left-normalized event so right-shifted gaps
+    // on individual reads count toward the same event and are never double-deleted.
+    struct DelGroup {
+        norm: (i64, Vec<u8>),
+        total_count: u32,
+        rep: (usize, usize),
+        rep_count: u32,
+        raw_spans: Vec<(usize, usize)>,
+    }
+    let mut raw_del_list: Vec<((usize, usize), u32)> = pileup
+        .raw_deletions
+        .iter()
+        .filter(|&(&(s, e), &cnt)| cnt > 0 && s < e && e <= ref_seq.len() && s >= ext_start && e <= ext_end)
+        .map(|(&span, &cnt)| (span, cnt))
+        .collect();
+    raw_del_list.sort_unstable_by_key(|&((s, e), _)| (s, e));
+    let mut del_group_map: std::collections::BTreeMap<(i64, Vec<u8>), DelGroup> =
+        std::collections::BTreeMap::new();
+    for ((s, e), cnt) in raw_del_list {
+        let deleted = ref_seq[s..e].to_ascii_uppercase();
+        let norm = haplotype::normalize_event(ref_seq, s as i64, deleted);
+        del_group_map
+            .entry(norm.clone())
+            .and_modify(|g| {
+                g.total_count += cnt;
+                g.raw_spans.push((s, e));
+                if cnt > g.rep_count || (cnt == g.rep_count && (s, e) < g.rep) {
+                    g.rep = (s, e);
+                    g.rep_count = cnt;
+                }
+            })
+            .or_insert_with(|| DelGroup {
+                norm,
+                total_count: cnt,
+                rep: (s, e),
+                rep_count: cnt,
+                raw_spans: vec![(s, e)],
+            });
+    }
+    let del_groups: Vec<DelGroup> = del_group_map.into_values().collect();
+    let del_count_for = |norm: &(i64, Vec<u8>)| -> u32 {
+        del_groups
+            .binary_search_by(|g| g.norm.cmp(norm))
+            .map_or(0, |idx| del_groups[idx].total_count)
     };
-    let mut observed_dels: HashSet<(i64, Vec<u8>)> = HashSet::new();
-    // Indexed from `ext_start`.
-    let mut observed_del_positions = vec![None; ext_end - ext_start];
-    let mut observed_del_runs = Vec::new();
-    let mut p = ext_start;
-    while p < ext_end {
-        if !supported(p) {
-            p += 1;
+
+    let mut active_called_dels: Vec<(usize, usize)> = Vec::new();
+    let mut called_del_norms: HashSet<(i64, Vec<u8>)> = HashSet::new();
+    for &(ds, de, active) in &called_dels {
+        if ds >= de || de > ref_seq.len() {
             continue;
         }
-        let start = p;
-        let run_idx = observed_del_runs.len();
-        while p < ext_end && supported(p) {
-            observed_del_positions[p - ext_start] = Some(run_idx);
-            p += 1;
+        let norm_key = (ds as i64, ref_seq[ds..de].to_ascii_uppercase());
+        called_del_norms.insert(norm_key.clone());
+        let ev_depth = (ds..de)
+            .map(|p| pileup.at(p).depth as usize)
+            .max()
+            .unwrap_or(0);
+        let ev_cnt = del_count_for(&norm_key);
+        let ev_supported = ev_depth >= min_depth
+            && ev_cnt as usize >= min_depth
+            && (ev_cnt as f64 / ev_depth as f64) >= min_frac;
+        let all_del = pileup.raw_deletions.is_empty()
+            && (ds..de).all(|p| {
+                let dc = pileup.at(p);
+                (dc.depth as usize) >= min_depth && (dc.del as f64 / dc.depth as f64) >= min_frac
+            });
+        if active {
+            active_called_dels.push((ds, de));
+            if ev_depth >= min_depth && !ev_supported && !all_del {
+                conflicts += 1;
+            }
+        } else if ev_supported || all_del {
+            conflicts += 1;
         }
-        let event = haplotype::normalize_event(ref_seq, start as i64, ref_seq[start..p].to_vec());
-        observed_dels.insert(event.clone());
-        observed_del_runs.push(event);
     }
-    let equivalent_called_del = |pos: usize| {
-        observed_del_positions[pos - ext_start].is_some_and(|idx| {
-            let event = &observed_del_runs[idx];
-            called_dels.iter().any(|&(ds, de, active)| {
-                active && event.0 == ds as i64 && event.1 == ref_seq[ds..de]
-            })
-        })
+
+    const SHIFT_GUARD: usize = 5;
+    let mut shifted_active_del_pos = vec![false; ext_end - ext_start];
+    let mark_raw_spans = |spans: &[(usize, usize)], mask: &mut [bool]| {
+        for &(s, e) in spans {
+            for p in s.max(ext_start)..e.min(ext_end) {
+                mask[p - ext_start] = true;
+            }
+        }
+    };
+    let mut suppressed_groups = vec![false; del_groups.len()];
+    for (gi, g) in del_groups.iter().enumerate() {
+        let apply_span = if g.norm.0 >= ext_start as i64
+            && (g.norm.0 as usize + g.norm.1.len()) <= ext_end
+        {
+            (g.norm.0 as usize, g.norm.0 as usize + g.norm.1.len())
+        } else {
+            g.rep
+        };
+        let (as_, ae) = apply_span;
+        let matches_active = active_called_dels
+            .iter()
+            .any(|&(ds, de)| g.norm.0 == ds as i64 && g.norm.1 == ref_seq[ds..de].to_ascii_uppercase());
+        let suppresses_active = matches_active
+            || active_called_dels.iter().any(|&(ds, de)| {
+                let overlaps = as_ < de && ae > ds;
+                if overlaps {
+                    return true;
+                }
+                let nearby = as_ <= de.saturating_add(SHIFT_GUARD)
+                    && ae.saturating_add(SHIFT_GUARD) >= ds;
+                if !nearby {
+                    return false;
+                }
+                if (ae - as_) == (de - ds) {
+                    return true;
+                }
+                let lo = ds.min(as_).saturating_sub(3);
+                let hi = de.max(ae).saturating_add(3).min(ref_seq.len());
+                let with_c: Vec<u8> = ref_seq[lo..as_]
+                    .iter()
+                    .chain(&ref_seq[ae..hi])
+                    .map(|b| b.to_ascii_uppercase())
+                    .collect();
+                let with_dom: Vec<u8> = ref_seq[lo..ds]
+                    .iter()
+                    .chain(&ref_seq[de..hi])
+                    .map(|b| b.to_ascii_uppercase())
+                    .collect();
+                let reference: Vec<u8> = ref_seq[lo..hi]
+                    .iter()
+                    .map(|b| b.to_ascii_uppercase())
+                    .collect();
+                crate::indel_model::edit_distance(&with_c, &with_dom)
+                    < crate::indel_model::edit_distance(&with_c, &reference)
+            });
+        if suppresses_active {
+            suppressed_groups[gi] = true;
+            mark_raw_spans(&g.raw_spans, &mut shifted_active_del_pos);
+        }
+    }
+
+    let mut uncalled_candidates: Vec<(usize, usize, u32, usize)> = Vec::new();
+    for (gi, g) in del_groups.iter().enumerate() {
+        if suppressed_groups[gi] || called_del_norms.contains(&g.norm) {
+            continue;
+        }
+        let (as_, ae) = if g.norm.0 >= ext_start as i64
+            && (g.norm.0 as usize + g.norm.1.len()) <= ext_end
+        {
+            (g.norm.0 as usize, g.norm.0 as usize + g.norm.1.len())
+        } else if g.rep.0 >= ext_start && g.rep.1 <= ext_end {
+            g.rep
+        } else {
+            continue;
+        };
+        if (as_..ae).any(|p| called_snv.contains_key(&p))
+            || active_called_dels.iter().any(|&(ds, de)| as_ < de && ae > ds)
+        {
+            continue;
+        }
+        let ev_depth = (as_..ae)
+            .map(|p| pileup.at(p).depth as usize)
+            .max()
+            .unwrap_or(0);
+        if ev_depth >= min_depth
+            && (g.total_count as usize) >= min_depth
+            && (g.total_count as f64 / ev_depth as f64) >= min_frac
+        {
+            uncalled_candidates.push((as_, ae, g.total_count, gi));
+        }
+    }
+    uncalled_candidates.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| (b.1 - b.0).cmp(&(a.1 - a.0)))
+    });
+    let mut selected_uncalled_dels: Vec<(usize, usize)> = Vec::new();
+    for (as_, ae, _, gi) in uncalled_candidates {
+        if selected_uncalled_dels.iter().any(|&(s, e)| as_ < e && ae > s) {
+            continue;
+        }
+        selected_uncalled_dels.push((as_, ae));
+        mark_raw_spans(&del_groups[gi].raw_spans, &mut shifted_active_del_pos);
+        uncalled_diffs += 1;
+    }
+
+    let in_any = |spans: &[(usize, usize)], pos: usize| -> bool {
+        spans.iter().any(|&(s, e)| pos >= s && pos < e)
+    };
+    let strictly_inside_any = |spans: &[(usize, usize)], pos: usize| -> bool {
+        spans.iter().any(|&(s, e)| s < pos && pos < e)
     };
 
     for (pos, &ref_base) in ref_seq.iter().enumerate().take(ext_end).skip(ext_start) {
@@ -2220,8 +2368,11 @@ fn build_consensus_sequence(
                 }
             }
         }
-        // Check uncalled insertions anchored at `pos`.
-        if sdepth >= min_depth {
+        // Check uncalled insertions anchored at `pos` unless strictly inside an applied deletion.
+        if sdepth >= min_depth
+            && !strictly_inside_any(&active_called_dels, pos)
+            && !strictly_inside_any(&selected_uncalled_dels, pos)
+        {
             let mut best_uncalled_ins: Option<(&[u8], u32)> = None;
             let observed = pileup.insertions.get(&(pos as i64));
             for (bases, cnt) in observed.into_iter().flatten() {
@@ -2245,44 +2396,15 @@ fn build_consensus_sequence(
             }
         }
 
+        if in_any(&active_called_dels, pos) || in_any(&selected_uncalled_dels, pos) {
+            continue;
+        }
+
         let c = pileup.at(pos);
         let depth = c.depth as usize;
         let del_supported = depth >= min_depth && (c.del as f64 / depth as f64) >= min_frac;
 
-        while next_del < del_order.len() && called_dels[del_order[next_del]].0 <= pos {
-            open_dels.push(del_order[next_del]);
-            next_del += 1;
-        }
-        open_dels.retain(|&di| pos < called_dels[di].1);
-        let mut active_del = false;
-        for &di in &open_dels {
-            let (ds, de, active) = called_dels[di];
-            if active {
-                active_del = true;
-                if !del_conflict_checked[di] && depth >= min_depth {
-                    let all_del = (ds..de).all(|p| {
-                        let dc = pileup.at(p);
-                        (dc.depth as usize) >= min_depth
-                            && (dc.del as f64 / dc.depth as f64) >= min_frac
-                    });
-                    let equivalent = observed_dels.contains(&(ds as i64, ref_seq[ds..de].to_vec()));
-                    if !all_del && !equivalent {
-                        conflicts += 1;
-                    }
-                    del_conflict_checked[di] = true;
-                }
-            } else if !del_conflict_checked[di] && del_supported {
-                conflicts += 1;
-                del_conflict_checked[di] = true;
-            }
-        }
-        if active_del {
-            in_uncalled_del = false;
-            continue;
-        }
-
         if let Some(&model_base) = called_snv.get(&pos) {
-            in_uncalled_del = false;
             if depth >= min_depth {
                 let (best_b, best_cnt) = c.best_base();
                 let base_supported = (best_cnt as f64 / depth as f64) >= min_frac;
@@ -2295,24 +2417,23 @@ fn build_consensus_sequence(
         }
 
         if depth < min_depth {
-            in_uncalled_del = false;
             seq.push(b'N');
             n_ambig += 1;
-        } else if del_supported && equivalent_called_del(pos) {
-            in_uncalled_del = false;
-            seq.push(ref_base);
-        } else if del_supported {
-            if !in_uncalled_del {
-                uncalled_diffs += 1;
-                in_uncalled_del = true;
-            }
         } else {
-            in_uncalled_del = false;
             let base_depth = depth - c.del as usize;
             let del_frac = c.del as f64 / depth as f64;
             let (best_b, best_cnt) = c.best_base();
-            // Do not let moderate deletion noise (<50%) mask a clear reference base across non-deleted reads.
-            if del_frac < 0.50 && base_depth >= min_depth {
+            if shifted_active_del_pos[pos - ext_start] {
+                if base_depth >= min_depth && (best_cnt as f64 / base_depth as f64) >= min_frac {
+                    if best_b != ref_base {
+                        uncalled_diffs += 1;
+                    }
+                    seq.push(best_b);
+                } else {
+                    seq.push(ref_base);
+                }
+            } else if del_frac < 0.50 && base_depth >= min_depth {
+                // Do not let moderate deletion noise (<50%) mask a clear reference base across non-deleted reads.
                 if best_b == ref_base && (best_cnt as f64 / base_depth as f64) >= min_frac {
                     seq.push(best_b);
                 } else if best_b != ref_base && (best_cnt as f64 / depth as f64) >= min_frac {
@@ -4559,6 +4680,9 @@ mod tests {
             del: 9,
             depth: 10,
         };
+        for _ in 0..9 {
+            pileup.add_deletion(18, 19);
+        }
         // Uncalled 2 bp insertion "TT" at pos0=22: 9/10 -> inserted, uncalled_diffs += 1.
         pileup.insertions.insert(22, vec![(b"TT".to_vec(), 9)]);
 
@@ -4618,6 +4742,9 @@ mod tests {
         }
         pileup.counts[3].bases = [0; 4];
         pileup.counts[3].del = 10;
+        for _ in 0..10 {
+            pileup.add_deletion(3, 4);
+        }
         let sites = vec![Site {
             contig: "c".into(),
             pos0: 0,
@@ -5197,5 +5324,238 @@ mod tests {
         assert_eq!(f1, f4);
         assert_eq!(a1, a4);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_non_repeat_200bp() -> Vec<u8> {
+        let mut ref_seq = Vec::with_capacity(200);
+        let bases = b"ACGTCGATAGCATGCATCGACTAGCATGCTAGCATGCATG";
+        while ref_seq.len() < 200 {
+            for i in 0..bases.len() {
+                if ref_seq.len() == 200 {
+                    break;
+                }
+                ref_seq.push(bases[(i + ref_seq.len() / 13) % bases.len()]);
+            }
+        }
+        // Embed SARS-CoV-2 Spike-like motif around 98..110 (SNV near 6-nt del TTTATT).
+        ref_seq[98..110].copy_from_slice(b"ACGTTTATTGCA");
+        ref_seq
+    }
+
+    fn alt_of(b: u8) -> u8 {
+        match b {
+            b'A' => b'G',
+            b'C' => b'T',
+            b'G' => b'A',
+            _ => b'C',
+        }
+    }
+
+    fn make_6bp_del_long_read_fixture(
+        tag: &str,
+        include_del_in_vcf: bool,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, Vec<u8>) {
+        use rust_htslib::bam::{
+            header::{Header, HeaderRecord},
+            record::{Cigar, CigarString, Record},
+            Format, Writer,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall_6bp_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ref_seq = build_non_repeat_200bp();
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(
+            &ref_path,
+            format!(">ctg\n{}\n", std::str::from_utf8(&ref_seq).unwrap()),
+        )
+        .unwrap();
+
+        let vcf_path = dir.join("calls.vcf");
+        let mut vcf = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=ctg,length=200>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        );
+        for p0 in [40usize, 98, 150] {
+            vcf.push_str(&format!(
+                "ctg\t{}\t.\t{}\t{}\t.\tPASS\t.\n",
+                p0 + 1,
+                ref_seq[p0] as char,
+                alt_of(ref_seq[p0]) as char
+            ));
+        }
+        if include_del_in_vcf {
+            // 0-based anchor 100 ('G'), deleted 101..107 ("TTTATT") -> 1-based pos 101 GTTTATT>G.
+            vcf.push_str(&format!(
+                "ctg\t101\t.\t{}\t{}\t.\tPASS\t.\n",
+                std::str::from_utf8(&ref_seq[100..107]).unwrap(),
+                ref_seq[100] as char
+            ));
+        }
+        std::fs::write(&vcf_path, vcf).unwrap();
+
+        let mut header = Header::new();
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "ctg").push_tag(b"LN", 200);
+        header.push_record(&sq);
+        let bam_path = dir.join("reads.bam");
+        {
+            let mut writer = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+            let write_read = |w: &mut Writer, name: &str, seq: &[u8], cigar: CigarString| {
+                let mut rec = Record::new();
+                rec.set(name.as_bytes(), Some(&cigar), seq, &vec![30u8; seq.len()]);
+                rec.set_tid(0);
+                rec.set_pos(0);
+                rec.set_mapq(60);
+                w.write(&rec).unwrap();
+            };
+            let mut expected_h1 = ref_seq.clone();
+            expected_h1[40] = alt_of(ref_seq[40]);
+            expected_h1[98] = alt_of(ref_seq[98]);
+            expected_h1[150] = alt_of(ref_seq[150]);
+            expected_h1.drain(101..107);
+            assert_eq!(expected_h1.len(), 194);
+
+            // 80 H1 reads: 68 clean 6-nt del at 101..107, 6 shifted left (100..106), 6 shifted right (102..108).
+            for idx in 0..80usize {
+                let (del_s, cigar) = if idx < 68 {
+                    (101usize, CigarString(vec![Cigar::Match(101), Cigar::Del(6), Cigar::Match(93)]))
+                } else if idx < 74 {
+                    (100usize, CigarString(vec![Cigar::Match(100), Cigar::Del(6), Cigar::Match(94)]))
+                } else {
+                    (102usize, CigarString(vec![Cigar::Match(102), Cigar::Del(6), Cigar::Match(92)]))
+                };
+                let mut s = ref_seq.clone();
+                s[40] = alt_of(ref_seq[40]);
+                s[98] = alt_of(ref_seq[98]);
+                s[150] = alt_of(ref_seq[150]);
+                s.drain(del_s..del_s + 6);
+                write_read(&mut writer, &format!("h1_{idx}"), &s, cigar);
+            }
+            // 20 H2 (reference) reads.
+            for idx in 0..20usize {
+                write_read(
+                    &mut writer,
+                    &format!("h2_{idx}"),
+                    &ref_seq,
+                    CigarString(vec![Cigar::Match(200)]),
+                );
+            }
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+        (dir, ref_path, bam_path, vcf_path, ref_seq)
+    }
+
+    fn read_fasta_records(path: &Path) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            if let Some(hdr) = line.strip_prefix('>') {
+                out.push((hdr.to_owned(), String::new()));
+            } else if let Some((_, seq)) = out.last_mut() {
+                seq.push_str(line.trim());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn long_read_consensus_preserves_exact_6bp_deletion_with_shifted_reads_and_flanking_snv() {
+        let (dir, ref_path, bam_path, vcf_path, ref_seq) =
+            make_6bp_del_long_read_fixture("called", true);
+        let out_tsv = dir.join("hap.tsv");
+        let out_fa = dir.join("cons.fa");
+        let mut c = cfg();
+        c.reads.long_reads = true;
+        c.reads.max_span = 2000;
+        c.fasta = Some(out_fa.clone());
+        c.fasta_mode = FastaMode::Consensus;
+        let summary = run(&ref_path, &bam_path, &vcf_path, &out_tsv, &c).unwrap();
+        assert_eq!(summary.haplotypes, 2);
+
+        let mut expected_h1 = ref_seq.clone();
+        expected_h1[40] = alt_of(ref_seq[40]);
+        expected_h1[98] = alt_of(ref_seq[98]);
+        expected_h1[150] = alt_of(ref_seq[150]);
+        expected_h1.drain(101..107);
+
+        let fastas = read_fasta_records(&out_fa);
+        assert_eq!(fastas.len(), 2);
+        let (hdr1, seq1) = &fastas[0];
+        assert_eq!(seq1.len(), 194, "expected exact 6-nt del (hdr: {hdr1})");
+        assert_eq!(seq1.as_bytes(), expected_h1.as_slice(), "hdr: {hdr1}");
+        assert!(hdr1.contains("n_ambig=0"), "{hdr1}");
+        assert_eq!(fastas[1].1.as_bytes(), ref_seq.as_slice());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_read_consensus_applies_uncalled_6bp_deletion_without_widening() {
+        let (dir, ref_path, bam_path, vcf_path, ref_seq) =
+            make_6bp_del_long_read_fixture("uncalled", false);
+        let out_tsv = dir.join("hap.tsv");
+        let out_fa = dir.join("cons.fa");
+        let mut c = cfg();
+        c.reads.long_reads = true;
+        c.reads.max_span = 2000;
+        c.fasta = Some(out_fa.clone());
+        c.fasta_mode = FastaMode::Consensus;
+        let summary = run(&ref_path, &bam_path, &vcf_path, &out_tsv, &c).unwrap();
+        assert_eq!(summary.haplotypes, 2);
+
+        let mut expected_h1 = ref_seq.clone();
+        expected_h1[40] = alt_of(ref_seq[40]);
+        expected_h1[98] = alt_of(ref_seq[98]);
+        expected_h1[150] = alt_of(ref_seq[150]);
+        expected_h1.drain(101..107);
+
+        let fastas = read_fasta_records(&out_fa);
+        assert_eq!(fastas.len(), 2);
+        let (hdr1, seq1) = &fastas[0];
+        assert_eq!(seq1.len(), 194, "expected exact 6-nt uncalled del (hdr: {hdr1})");
+        assert_eq!(seq1.as_bytes(), expected_h1.as_slice(), "hdr: {hdr1}");
+        assert!(hdr1.contains("n_ambig=0"), "{hdr1}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_read_consensus_does_not_double_delete_non_repeat_shifted_gap() {
+        let ref_seq = b"ACGTACGTCTAGCTAGGACTCCTAGCTAGCTGACTGATCGTAGCTGATCGTA";
+        let mut pileup = HapPileup::default();
+        pileup.cover(0, ref_seq.len());
+        for (p, c) in pileup.counts.iter_mut().enumerate() {
+            c.depth = 100;
+            c.bases[base_slot(ref_seq[p]).unwrap()] = 100;
+        }
+        // All 100 reads place the 6-nt deletion shifted to [22, 28) instead of called [20, 26).
+        for p in 22..28 {
+            pileup.counts[p].bases = [0; 4];
+            pileup.counts[p].del = 100;
+        }
+        for _ in 0..100 {
+            pileup.add_deletion(22, 28);
+        }
+        let sites = vec![Site {
+            contig: "c".into(),
+            pos0: 19,
+            reference: ref_seq[19..26].to_vec(),
+            alt: vec![ref_seq[19]],
+            kind: haplotype::Kind::Del,
+            event: (20, ref_seq[20..26].to_vec()),
+            siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
+        }];
+        let cons = build_consensus_sequence(ref_seq, &sites, &[1], &pileup, 5, 0.8);
+        assert_eq!(cons.seq.len(), ref_seq.len() - 6);
+        assert_eq!(cons.n_ambig, 0);
+        let mut expected = ref_seq[..20].to_vec();
+        expected.extend_from_slice(&ref_seq[26..]);
+        assert_eq!(cons.seq, expected);
     }
 }

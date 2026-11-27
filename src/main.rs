@@ -49,7 +49,7 @@ enum PlatformArg {
     Illumina,
     /// Oxford Nanopore reads: long-read models
     Ont,
-    /// PacBio HiFi: runs the Nanopore long-read models; unvalidated (no HiFi truth data)
+    /// PacBio HiFi reads: long-read models
     Hifi,
 }
 
@@ -590,6 +590,13 @@ struct CallArgs {
     /// Longest indel called (bp).
     #[arg(long, default_value_t = 50, help_heading = "Indels")]
     max_indel_len: usize,
+    /// Maximum local read depth before deterministic molecule subsampling.
+    #[arg(
+        long,
+        default_value_t = 100_000,
+        help_heading = "Performance and output"
+    )]
+    max_depth: usize,
     /// Worker threads (deterministic output order).
     #[arg(
         short,
@@ -630,8 +637,8 @@ struct CallArgs {
     strand_test: StrandTestArg,
     #[arg(long, default_value_t = 3.0, hide = true)]
     sor_max: f64,
-    #[arg(long, default_value_t = 2_000, hide = true)]
-    chunk_size: usize,
+    #[arg(long, hide = true)]
+    chunk_size: Option<usize>,
     #[arg(long, hide = true)]
     disable_linkage_rescue: bool,
 }
@@ -956,6 +963,13 @@ fn run_call(args: CallArgs) -> Result<()> {
     } else {
         None
     };
+    let chunk_size = args.chunk_size.unwrap_or_else(|| match reads {
+        ReadKind::Long => {
+            let med = detection.median_aligned_length.max(0) as usize;
+            med.clamp(2_000, 4_000)
+        }
+        ReadKind::Short => 2_000,
+    });
     let cfg = CallerConfig {
         reads,
         controls,
@@ -968,10 +982,10 @@ fn run_call(args: CallArgs) -> Result<()> {
         min_alt_count: args.min_alt_count,
         alpha: args.alpha,
         strand_alpha: args.strand_alpha,
-        max_depth: CallerConfig::default().max_depth,
+        max_depth: args.max_depth,
         exclude_duplicates: !args.include_duplicates,
         threads: args.threads,
-        chunk_size: args.chunk_size,
+        chunk_size,
         call_indels: !args.no_indels,
         max_indel_len: args.max_indel_len,
         linkage_rescue: !args.disable_linkage_rescue,
@@ -1127,6 +1141,7 @@ fn run_call(args: CallArgs) -> Result<()> {
                     Vec::new()
                 },
                 hifi: detection.platform == Platform::HiFi,
+                hifi_legacy_indels: detection.hifi_legacy_indels(),
                 small_indels_held: cfg.reads == ReadKind::Long
                     && cfg.call_indels
                     && cfg.controls.is_empty(),

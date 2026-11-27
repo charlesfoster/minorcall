@@ -73,22 +73,6 @@ pub(crate) fn murmur3_x64_128(data: &[u8]) -> u128 {
     (h1 as u128) | ((h2 as u128) << 64)
 }
 
-/// Identity of one alignment record: name, position, flags, contig and CIGAR,
-/// the fields that determine its alignment-quality estimate.
-pub(crate) fn read_key(scratch: &mut Vec<u8>, record: &Record) -> u128 {
-    scratch.clear();
-    let name = record.qname();
-    scratch.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    scratch.extend_from_slice(name);
-    scratch.extend_from_slice(&record.pos().to_le_bytes());
-    scratch.extend_from_slice(&record.flags().to_le_bytes());
-    scratch.extend_from_slice(&record.tid().to_le_bytes());
-    for op in record.raw_cigar() {
-        scratch.extend_from_slice(&op.to_le_bytes());
-    }
-    murmur3_x64_128(scratch)
-}
-
 /// Identity of the sequenced molecule a record belongs to: its name, read
 /// group, and, for unpaired reads, its start. Mates of one pair share it.
 /// Identity of a molecule by read name alone: the two mates of a pair share it.

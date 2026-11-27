@@ -1,16 +1,18 @@
 //! One worker task: the pileup over a chunk of the reference.
 
-use crate::config::CallerConfig;
+use crate::config::{CallerConfig, ReadKind};
 use crate::control::{self, Finding};
+use crate::depth_cap::DepthCap;
 use crate::error_model::ErrorModel;
 use crate::indel_caller::call_indels;
 use crate::indel_candidate::finish_indels;
 use crate::indel_model::IndelModel;
+use crate::pileup::ColumnPileup;
 use crate::reference::{is_acgt, Intervals};
 use crate::snv_caller::{RecordLine, SnvCaller};
 use crate::summary::CallSummary;
 use anyhow::{bail, Context, Result};
-use rust_htslib::{bam, bam::Read};
+use rust_htslib::bam;
 use std::ffi::CString;
 use std::io::Write;
 
@@ -34,6 +36,8 @@ pub(crate) struct ChunkContext<'a> {
     /// The sample's indel alleles and error model, and the number of indel tests.
     pub(crate) indel_model: &'a IndelModel,
     pub(crate) indel_tests: u64,
+    /// Deterministic depth cap applied during calling and indel candidate discovery.
+    pub(crate) depth_cap: &'a DepthCap,
 }
 
 pub(crate) fn process_chunk(
@@ -50,28 +54,23 @@ pub(crate) fn process_chunk(
     } = *ctx;
     let Chunk { id, seq, tid, .. } = chunk;
     let reference_c = CString::new(seq).context("NUL byte in reference")?;
-    bam.fetch((tid, chunk.start as i64, chunk.end as i64))
-        .with_context(|| format!("fetching {id}:{}-{}", chunk.start, chunk.end))?;
-    let mut pileups = bam.pileup();
-    pileups.set_max_depth(cfg.max_depth as u32);
+    let mut pileups = ColumnPileup::new(
+        bam,
+        tid,
+        chunk.start,
+        chunk.end,
+        false,
+        cfg.reads == ReadKind::Long,
+        cfg.min_mapq,
+        cfg.exclude_duplicates,
+        ctx.depth_cap,
+    )?;
     let mut snv = SnvCaller::default();
     let mut summary = CallSummary::default();
     let mut records: Vec<RecordLine> = Vec::new();
-    for pileup in pileups {
-        let pileup = pileup.with_context(|| format!("reading pileup for {id}"))?;
-        let pos = pileup.pos() as u64;
-        if pos < chunk.start || pos >= chunk.end {
-            continue;
-        }
+    while let Some(pos) = pileups.next_column()? {
         if pos as usize >= seq.len() {
             bail!("BAM pileup outside FASTA contig {id}");
-        }
-        if pileup.depth() as usize >= cfg.max_depth {
-            bail!(
-                "pileup at {id}:{} reached the depth limit of {}; refusing to count a possibly truncated pileup. Subsample the BAM (for example with samtools view -s) and rerun",
-                pos + 1,
-                cfg.max_depth
-            );
         }
         snv.expire(pos);
         let ref_base = seq[pos as usize];
@@ -79,7 +78,7 @@ pub(crate) fn process_chunk(
             continue;
         }
         snv.call_site(
-            &pileup,
+            &pileups,
             ctx,
             &reference_c,
             snv_model,

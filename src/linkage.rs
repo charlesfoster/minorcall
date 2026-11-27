@@ -8,11 +8,11 @@ use crate::indel::{cigar_events_at, left_aligned, Event};
 use crate::indel_caller::{Shows, INDEL_WIDENING_MAX_AF};
 use crate::indel_candidate::IndelCandidate;
 use crate::indel_model::IndelModel;
+use crate::pileup::ColumnPileup;
 use crate::read_identity::{molecule_key, KeyMap};
 use crate::reference::Intervals;
 use crate::stats;
 use anyhow::Result;
-use rust_htslib::bam::pileup::Pileup;
 use rust_htslib::bam::record::Cigar;
 use rust_htslib::{bam, bam::Read};
 use std::collections::HashMap;
@@ -313,7 +313,7 @@ impl WindowMolecule {
 /// most a fifth as often: two artefacts that merely share damaged reads, or a strand, do not
 /// travel together that closely.
 pub(crate) fn snv_linkage(
-    pileup: &Pileup,
+    pileup: &ColumnPileup,
     ctx: &ChunkContext,
     pos: u64,
     alt: u8,
@@ -327,18 +327,18 @@ pub(crate) fn snv_linkage(
     let long_reads = cfg.reads == ReadKind::Long;
     let mut molecules: KeyMap<WindowMolecule> = KeyMap::default();
     let mut scratch = Vec::new();
-    for aln in pileup.alignments() {
-        let Some(qpos) = aln.qpos() else {
+    for aln in pileup.entries() {
+        let Some(qpos) = aln.qpos else {
             continue;
         };
-        let rec = aln.record();
-        if bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates)
-            || primer.is_some_and(|p| bam_io::from_primer(&rec, p))
+        let rec = aln.record;
+        if bam_io::is_unusable(rec, cfg.min_mapq, cfg.exclude_duplicates)
+            || primer.is_some_and(|p| bam_io::from_primer(rec, p))
         {
             continue;
         }
         let junction = if long_reads {
-            bam_io::junction_bounds(&rec)
+            bam_io::junction_bounds(rec)
         } else {
             (0, rec.seq_len())
         };
@@ -353,11 +353,11 @@ pub(crate) fn snv_linkage(
         let span = if contig_primers.is_empty() {
             (0, 0)
         } else {
-            bam_io::aligned_span(&rec)
+            bam_io::aligned_span(rec)
         };
         let shows = read_seq[qpos].to_ascii_uppercase() == alt;
         let m = molecules
-            .entry(molecule_key(&mut scratch, &rec))
+            .entry(molecule_key(&mut scratch, rec))
             .or_default();
         m.alternate = match m.alternate {
             Some(x) if x != shows => None,

@@ -15,7 +15,8 @@
 use crate::bam_io;
 use crate::chunk::Chunk;
 use crate::config::{CallerConfig, ReadKind};
-use crate::error_model::{estimate_dispersion_censored, fold_of, Censoring, FOLDS};
+use crate::depth_cap::DepthCap;
+use crate::error_model::{block_size, estimate_dispersion_censored, fold_of, Censoring, FOLDS};
 use crate::indel::{cigar_events_at, haplotype, left_aligned, Event};
 use crate::reference::{base_index, is_acgt, Intervals};
 use crate::run_length::{self, Run, RunEvidence, RunLengthModel};
@@ -76,13 +77,14 @@ const SITE_COUNT_EXACT: u32 = 40;
 /// Fewer fitted sites than this in a class borrow another class's variation.
 const MIN_DISPERSION_SITES: u64 = 100;
 /// Upper limit of the fitted gamma variance for events within homopolymer
-/// runs. Real indel errors are strongly clustered (unbounded fits reach 16),
-/// but on simulated reads with known truth an unbounded fit costs a fifth of
-/// the true 1-2% indels in runs (docs/validation.md). The other classes
-/// (new-base insertions and longer events outside runs) keep the fitted value:
-/// their errors are rare on average and concentrated at few sites, which is
-/// what a large variance says, and a real allele of those classes stands far
-/// above its class's rate at any fraction worth calling.
+/// runs (`HRUN >= 2`). Real indel errors are strongly clustered (unbounded fits
+/// reach 16), but on simulated reads with known truth an unbounded fit costs a
+/// fifth of the true 1-2% indels in runs (docs/validation.md). The other classes
+/// (single-base sites with `HRUN=1`, new-base insertions, and longer events
+/// outside runs) keep the fitted value: their errors are rare on average and
+/// concentrated at few sites, which is what a large variance says, and a real
+/// allele of those classes stands far above its class's rate at any fraction
+/// worth calling.
 const RUN_DISPERSION_MAX: f64 = 1.0;
 /// Assumed share of sites carrying a real indel the exclusion rule missed.
 const CONTAMINATION: f64 = 3e-3;
@@ -341,6 +343,7 @@ pub(crate) struct IndelModel {
     pub(crate) small_candidates: u64,
     /// Stretches inside covered sequence where the depth collapses.
     pub(crate) dropouts: Vec<crate::coverage::Dropout>,
+    block_bp: u64,
 }
 
 impl IndelModel {
@@ -382,7 +385,8 @@ impl IndelModel {
 
     /// Probability that a molecule without the allele shows an event of its class at its site.
     pub(crate) fn rate(&self, tid: u32, candidate: &Candidate) -> f64 {
-        self.upper[fold_of(tid, candidate.event.start as u64)][candidate.kind][candidate.cell]
+        self.upper[fold_of(tid, candidate.event.start as u64, self.block_bp)][candidate.kind]
+            [candidate.cell]
     }
 
     /// Gamma variance of that rate from site to site.
@@ -427,6 +431,7 @@ fn scan_chunk(
     chunk: &Chunk,
     primers: &Intervals,
     cfg: &CallerConfig,
+    depth_cap: &DepthCap,
 ) -> Result<Scan> {
     let (start, end) = (chunk.start as usize, chunk.end as usize);
     let mut steps = vec![0i32; end - start + 1];
@@ -446,13 +451,16 @@ fn scan_chunk(
         scan.runs = run_length::chunk_runs(chunk.seq, start, end);
     }
     let mut query_at = Vec::new();
+    let mut cap_scratch = Vec::new();
     reader
         .fetch((chunk.tid, chunk.start as i64, chunk.end as i64))
         .with_context(|| format!("fetching {}:{}-{}", chunk.id, chunk.start, chunk.end))?;
     let mut record = bam::Record::new();
     while let Some(result) = reader.read(&mut record) {
         result?;
-        if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates) {
+        if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates)
+            || !depth_cap.keep_record(&record, &mut cap_scratch)
+        {
             continue;
         }
         let span = if contig_primers.is_empty() {
@@ -604,6 +612,7 @@ fn scan_all(
     chunks: &[Chunk],
     primers: &Intervals,
     cfg: &CallerConfig,
+    depth_cap: &DepthCap,
 ) -> Result<Vec<Scan>> {
     let next = AtomicUsize::new(0);
     let work = || -> Result<Vec<(usize, Scan)>> {
@@ -615,7 +624,7 @@ fn scan_all(
             let Some(chunk) = chunks.get(i) else {
                 return Ok(mine);
             };
-            mine.push((i, scan_chunk(&mut reader, chunk, primers, cfg)?));
+            mine.push((i, scan_chunk(&mut reader, chunk, primers, cfg, depth_cap)?));
         }
     };
     let workers = cfg.threads.clamp(1, chunks.len().max(1));
@@ -768,7 +777,7 @@ fn nearer_dominant(seq: &[u8], c: &Candidate, dom: &Candidate) -> bool {
     edit_distance(&with_c, &with_dom) < edit_distance(&with_c, &reference)
 }
 
-fn edit_distance(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn edit_distance(a: &[u8], b: &[u8]) -> usize {
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, x) in a.iter().enumerate() {
         let mut diagonal = row[0];
@@ -818,8 +827,9 @@ pub(crate) fn train(
     targets: Option<&Intervals>,
     primers: &Intervals,
     cfg: &CallerConfig,
+    depth_cap: &DepthCap,
 ) -> Result<IndelModel> {
-    let scans = scan_all(bam_path, chunks, primers, cfg)?;
+    let scans = scan_all(bam_path, chunks, primers, cfg, depth_cap)?;
     let contigs = chunks.iter().map(|c| c.tid as usize + 1).max().unwrap_or(0);
     let mut depth: Vec<Vec<u32>> = vec![Vec::new(); contigs];
     let mut span_depth: Vec<Vec<u32>> = vec![Vec::new(); contigs];
@@ -882,8 +892,10 @@ pub(crate) fn train(
     let long_reads = cfg.reads == ReadKind::Long;
     let mut candidates: Vec<Vec<Candidate>> = Vec::with_capacity(contigs);
     let mut beside: Vec<Vec<(u32, u32)>> = Vec::with_capacity(contigs);
+    let total_bp: u64 = chunks.iter().map(|c| c.end - c.start).sum();
+    let block_bp = block_size(total_bp);
     let run_model =
-        long_reads.then(|| RunLengthModel::fit(std::mem::take(&mut runs), cfg.min_depth));
+        long_reads.then(|| RunLengthModel::fit(std::mem::take(&mut runs), cfg.min_depth, block_bp));
     for tid in 0..contigs {
         let (seq, depth) = (sequences[tid], &depth[tid]);
         let mut at_site: HashMap<usize, Vec<(usize, usize, u32)>> = HashMap::new();
@@ -977,7 +989,7 @@ pub(crate) fn train(
                 continue;
             }
             summary.training_sites += 1;
-            let fold = fold_of(tid as u32, p as u64);
+            let fold = fold_of(tid as u32, p as u64, block_bp);
             let ln_depth = (f64::from(n).ln() * 10.0).round() as i16;
             site_cells(seq, p, cfg.max_indel_len, |kind, cell| {
                 let k = seen
@@ -1029,7 +1041,7 @@ pub(crate) fn train(
                         contamination: CONTAMINATION,
                     },
                 )
-                .min(if matches!(class, 4 | 6) {
+                .min(if matches!(class, 0 | 4 | 6) {
                     f64::INFINITY
                 } else {
                     RUN_DISPERSION_MAX
@@ -1063,6 +1075,7 @@ pub(crate) fn train(
         tested_bases,
         small_candidates,
         dropouts,
+        block_bp,
     })
 }
 
@@ -1282,7 +1295,7 @@ mod tests {
             start: 0,
             end: ref_seq.len() as u64,
         }];
-        let model = train(&bam_path, &chunks, None, &primers, &cfg).unwrap();
+        let model = train(&bam_path, &chunks, None, &primers, &cfg, &DepthCap::default()).unwrap();
         let cands = model.candidates(0);
         assert!(
             cands.iter().all(|c| c.event.start != 116),

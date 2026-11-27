@@ -18,6 +18,7 @@ mod config;
 pub mod consensus;
 mod control;
 pub mod coverage;
+mod depth_cap;
 mod error_model;
 pub mod haplotype;
 mod header;
@@ -27,6 +28,7 @@ mod indel_candidate;
 mod indel_model;
 mod linkage;
 pub mod noise_floor;
+mod pileup;
 pub mod preflight;
 pub mod profile;
 mod read_identity;
@@ -48,10 +50,11 @@ pub use config::{CallerConfig, OutputFormat, ProgressEvent, ReadKind, Stage};
 pub use error_model::{ContextSummary, FactorSummary};
 pub use indel_model::{IndelModelSummary, FAMILIES_PER_SITE as INDEL_TESTS_PER_SITE};
 pub use snv_model::{SnvCalibrationSummary, SnvErrorModel};
-pub use summary::CallSummary;
+pub use summary::{CallSummary, DepthCapSummary};
 
 use anyhow::{anyhow, bail, Context, Result};
 use chunk::{process_chunk, Chunk, ChunkContext};
+use depth_cap::{DepthCap, DepthProfile, DEPTH_BIN, TRAIN_MAX_DEPTH};
 use error_model::ErrorModel;
 use header::write_header;
 use indel_model::IndelModel;
@@ -74,6 +77,7 @@ struct Run<'a> {
     ntests: u64,
     snv_model: &'a ErrorModel,
     indel_model: &'a IndelModel,
+    depth_cap: &'a DepthCap,
 }
 
 fn validate_config(sample: &str, cfg: &CallerConfig) -> Result<()> {
@@ -185,26 +189,112 @@ fn open_output(
 }
 
 /// One task per `chunk_size` reference positions of every contig the BAM has.
+/// On multi-threaded ultra-deep short-read BAMs whose total covered span fits in fewer than
+/// `cfg.threads` default chunks, covered regions on deep contigs are split into sub-chunks so
+/// workers parallelize across threads while keeping `[0, seq.len())` contiguous.
 fn plan_chunks<'a>(
     order: &'a [String],
     reference: &'a Reference,
     header: &bam::HeaderView,
     cfg: &CallerConfig,
+    profile: &DepthProfile,
 ) -> Vec<Chunk<'a>> {
-    let mut chunks = Vec::new();
+    let mut covered_bp = 0usize;
+    let mut has_ultra_deep = false;
+    let mut contig_spans: Vec<(usize, usize, bool)> = Vec::with_capacity(order.len());
     for id in order {
+        let len = reference[id].len();
+        let Some(tid) = header.tid(id.as_bytes()) else {
+            contig_spans.push((0, 0, false));
+            continue;
+        };
+        if let Some(bins) = profile.covered_bins(tid) {
+            let mut first = None;
+            let mut last = 0usize;
+            let mut nonzero = 0usize;
+            let mut peak = 0u32;
+            for (bi, &d) in bins.iter().enumerate() {
+                if d > 0 {
+                    first.get_or_insert(bi);
+                    last = bi;
+                    nonzero += 1;
+                    peak = peak.max(d);
+                }
+            }
+            if let Some(f) = first {
+                let s = (f * DEPTH_BIN).min(len);
+                let e = ((last + 1) * DEPTH_BIN).min(len);
+                covered_bp += nonzero * DEPTH_BIN;
+                let deep = peak as usize > TRAIN_MAX_DEPTH;
+                has_ultra_deep |= deep;
+                contig_spans.push((s, e, deep));
+            } else {
+                contig_spans.push((0, 0, false));
+            }
+        } else {
+            contig_spans.push((0, 0, false));
+        }
+    }
+    let split_short_amplicon = cfg.reads == ReadKind::Short
+        && cfg.threads > 1
+        && has_ultra_deep
+        && covered_bp.div_ceil(cfg.chunk_size) < cfg.threads;
+
+    let mut chunks = Vec::new();
+    for (ci, id) in order.iter().enumerate() {
         let Some(tid) = header.tid(id.as_bytes()) else {
             continue;
         };
         let seq = &reference[id];
-        for start in (0..seq.len()).step_by(cfg.chunk_size) {
+        let (cov_start, cov_end, deep) = contig_spans[ci];
+        let cov_len = cov_end.saturating_sub(cov_start);
+        let n_sub = if split_short_amplicon && deep && cov_len >= 250 {
+            cfg.threads.min((cov_len / 250).max(1))
+        } else {
+            1
+        };
+        if n_sub <= 1 {
+            for start in (0..seq.len()).step_by(cfg.chunk_size) {
+                chunks.push(Chunk {
+                    id,
+                    seq,
+                    tid,
+                    start: start as u64,
+                    end: start.saturating_add(cfg.chunk_size).min(seq.len()) as u64,
+                });
+            }
+            continue;
+        }
+        let push_range = |chunks: &mut Vec<Chunk<'a>>, lo: usize, hi: usize| {
+            for start in (lo..hi).step_by(cfg.chunk_size) {
+                chunks.push(Chunk {
+                    id,
+                    seq,
+                    tid,
+                    start: start as u64,
+                    end: start.saturating_add(cfg.chunk_size).min(hi) as u64,
+                });
+            }
+        };
+        if cov_start > 0 {
+            push_range(&mut chunks, 0, cov_start);
+        }
+        let base = cov_len / n_sub;
+        let rem = cov_len % n_sub;
+        let mut s = cov_start;
+        for i in 0..n_sub {
+            let e = s + base + usize::from(i < rem);
             chunks.push(Chunk {
                 id,
                 seq,
                 tid,
-                start: start as u64,
-                end: start.saturating_add(cfg.chunk_size).min(seq.len()) as u64,
+                start: s as u64,
+                end: e as u64,
             });
+            s = e;
+        }
+        if cov_end < seq.len() {
+            push_range(&mut chunks, cov_end, seq.len());
         }
     }
     chunks
@@ -260,6 +350,7 @@ fn run_workers(
                         ntests: run.ntests,
                         indel_model: run.indel_model,
                         indel_tests: run.ntests / 3 * indel_model::FAMILIES_PER_SITE,
+                        depth_cap: run.depth_cap,
                     };
                     let result = process_chunk(&mut reader, &mut controls, &ctx, run.snv_model);
                     let failed = result.is_err();
@@ -360,12 +451,22 @@ pub fn call_to_vcf_with_progress(
     }
     let stdout = output_path == Path::new("-");
     let (mut out, temporary_bcf) = open_output(output_path, cfg)?;
-    let chunks = plan_chunks(&order, &reference, &header, cfg);
+    let depth_profile = DepthProfile::build(bam_path, &order, &reference, &header, cfg)?;
+    let train_cap = depth_profile.cap(TRAIN_MAX_DEPTH.min(cfg.max_depth));
+    let call_cap = depth_profile.cap(cfg.max_depth);
+    if call_cap.capped_bins > 0 {
+        summary.depth_capping = Some(DepthCapSummary {
+            cap: call_cap.target_depth,
+            peak_raw_depth: call_cap.peak_raw_depth,
+            capped_bins: call_cap.capped_bins,
+        });
+    }
+    let chunks = plan_chunks(&order, &reference, &header, cfg, &depth_profile);
     if let Some(report) = progress {
         report(ProgressEvent::stage(Stage::CalibratingBaseQualities));
     }
     let (snv_model, calibration, context) =
-        error_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg)?;
+        error_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg, &train_cap)?;
     summary.snv_calibration = Some(calibration);
     summary.snv_context_model = Some(context);
     // The indels the alignments show are needed even when none is called: they
@@ -373,7 +474,8 @@ pub fn call_to_vcf_with_progress(
     if let Some(report) = progress {
         report(ProgressEvent::stage(Stage::LearningIndelErrors));
     }
-    let indel_model = indel_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg)?;
+    let indel_model =
+        indel_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg, &call_cap)?;
     // Only the bases deep enough to be called are tested, so only they are corrected for: a panel
     // that covers a tenth of the genome has a tenth of the tests.
     summary.tested_reference_bases = indel_model.tested_bases.clamp(1, callable);
@@ -382,7 +484,15 @@ pub fn call_to_vcf_with_progress(
         .tested_reference_bases
         .checked_mul(3)
         .ok_or_else(|| anyhow!("too many tests"))?;
-    write_header(&mut out, &order, &reference, ntests, sample, cfg)?;
+    write_header(
+        &mut out,
+        &order,
+        &reference,
+        ntests,
+        sample,
+        cfg,
+        summary.depth_capping,
+    )?;
     if cfg.call_indels {
         summary.indel_model = Some(indel_model.summary.clone());
     }
@@ -395,6 +505,7 @@ pub fn call_to_vcf_with_progress(
         ntests,
         snv_model: &snv_model,
         indel_model: &indel_model,
+        depth_cap: &call_cap,
     };
     let processing = run_workers(&run, &mut out, &mut summary, progress);
     if let Err(error) = processing {

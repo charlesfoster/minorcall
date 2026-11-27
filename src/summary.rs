@@ -4,12 +4,22 @@ use crate::{indel_model, noise_floor, snv_model, ContextSummary};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+/// Deterministic local depth capping applied during calling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DepthCapSummary {
+    pub cap: usize,
+    pub peak_raw_depth: u64,
+    pub capped_bins: u64,
+}
+
 /// Run-level counters. Candidate and filter evidence is also retained in VCF INFO.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct CallSummary {
     pub callable_reference_bases: u64,
     /// Callable bases with at least `--min-depth` reads; the family the tests are corrected over.
     pub tested_reference_bases: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth_capping: Option<DepthCapSummary>,
     pub visited_sites: u64,
     /// Sites by usable molecule depth, for the sensitivity estimate (not written to the audit).
     #[serde(skip)]

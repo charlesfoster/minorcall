@@ -15,6 +15,7 @@
 use crate::artifact::{self, ReadEvidence};
 use crate::bam_io;
 use crate::chunk::ChunkContext;
+use crate::depth_cap::DepthCap;
 use crate::error_model;
 use crate::indel::{self, cigar_events, cigar_events_at, haplotype, left_aligned, mapping_error, Event};
 use crate::indel_candidate::IndelCandidate;
@@ -22,7 +23,6 @@ use crate::indel_model::{Candidate, IndelModel, SPAN_FLANK};
 use crate::read_identity::{molecule_key, KeyMap};
 use crate::reference::{base_index, is_acgt};
 use crate::site_test::{self, artifact_info, candidate_test, lperr_from_ln, statistical_filters};
-use crate::stats;
 use crate::summary::CallSummary;
 use anyhow::{Context, Result};
 use rust_htslib::bam::{self, Read, Record};
@@ -68,16 +68,6 @@ const MAX_NEIGHBOURS: usize = 4;
 /// to pass, which cost a third of the true indels at 10% or more in the HCMV
 /// strain mixtures (docs/validation.md).
 pub(crate) const INDEL_WIDENING_MAX_AF: f64 = 0.10;
-/// Long reads: an allele is filtered `STRAND_BIAS` when its forward and reverse split departs from
-/// the strand ratio of all molecules at the site with a two-sided binomial p below
-/// [`LONG_STRAND_ALPHA`]; from this many molecules on, the split must also be large, one strand
-/// holding under [`LONG_STRAND_MIN_SHARE`] of the molecules the site's ratio predicts (at high
-/// counts the test alone flags small departures that real alleles show). A systematic pore error
-/// usually lies on one strand; the Fisher test at `--strand-alpha` with the strand odds ratio
-/// cannot see that at such counts, and let a 9:30 split at 8% pass (Delta 24242).
-pub(crate) const LONG_STRAND_MAX_COUNT: usize = 30;
-pub(crate) const LONG_STRAND_ALPHA: f64 = 0.05;
-pub(crate) const LONG_STRAND_MIN_SHARE: f64 = 0.5;
 /// Long reads: filter an indel `MESSY_LOCUS` when at least this fraction of covering
 /// molecules carry neither the reference nor this allele while more than twice as many
 /// carry other alleles/haplotypes as carry this allele (preserving variants at >= 1/3 AF).
@@ -850,18 +840,13 @@ fn judge(
     let lperr = lperr_from_ln(ln_p, p);
     let corrected = (p * ctx.indel_tests as f64).min(1.0);
     let mut filters = statistical_filters(cfg, depth, count, method, corrected, strand_p, sor);
-    // Long reads: molecules that lean to one strand more than the site's reads do are a
-    // systematic error of the pore (see LONG_STRAND_MAX_COUNT).
-    if cfg.reads == crate::config::ReadKind::Long && !filters.contains(&"STRAND_BIAS") {
-        let site_forward = (forward + other_forward) as f64 / depth as f64;
-        let expected = count as f64 * site_forward;
-        let large = (forward as f64) < LONG_STRAND_MIN_SHARE * expected
-            || (reverse as f64) < LONG_STRAND_MIN_SHARE * (count as f64 - expected);
-        if (count < LONG_STRAND_MAX_COUNT || large)
-            && stats::binomial_two_sided(forward, count, site_forward) < LONG_STRAND_ALPHA
-        {
-            filters.push("STRAND_BIAS");
-        }
+    // Long reads: molecules that lean heavily to one strand relative to the site's reads are a
+    // systematic error of the pore.
+    if cfg.reads == crate::config::ReadKind::Long
+        && !filters.contains(&"STRAND_BIAS")
+        && site_test::long_strand_bias(count, forward, depth, forward + other_forward, sor)
+    {
+        filters.push("STRAND_BIAS");
     }
     let other_depth = depth - ref_depth - count;
     if is_messy_locus(cfg.reads, depth, count, other_depth) {
@@ -952,6 +937,7 @@ fn reference_end(record: &Record) -> i64 {
 fn gather(
     bam: &mut bam::IndexedReader,
     ctx: &ChunkContext,
+    cap: Option<&DepthCap>,
     loci: &mut [Locus],
     mut done: impl FnMut(usize, &mut Locus) -> Result<()>,
 ) -> Result<()> {
@@ -969,6 +955,7 @@ fn gather(
     let (mut next, mut active): (usize, Vec<usize>) = (0, Vec::new());
     let mut record = Record::new();
     let mut scratch = Vec::new();
+    let mut cap_scratch = Vec::new();
     let long_reads = cfg.reads == crate::config::ReadKind::Long;
     while let Some(result) = bam.read(&mut record) {
         result?;
@@ -982,7 +969,9 @@ fn gather(
                 k += 1;
             }
         }
-        if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates) {
+        if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates)
+            || cap.is_some_and(|c| !c.keep_record(&record, &mut cap_scratch))
+        {
             continue;
         }
         let end = reference_end(&record);
@@ -1081,6 +1070,7 @@ fn apply_combinations<'a>(
 fn observe_combinations<'a>(
     bam: &mut bam::IndexedReader,
     ctx: &ChunkContext,
+    cap: Option<&DepthCap>,
     all: &'a [Candidate],
     loci: &mut [Locus<'a>],
     caps: &dyn Fn(&[u32]) -> Vec<[u8; 4]>,
@@ -1102,9 +1092,12 @@ fn observe_combinations<'a>(
         .with_context(|| format!("fetching reads for indel combinations of {}", chunk.id))?;
     let mut record = Record::new();
     let mut shown: Vec<usize> = Vec::new();
+    let mut cap_scratch = Vec::new();
     while let Some(result) = bam.read(&mut record) {
         result?;
-        if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates) {
+        if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates)
+            || cap.is_some_and(|c| !c.keep_record(&record, &mut cap_scratch))
+        {
             continue;
         }
         let span = if contig_primers.is_empty() {
@@ -1208,10 +1201,10 @@ pub(crate) fn call_indels(
         .filter_map(|i| Locus::new(chunk.seq, i, all, &caps, &[]))
         .filter(|l| within_callable(ctx, l.vcf.pos - 1, l.vcf.reference.len()))
         .collect();
-    observe_combinations(bam, ctx, all, &mut loci, &caps, &[])?;
+    observe_combinations(bam, ctx, Some(ctx.depth_cap), all, &mut loci, &caps, &[])?;
     let mut tested = Vec::new();
     // A locus is judged as soon as the reads have moved past it, which frees its molecules.
-    gather(bam, ctx, &mut loci, |_, locus| {
+    gather(bam, ctx, Some(ctx.depth_cap), &mut loci, |_, locus| {
         tested.extend(judge(ctx, model, locus, summary)?);
         Ok(())
     })?;
@@ -1240,9 +1233,9 @@ pub(crate) fn control_counts(
             extra.push(combos);
         }
     }
-    observe_combinations(control, ctx, all, &mut loci, &caps, &extra)?;
+    observe_combinations(control, ctx, None, all, &mut loci, &caps, &extra)?;
     let mut counts = vec![(0, 0); loci.len()];
-    gather(control, ctx, &mut loci, |i, locus| {
+    gather(control, ctx, None, &mut loci, |i, locus| {
         let molecules = std::mem::take(&mut locus.molecules);
         let shown = |what: Shows| molecules.values().filter(|m| m.shows == what).count();
         let count = shown(Shows::Allele);

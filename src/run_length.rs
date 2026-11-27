@@ -102,6 +102,7 @@ pub(crate) struct RunLengthModel {
     /// Per length change and run-length class, the [`NULL_QUANTILE`] of its estimated share at runs
     /// whose molecules mostly have the reference length (1 where too few runs say).
     tails: [[f64; LENGTH_CLASSES]; COMPONENTS],
+    block_bp: u64,
 }
 
 /// Run-length classes of the spread: 2, 3, and 4 or more bases.
@@ -401,7 +402,7 @@ pub(crate) fn observe(
 
 impl RunLengthModel {
     /// Fit the kernels from the runs of each contig (sorted by start) and the reads counted at them.
-    pub(crate) fn fit(runs: Vec<Vec<Run>>, min_depth: usize) -> Self {
+    pub(crate) fn fit(runs: Vec<Vec<Run>>, min_depth: usize, block_bp: u64) -> Self {
         let share = |r: &Run| r.reads.total() as f64 / f64::from(r.spanning.max(1));
         let mut shares: Vec<f64> = runs
             .iter()
@@ -426,7 +427,7 @@ impl RunLengthModel {
             let mut sites = [[0u64; MAX_RUN + 1]; 4];
             for (tid, list) in runs.iter().enumerate() {
                 for run in list {
-                    if Some(fold_of(tid as u32, run.start as u64)) == leave_out
+                    if Some(fold_of(tid as u32, run.start as u64, block_bp)) == leave_out
                         || !keep(tid as u32, run)
                     {
                         continue;
@@ -458,7 +459,7 @@ impl RunLengthModel {
                     of_contig.push(([0.0; COMPONENTS], 0.0));
                     continue;
                 }
-                let k = &kernels[fold_of(tid as u32, run.start as u64)][run.base];
+                let k = &kernels[fold_of(tid as u32, run.start as u64, block_bp)][run.base];
                 let (pi, ll) = mixture(k, run.len, &run.reads, None);
                 if pi[SPREAD] >= 0.5 {
                     for j in (0..COMPONENTS).filter(|&j| j != SPREAD) {
@@ -484,6 +485,7 @@ impl RunLengthModel {
             runs,
             shares,
             tails,
+            block_bp,
         }
     }
 
@@ -497,7 +499,7 @@ impl RunLengthModel {
 
     fn assess(&self, tid: u32, i: usize, change: i32) -> RunEvidence {
         let run = &self.runs[tid as usize][i];
-        let k = &self.kernels[fold_of(tid, run.start as u64)][run.base];
+        let k = &self.kernels[fold_of(tid, run.start as u64, self.block_bp)][run.base];
         let j = (SPREAD as i32 + change) as usize;
         let (pi, ll) = self.shares[tid as usize][i];
         let (_, ll0) = mixture(k, run.len, &run.reads, Some(j));
@@ -552,6 +554,7 @@ mod tests {
             ]],
             shares: vec![vec![([0.0; COMPONENTS], 0.0); 4]],
             tails,
+            block_bp: 1_000,
         }
     }
 
