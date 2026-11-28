@@ -954,8 +954,11 @@ pub(crate) struct Censoring<F: Fn(f64) -> u32> {
     pub contamination: f64,
 }
 
+/// Upper censoring threshold for `(k, mu)`: at low depth `DISPERSION_CENSOR` (10) leaves the
+/// error tail up to ~10x `mu` uncensored; scaling with `8 * mu` keeps heavy-tailed high-depth
+/// error hotspots (2x–8x `mu`) out of the `CONTAMINATION` floor while still censoring `>=1%` minor variants.
 fn dispersion_censor(mu: f64) -> u32 {
-    DISPERSION_CENSOR.max((3.0 + (2.0 * mu).ceil()).min(1e9) as u32)
+    DISPERSION_CENSOR.max((3.0 + (8.0 * mu).ceil()).min(1e9) as u32)
 }
 
 /// [`estimate_dispersion`] for `(count, expected count, multiplicity)` triples.
