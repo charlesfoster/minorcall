@@ -1302,7 +1302,7 @@ pub fn annotate(
     let mut observed: HashMap<(usize, usize), CodonObs> = HashMap::new();
     let bam_info = match &opts.bam {
         Some(bam_path) => {
-            let detection = crate::preflight::detect_platform(bam_path, opts.platform)?;
+            let detection = crate::preflight::detect_platform(bam_path, opts.platform, None)?;
             let long_reads = detection.reads == crate::config::ReadKind::Long;
             let min_baseq = detection.qualities.effective_min_baseq(opts.min_baseq);
             let primers = opts
@@ -1311,11 +1311,11 @@ pub fn annotate(
                 .map(|p| crate::reference::Intervals::read(p, &reference))
                 .transpose()?
                 .unwrap_or_default();
-            Some((bam_path, long_reads, min_baseq, primers))
+            Some((bam_path, long_reads, min_baseq, primers, detection.tuning()))
         }
         None => None,
     };
-    if let Some((bam_path, long_reads, min_baseq, ref primers)) = bam_info {
+    if let Some((bam_path, long_reads, min_baseq, ref primers, _)) = bam_info {
         let mut bam = bam::IndexedReader::from_path(bam_path)
             .with_context(|| format!("opening {}", bam_path.display()))?;
         let keys: Vec<(usize, usize)> = substitution_codons.keys().copied().collect();
@@ -1409,7 +1409,7 @@ pub fn annotate(
         bail!("--codon-table needs --bam");
     }
     if opts.phase {
-        let (Some((bam_path, long_reads, min_baseq, _)), Some(out_path)) =
+        let (Some((bam_path, long_reads, min_baseq, _, tuning)), Some(out_path)) =
             (&bam_info, &opts.haplotype_effects)
         else {
             bail!("--phase needs --bam and --haplotype-effects");
@@ -1428,6 +1428,7 @@ pub fn annotate(
             min_baseq: *min_baseq,
             exclude_duplicates: opts.exclude_duplicates,
             max_span,
+            // Annotate's long-read reconstruct phasing keeps 0.005 rather than the tuning's value.
             min_haplotype_fraction: if *long_reads && opts.phase_mode == PhaseMode::Reconstruct {
                 0.005
             } else {
@@ -1435,6 +1436,7 @@ pub fn annotate(
             },
             long_reads: *long_reads,
             primers: opts.primers.clone(),
+            tuning: tuning.clone(),
             ..Default::default()
         };
         match opts.phase_mode {

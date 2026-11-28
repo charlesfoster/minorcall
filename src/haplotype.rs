@@ -39,6 +39,7 @@ impl Default for HaplotypeConfig {
             min_haplotype_fraction: 0.01,
             long_reads: false,
             primers: None,
+            tuning: crate::platform::PlatformTuning::default(),
         }
     }
 }
@@ -61,6 +62,8 @@ pub struct HaplotypeConfig {
     /// BED of primer intervals: the bases of a read that starts or ends in one are the primer, not
     /// the template, and are not used.
     pub primers: Option<std::path::PathBuf>,
+    /// The settings that depend on the platform and chemistry (see [`crate::platform`]).
+    pub tuning: crate::platform::PlatformTuning,
 }
 
 /// Long reads: a substitution this close to an insertion or deletion of the same read is taken

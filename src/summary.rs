@@ -83,6 +83,11 @@ pub struct CallSummary {
     /// Alleles that pass all other filters, by allele fraction (audited separately).
     #[serde(skip)]
     pub af_bands: noise_floor::AfBands,
+    /// The error-test p-value of every tested SNV and indel allele, for the q-values (`QVAL`).
+    #[serde(skip)]
+    pub(crate) snv_pvalues: Vec<f64>,
+    #[serde(skip)]
+    pub(crate) indel_pvalues: Vec<f64>,
 }
 
 impl CallSummary {
@@ -113,6 +118,8 @@ impl CallSummary {
         self.haplotype_linkage_tested_indels += other.haplotype_linkage_tested_indels;
         self.haplotype_linkage_rescued_indels += other.haplotype_linkage_rescued_indels;
         self.candidate_alleles += other.candidate_alleles;
+        self.snv_pvalues.extend_from_slice(&other.snv_pvalues);
+        self.indel_pvalues.extend_from_slice(&other.indel_pvalues);
         self.pass_alleles += other.pass_alleles;
         self.skipped_quality_observations += other.skipped_quality_observations;
         self.filtered_alignments += other.filtered_alignments;

@@ -25,6 +25,7 @@ use crate::chunk::Chunk;
 use crate::config::{CallerConfig, ReadKind};
 use crate::depth_cap::DepthCap;
 use crate::pileup::ColumnPileup;
+use crate::read_identity::{molecule_key, KeyMap};
 use crate::reference::{base_index, is_acgt, Intervals};
 use crate::snv_caller::Observation;
 use crate::snv_model::{
@@ -32,7 +33,7 @@ use crate::snv_model::{
     VARIANT_SITE_COUNT, VARIANT_SITE_FRACTION,
 };
 use anyhow::{Context, Result};
-use rust_htslib::bam;
+use rust_htslib::bam::{self, Read as _};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -97,6 +98,19 @@ fn at(seq: &[u8], pos: i64) -> usize {
     }
 }
 
+fn at_with(seq: &[u8], consensus: &[(u32, u8)], pos: i64) -> usize {
+    if pos < 0 || pos as usize >= seq.len() {
+        0
+    } else if !consensus.is_empty() {
+        match consensus.binary_search_by_key(&(pos as u32), |&(p, _)| p) {
+            Ok(i) => consensus[i].1 as usize,
+            Err(_) => base_index(seq[pos as usize]),
+        }
+    } else {
+        base_index(seq[pos as usize])
+    }
+}
+
 /// Reference context of a site in both read orientations. A reverse read
 /// shows the reverse complement, so its "preceding" bases are the complement of
 /// the following reference bases.
@@ -112,13 +126,26 @@ pub(crate) struct SiteContext {
 
 impl SiteContext {
     pub(crate) fn new(seq: &[u8], tid: u32, pos: u64, block_bp: u64) -> Self {
+        Self::with_consensus(seq, &[], tid, pos, block_bp, at(seq, pos as i64))
+    }
+
+    /// Context using the sample's majority bases at flanking positions (`pos ± 1, ± 2`) so a
+    /// consensus substitution updates the k-mer context seen by neighbouring bases.
+    fn with_consensus(
+        seq: &[u8],
+        consensus: &[(u32, u8)],
+        tid: u32,
+        pos: u64,
+        block_bp: u64,
+        center: usize,
+    ) -> Self {
         let p = pos as i64;
         let (m2, m1, r, n1, n2) = (
-            at(seq, p - 2),
-            at(seq, p - 1),
-            at(seq, p),
-            at(seq, p + 1),
-            at(seq, p + 2),
+            at_with(seq, consensus, p - 2),
+            at_with(seq, consensus, p - 1),
+            center,
+            at_with(seq, consensus, p + 1),
+            at_with(seq, consensus, p + 2),
         );
         let pack = |a: usize, b: usize, c: usize, d: usize| (a * 64 + b * 16 + c * 4 + d) as u8;
         Self {
@@ -209,6 +236,12 @@ fn scan_chunk(
         depth_cap,
     )?;
     let mut observed: Vec<ReadBase> = Vec::new();
+    // Calling counts one observation per molecule (mates that agree keep the better base, mates
+    // that disagree are dropped); training counts the same, so the rates it learns are those of
+    // the population it tests.
+    let mut scratch: Vec<u8> = Vec::new();
+    let mut by_molecule: KeyMap<usize> = KeyMap::default();
+    let mut dead: Vec<bool> = Vec::new();
     while let Some(pos) = pileups.next_column()? {
         if pos as usize >= chunk.seq.len() {
             continue;
@@ -219,7 +252,8 @@ fn scan_chunk(
         }
         let primer = primers.interval(chunk.id, pos);
         observed.clear();
-        let mut per_base = [0usize; 4];
+        by_molecule.clear();
+        dead.clear();
         for aln in pileups.entries() {
             let Some(qpos) = aln.qpos else { continue };
             let rec = aln.record;
@@ -239,14 +273,35 @@ fn scan_chunk(
             }
             let reverse = rec.is_reverse();
             let cycle = if reverse { seq.len() - 1 - qpos } else { qpos };
-            per_base[base_index(base)] += 1;
-            observed.push(ReadBase {
+            let read_base = ReadBase {
                 quality: bq,
                 base: base_index(base) as u8,
                 reverse,
                 second: rec.is_last_in_template(),
                 cycle: cycle.min(u16::MAX as usize) as u16,
-            });
+            };
+            match by_molecule.get(&molecule_key(&mut scratch, rec)) {
+                Some(&i) if observed[i].base != read_base.base => dead[i] = true,
+                Some(&i) => {
+                    if read_base.quality > observed[i].quality {
+                        observed[i] = read_base;
+                    }
+                }
+                None => {
+                    by_molecule.insert(molecule_key(&mut scratch, rec), observed.len());
+                    observed.push(read_base);
+                    dead.push(false);
+                }
+            }
+        }
+        let mut index = 0;
+        observed.retain(|_| {
+            index += 1;
+            !dead[index - 1]
+        });
+        let mut per_base = [0usize; 4];
+        for o in &observed {
+            per_base[o.base as usize] += 1;
         }
         if observed.len() < MIN_SITE_DEPTH {
             continue;
@@ -321,6 +376,9 @@ fn subtract_plain(total: &Counts, part: &Counts) -> Counts {
     out
 }
 
+type ConsensusBases = Vec<Vec<(u32, u8)>>;
+type WorkerCounts = (Vec<FoldCounts>, Vec<(u32, u32, u8)>);
+
 fn count_chunks(
     bam_path: &Path,
     chunks: &[Chunk<'_>],
@@ -329,17 +387,20 @@ fn count_chunks(
     cfg: &CallerConfig,
     depth_cap: &DepthCap,
     block_bp: u64,
-) -> Result<Vec<FoldCounts>> {
+) -> Result<(Vec<FoldCounts>, ConsensusBases)> {
     let next = AtomicUsize::new(0);
     let workers = cfg.threads.min(chunks.len()).max(1);
-    std::thread::scope(|scope| -> Result<Vec<FoldCounts>> {
+    let contigs = chunks.iter().map(|c| c.tid as usize + 1).max().unwrap_or(0);
+    std::thread::scope(|scope| -> Result<(Vec<FoldCounts>, ConsensusBases)> {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 let next = &next;
-                scope.spawn(move || -> Result<Vec<FoldCounts>> {
+                scope.spawn(move || -> Result<WorkerCounts> {
                     let mut reader = bam::IndexedReader::from_path(bam_path)
                         .context("opening BAM for the SNV context model")?;
+                    let _ = reader.set_threads(bam_io::extra_threads(workers));
                     let mut folds = vec![FoldCounts::new(); FOLDS];
+                    let mut majority = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(chunk) = chunks.get(i) else { break };
@@ -355,6 +416,20 @@ fn count_chunks(
                                 let fold = &mut folds[site.fold as usize];
                                 if variant_like {
                                     fold.plain.excluded_sites += 1;
+                                    let mut per_base = [0usize; 4];
+                                    for o in observed {
+                                        per_base[o.base as usize] += 1;
+                                    }
+                                    if let Some((best, &n)) = per_base
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|&(b, _)| b != r)
+                                        .max_by_key(|&(_, &n)| n)
+                                    {
+                                        if n * 2 > observed.len() {
+                                            majority.push((chunk.tid, pos as u32, best as u8));
+                                        }
+                                    }
                                     return;
                                 }
                                 fold.plain.sites += 1;
@@ -387,18 +462,26 @@ fn count_chunks(
                             },
                         )?;
                     }
-                    Ok(folds)
+                    Ok((folds, majority))
                 })
             })
             .collect();
         let mut total = vec![FoldCounts::new(); FOLDS];
+        let mut consensus: ConsensusBases = vec![Vec::new(); contigs];
         for handle in handles {
-            let part = handle.join().expect("SNV context worker panicked")?;
+            let (part, majority) = handle.join().expect("SNV context worker panicked")?;
             for (t, p) in total.iter_mut().zip(&part) {
                 t.merge(p);
             }
+            for (tid, pos, base) in majority {
+                consensus[tid as usize].push((pos, base));
+            }
         }
-        Ok(total)
+        for list in &mut consensus {
+            list.sort_unstable_by_key(|&(pos, _)| pos);
+            list.dedup_by_key(|(pos, _)| *pos);
+        }
+        Ok((total, consensus))
     })
 }
 
@@ -537,6 +620,9 @@ pub(crate) struct ContextModel {
     dispersion: f64,
     contextual: bool,
     block_bp: u64,
+    /// Per contig, sorted `(pos, base_index)` of non-reference majority bases (`>50%` of usable
+    /// molecules) so flanking k-mer contexts reflect the sample's consensus sequence.
+    consensus: ConsensusBases,
 }
 
 const FACTOR_NAMES: [&str; FACTORS] = [
@@ -579,6 +665,15 @@ pub struct ContextSummary {
 }
 
 impl ContextModel {
+    fn site(&self, seq: &[u8], tid: u32, pos: u64) -> SiteContext {
+        self.site_with_base(seq, tid, pos, at(seq, pos as i64))
+    }
+
+    fn site_with_base(&self, seq: &[u8], tid: u32, pos: u64, center: usize) -> SiteContext {
+        let consensus = self.consensus.get(tid as usize).map_or(&[][..], Vec::as_slice);
+        SiteContext::with_consensus(seq, consensus, tid, pos, self.block_bp, center)
+    }
+
     fn base_rate(&self, site: &SiteContext, o: &ReadBase, alt: usize) -> f64 {
         let fold = &self.folds[site.fold as usize];
         let mut rate = fold
@@ -612,7 +707,11 @@ impl ErrorModel {
     }
 
     pub(crate) fn site(&self, seq: &[u8], tid: u32, pos: u64) -> SiteContext {
-        SiteContext::new(seq, tid, pos, self.0.block_bp)
+        self.0.site(seq, tid, pos)
+    }
+
+    pub(crate) fn site_with_base(&self, seq: &[u8], tid: u32, pos: u64, center: usize) -> SiteContext {
+        self.0.site_with_base(seq, tid, pos, center)
     }
 
     /// Fill `probs` with the error probability of each molecule showing `alt`
@@ -625,20 +724,40 @@ impl ErrorModel {
         alt: usize,
         probs: &mut Vec<f64>,
     ) -> f64 {
+        self.probabilities_with_dominant(site, None, observations, alt, probs)
+    }
+
+    /// Like [`Self::probabilities`], blending with a non-reference dominant base `(dom_site, weight)`
+    /// when a fixed/majority substitution replaces the reference base at the site itself.
+    pub(crate) fn probabilities_with_dominant(
+        &self,
+        site: &SiteContext,
+        dominant: Option<(&SiteContext, f64)>,
+        observations: &[Observation],
+        alt: usize,
+        probs: &mut Vec<f64>,
+    ) -> f64 {
         let mut scaled = 0.0;
         probs.clear();
         probs.extend(observations.iter().map(|o| {
-            let base = self.0.base_rate(
-                site,
-                &ReadBase {
-                    quality: o.bq,
-                    base: 0,
-                    reverse: o.reverse,
-                    second: o.second,
-                    cycle: o.cycle,
-                },
-                alt,
-            );
+            let rb = ReadBase {
+                quality: o.bq,
+                base: 0,
+                reverse: o.reverse,
+                second: o.second,
+                cycle: o.cycle,
+            };
+            let base = match dominant {
+                Some((dom_site, w)) => {
+                    let p_dom = self.0.base_rate(dom_site, &rb, alt);
+                    if w >= 1.0 {
+                        p_dom
+                    } else {
+                        w * p_dom + (1.0 - w) * self.0.base_rate(site, &rb, alt)
+                    }
+                }
+                None => self.0.base_rate(site, &rb, alt),
+            };
             scaled += base * (1.0 - o.other_error());
             o.error_probability_with(base)
         }));
@@ -683,7 +802,7 @@ pub(crate) fn widen_scored_tail(
     if phi <= 0.0 {
         return (p, ln_p);
     }
-    let Some((ln_wide, ln_narrow)) = dispersion_tails(count, total, scaled, phi) else {
+    let Some((ln_wide, ln_narrow, phi_eff)) = dispersion_tails(count, total, scaled, phi) else {
         return (p, ln_p);
     };
     if !ln_p.is_finite() {
@@ -693,7 +812,15 @@ pub(crate) fn widen_scored_tail(
             (1.0, 0.0)
         };
     }
-    let ln_scored = (ln_p + ln_wide - ln_narrow).min(0.0).max(ln_p);
+    // Scale negative Poisson-binomial vs Poisson shot-noise differences by the NB shot-noise
+    // variance fraction 1 / (1 + phi_eff * total) so high-error-rate bases (where Var(PB) <<
+    // Var(Poisson) makes ln_p << ln_narrow) do not erase Gamma site dispersion, while keeping
+    // phi -> 0 exact and preserving positive Chernoff upper-bound margins.
+    let shot_share = 1.0 / (1.0 + phi_eff * total);
+    let diff = ln_p - ln_narrow;
+    let ln_scored = (ln_wide + if diff >= 0.0 { diff } else { shot_share * diff })
+        .min(0.0)
+        .max(ln_p);
     (ln_scored.exp().clamp(P_FLOOR, 1.0), ln_scored)
 }
 
@@ -765,22 +892,33 @@ pub(crate) fn ln_count_tail(k: usize, mu: f64, phi: f64) -> f64 {
         return (-(ln_pmf(kf - 1.0) + sum.ln()).exp()).ln_1p();
     }
     let (mut term, mut sum, mut x) = (1.0f64, 1.0f64, kf);
+    let mut converged = false;
     for _ in 0..200_000 {
         term *= ratio(x);
         sum += term;
         x += 1.0;
         if term < 1e-16 * sum {
+            converged = true;
             break;
+        }
+    }
+    if !converged {
+        // The terms decay too slowly to sum (a large mean with large variation). Bound what is left
+        // by a geometric series at the larger of the present ratio and the limit `q`, so the tail is
+        // never understated.
+        let up = if phi > 0.0 { ratio(x).max(q) } else { ratio(x) };
+        if up < 1.0 {
+            sum += term * up / (1.0 - up);
         }
     }
     ln_pmf(kf) + sum.ln()
 }
 
-/// `(ln wide, ln narrow)`: the log upper tails at `k` of the count with gamma
+/// `(ln wide, ln narrow, phi_eff)`: the log upper tails at `k` of the count with gamma
 /// site variation `phi` on its scaled part, and of a Poisson count with the same
-/// mean. `None` when the count is not above its expectation or there is no
-/// variation to speak of.
-fn dispersion_tails(k: usize, total: f64, scaled: f64, phi: f64) -> Option<(f64, f64)> {
+/// mean, together with the effective variance parameter `phi_eff`. `None` when the
+/// count is not above its expectation or there is no variation to speak of.
+fn dispersion_tails(k: usize, total: f64, scaled: f64, phi: f64) -> Option<(f64, f64, f64)> {
     if k as f64 <= total || total <= 0.0 {
         return None;
     }
@@ -791,6 +929,7 @@ fn dispersion_tails(k: usize, total: f64, scaled: f64, phi: f64) -> Option<(f64,
     Some((
         ln_count_tail(k, total, phi_eff),
         ln_count_tail(k, total, 0.0),
+        phi_eff,
     ))
 }
 
@@ -954,7 +1093,8 @@ pub(crate) fn train(
 ) -> Result<(ErrorModel, SnvCalibrationSummary, ContextSummary)> {
     let total_bp: u64 = chunks.iter().map(|c| c.end - c.start).sum();
     let block_bp = block_size(total_bp);
-    let folds = count_chunks(bam_path, chunks, targets, primers, cfg, depth_cap, block_bp)?;
+    let (folds, consensus) =
+        count_chunks(bam_path, chunks, targets, primers, cfg, depth_cap, block_bp)?;
     let mut total = FoldCounts::new();
     for f in &folds {
         total.merge(f);
@@ -1034,6 +1174,7 @@ pub(crate) fn train(
         dispersion: 0.0,
         contextual: active[1..].iter().any(|&a| a),
         block_bp,
+        consensus,
     };
 
     // Second pass: per-site counts against cross-fitted expectations give the
@@ -1076,6 +1217,7 @@ fn site_statistics(
                 scope.spawn(move || -> Result<Vec<Chunked>> {
                     let mut reader = bam::IndexedReader::from_path(bam_path)
                         .context("opening BAM for the SNV context model")?;
+                    let _ = reader.set_threads(bam_io::extra_threads(workers));
                     let mut mine = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
@@ -1093,7 +1235,7 @@ fn site_statistics(
                                 if variant_like || (thin && (pos / model.block_bp) % 2 == 1) {
                                     return;
                                 }
-                                let site = SiteContext::new(chunk.seq, chunk.tid, pos, model.block_bp);
+                                let site = model.site(chunk.seq, chunk.tid, pos);
                                 let mut k = [0u32; 4];
                                 let mut mu = [0f64; 4];
                                 for o in observed {
@@ -1187,6 +1329,7 @@ mod tests {
             dispersion: 0.5,
             contextual: false,
             block_bp: BLOCK,
+            consensus: Vec::new(),
         });
         // A count at or below its expectation is untouched.
         assert_eq!(model.widen(0.4, 2, 5.0, 5.0), 0.4);
@@ -1210,6 +1353,7 @@ mod tests {
             dispersion: 0.0,
             contextual: false,
             block_bp: BLOCK,
+            consensus: Vec::new(),
         });
         assert_eq!(plain.widen(narrow, 12, 3.0, 3.0), narrow);
     }
@@ -1221,6 +1365,7 @@ mod tests {
             dispersion: 0.5,
             contextual: false,
             block_bp: BLOCK,
+            consensus: Vec::new(),
         });
         // Above the floor the log score is the log of the decision tail.
         let narrow = ln_count_tail(12, 3.0, 0.0).exp();
@@ -1336,6 +1481,7 @@ mod tests {
             dispersion: 0.5,
             contextual: false,
             block_bp: BLOCK,
+            consensus: Vec::new(),
         });
         let ln_ps: [f64; 8] = [-65.0, -68.0, -69.0, -69.07, -69.08, -70.0, -75.0, -90.0];
         let mut prev_p = 1.0;
@@ -1367,5 +1513,42 @@ mod tests {
         let folds: std::collections::HashSet<usize> =
             (0..1_000).map(|pos| fold_of(0, pos, b)).collect();
         assert_eq!(folds.len(), FOLDS);
+    }
+
+    #[test]
+    fn widen_scored_tail_preserves_dispersion_at_high_error_rates() {
+        let model = ErrorModel(ContextModel {
+            folds: Vec::new(),
+            dispersion: 0.46,
+            contextual: false,
+            block_bp: BLOCK,
+            consensus: Vec::new(),
+        });
+        let (count, total, scaled) = (2134usize, 1000.0, 1000.0);
+        let (ln_wide, ln_narrow, _) = dispersion_tails(count, total, scaled, 0.46).unwrap();
+        assert!(ln_narrow < -200.0);
+        // Sub-Poisson shot noise (Var(PB) < Var(Poisson)) gives ln_p < ln_narrow.
+        let ln_p_sub = ln_narrow - 200.0;
+        let (p_out, ln_out) = model.widen_scored(P_FLOOR, ln_p_sub, count, total, scaled);
+        assert!(p_out > 0.01, "collapsed to p_out={p_out}");
+        assert!(
+            (ln_out - ln_wide).abs() < 1.0,
+            "ln_out={ln_out} drifted from ln_wide={ln_wide}"
+        );
+
+        // At tiny phi, shot_share -> 1 so ln_out tracks ln_p closely.
+        let (k_small, tot_small) = (15usize, 1.0);
+        let ln_p_small = ln_count_tail(k_small, tot_small, 0.0) - 0.5;
+        let p_in_small = ln_p_small.exp().clamp(P_FLOOR, 1.0);
+        let (_, ln_tiny) = widen_scored_tail(p_in_small, ln_p_small, k_small, tot_small, tot_small, 1e-6);
+        assert!((ln_tiny - ln_p_small).abs() < 1e-3, "ln_tiny={ln_tiny} vs {ln_p_small}");
+        let (p_zero, ln_zero) = widen_scored_tail(p_in_small, ln_p_small, k_small, tot_small, tot_small, 1e-10);
+        assert_eq!((p_zero, ln_zero), (p_in_small, ln_p_small));
+
+        // Positive Chernoff conservatism (ln_p > ln_narrow) keeps ln_out >= ln_wide.
+        let ln_p_cons = ln_narrow + 0.5;
+        let p_in_cons = ln_p_cons.exp().clamp(P_FLOOR, 1.0);
+        let (_, ln_cons) = model.widen_scored(p_in_cons, ln_p_cons, count, total, scaled);
+        assert!(ln_cons >= ln_wide && ln_cons < 0.0, "ln_cons={ln_cons} vs ln_wide={ln_wide}");
     }
 }

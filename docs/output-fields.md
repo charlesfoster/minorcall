@@ -25,6 +25,7 @@ Every field `minorcall` writes, with its meaning. The INFO, FORMAT and FILTER ta
 |---|---|---|---|
 | `PERR` | A | Float | Upper-tail probability, or a conservative bound on it, of the alternate molecule count under the error null; conservatively floored at 1e-30 for BCF Float round trips |
 | `PCORR` | A | Float | Bonferroni-corrected PERR capped at one |
+| `QVAL` | A | Float | Benjamini-Hochberg q-value of `PERR` over every tested allele of its kind (SNVs over three alleles per tested base, indels over their own tests). Reported only: PASS uses `PCORR` (Bonferroni). On Nanopore data a call at q < 0.05 but `PCORR` > 0.05 is mostly a false call (the error null is not calibrated in its tail), so filter on it only to trade precision for recall |
 | `LPERR` | A | Float | Unfloored -log10 of the PERR null tail for ranking, finite far below 1e-30; the log of the conservative bound for CHERNOFF_UPPER; with the context model's site-level variation it is the exact tail times the negative-binomial to Poisson tail ratio, so it can exceed -log10(PERR) where PERR is floored |
 | `PMETHOD` | A | String | EXACT Poisson-binomial tail or CHERNOFF_UPPER bound |
 

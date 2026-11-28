@@ -21,6 +21,7 @@ pub mod coverage;
 mod depth_cap;
 mod error_model;
 pub mod haplotype;
+pub mod platform;
 mod header;
 pub mod indel;
 mod indel_caller;
@@ -235,10 +236,16 @@ fn plan_chunks<'a>(
             contig_spans.push((0, 0, false));
         }
     }
+    let default_chunks: usize = order
+        .iter()
+        .filter(|id| header.tid(id.as_bytes()).is_some())
+        .map(|id| reference[id].len().div_ceil(cfg.chunk_size))
+        .sum();
     let split_short_amplicon = cfg.reads == ReadKind::Short
         && cfg.threads > 1
         && has_ultra_deep
         && covered_bp.div_ceil(cfg.chunk_size) < cfg.threads;
+    let split_small_genome = cfg.threads > 1 && default_chunks < cfg.threads;
 
     let mut chunks = Vec::new();
     for (ci, id) in order.iter().enumerate() {
@@ -248,10 +255,15 @@ fn plan_chunks<'a>(
         let seq = &reference[id];
         let (cov_start, cov_end, deep) = contig_spans[ci];
         let cov_len = cov_end.saturating_sub(cov_start);
-        let n_sub = if split_short_amplicon && deep && cov_len >= 250 {
-            cfg.threads.min((cov_len / 250).max(1))
+        let (split_lo, split_hi, n_sub) = if (split_short_amplicon || split_small_genome)
+            && deep
+            && cov_len >= 250
+        {
+            (cov_start, cov_end, cfg.threads.min((cov_len / 250).max(1)))
+        } else if split_small_genome && seq.len() >= 4_000 {
+            (0, seq.len(), cfg.threads.min((seq.len() / 2_000).max(1)))
         } else {
-            1
+            (0, 0, 1)
         };
         if n_sub <= 1 {
             for start in (0..seq.len()).step_by(cfg.chunk_size) {
@@ -276,12 +288,13 @@ fn plan_chunks<'a>(
                 });
             }
         };
-        if cov_start > 0 {
-            push_range(&mut chunks, 0, cov_start);
+        if split_lo > 0 {
+            push_range(&mut chunks, 0, split_lo);
         }
-        let base = cov_len / n_sub;
-        let rem = cov_len % n_sub;
-        let mut s = cov_start;
+        let span = split_hi - split_lo;
+        let base = span / n_sub;
+        let rem = span % n_sub;
+        let mut s = split_lo;
         for i in 0..n_sub {
             let e = s + base + usize::from(i < rem);
             chunks.push(Chunk {
@@ -293,11 +306,77 @@ fn plan_chunks<'a>(
             });
             s = e;
         }
-        if cov_end < seq.len() {
-            push_range(&mut chunks, cov_end, seq.len());
+        if split_hi < seq.len() {
+            push_range(&mut chunks, split_hi, seq.len());
         }
     }
     chunks
+}
+
+/// Benjamini-Hochberg adjusted p-values for sorted `p` (ascending) among `tests` tests, of which
+/// the untested alleles (p = 1) rank last: `q` at rank `i` is the least of `p_j tests / j` for
+/// `j >= i`, at most one.
+fn bh_adjusted(sorted: &[f64], tests: u64) -> Vec<f64> {
+    let m = tests.max(sorted.len() as u64) as f64;
+    let mut out = vec![1.0; sorted.len()];
+    let mut running = 1.0f64;
+    for i in (0..sorted.len()).rev() {
+        running = running.min(sorted[i] * m / (i + 1) as f64);
+        out[i] = running;
+    }
+    out
+}
+
+/// `records` with a `QVAL` added to every SNV and indel record: its `PERR` among all the p-values
+/// of its kind (see [`bh_adjusted`]). Records without a `PERR` are left as they are.
+fn with_q_values(
+    records: &[u8],
+    snv_p: &[f64],
+    snv_tests: u64,
+    indel_p: &[f64],
+    indel_tests: u64,
+) -> Vec<u8> {
+    let family = |p: &[f64], tests: u64| {
+        let mut sorted = p.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let adjusted = bh_adjusted(&sorted, tests);
+        (sorted, adjusted)
+    };
+    let snv = family(snv_p, snv_tests);
+    let indel = family(indel_p, indel_tests);
+    let Ok(text) = std::str::from_utf8(records) else {
+        return records.to_vec();
+    };
+    let mut out = String::with_capacity(text.len() + text.len() / 20);
+    for line in text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let fields: Vec<&str> = body.split('\t').collect();
+        let perr = fields.get(7).and_then(|info| {
+            info.split(';')
+                .find_map(|f| f.strip_prefix("PERR=")?.parse::<f64>().ok())
+        });
+        match (fields.len() >= 8, perr) {
+            (true, Some(p)) => {
+                let is_snv = fields[3].len() == 1 && fields[4].len() == 1;
+                let (sorted, adjusted) = if is_snv { &snv } else { &indel };
+                let rank = sorted.partition_point(|&x| x <= p);
+                let q = if rank == 0 { p } else { adjusted[rank - 1] };
+                out.push_str(&fields[..7].join("\t"));
+                out.push('\t');
+                out.push_str(fields[7]);
+                out.push_str(&format!(";QVAL={:.6e}", q.clamp(0.0, 1.0)));
+                for rest in &fields[8..] {
+                    out.push('\t');
+                    out.push_str(rest);
+                }
+                if line.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out.into_bytes()
 }
 
 /// Process the chunks on `cfg.threads` workers, writing each chunk's records
@@ -321,7 +400,8 @@ fn run_workers(
             let tx = result_tx.clone();
             scope.spawn(move || {
                 let open = || -> Result<_> {
-                    let reader = bam::IndexedReader::from_path(run.bam_path)?;
+                    let mut reader = bam::IndexedReader::from_path(run.bam_path)?;
+                    let _ = reader.set_threads(bam_io::extra_threads(workers));
                     let controls = run
                         .cfg
                         .controls
@@ -368,6 +448,8 @@ fn run_workers(
                 enqueued += 1;
             }
             let mut pending: BTreeMap<usize, (Vec<u8>, CallSummary)> = BTreeMap::new();
+            // The records are held until every allele is tested: a q-value needs all the p-values.
+            let mut buffered: Vec<u8> = Vec::new();
             let mut next = 0;
             while next < chunks.len() {
                 let (index, result) = result_rx
@@ -375,7 +457,7 @@ fn run_workers(
                     .context("BAM worker stopped unexpectedly")?;
                 pending.insert(index, result?);
                 while let Some((records, chunk_summary)) = pending.remove(&next) {
-                    out.write_all(&records)?;
+                    buffered.extend_from_slice(&records);
                     summary.absorb(&chunk_summary);
                     next += 1;
                     if let Some(report) = progress {
@@ -395,6 +477,13 @@ fn run_workers(
                     }
                 }
             }
+            out.write_all(&with_q_values(
+                &buffered,
+                &summary.snv_pvalues,
+                run.ntests,
+                &summary.indel_pvalues,
+                run.ntests / 3 * indel_model::FAMILIES_PER_SITE,
+            ))?;
             Ok(())
         })();
         drop(job_tx);

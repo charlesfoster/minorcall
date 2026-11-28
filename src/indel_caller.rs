@@ -68,20 +68,20 @@ const MAX_NEIGHBOURS: usize = 4;
 /// to pass, which cost a third of the true indels at 10% or more in the HCMV
 /// strain mixtures (docs/validation.md).
 pub(crate) const INDEL_WIDENING_MAX_AF: f64 = 0.10;
-/// Long reads: filter an indel `MESSY_LOCUS` when at least this fraction of covering
-/// molecules carry neither the reference nor this allele while more than twice as many
-/// carry other alleles/haplotypes as carry this allele (preserving variants at >= 1/3 AF).
-pub(crate) const LONG_MESSY_OTHER_SHARE: f64 = 0.65;
-
+/// Long reads: filter an indel `MESSY_LOCUS` when at least `messy_other_share`
+/// (`PlatformTuning`) of covering molecules carry neither the reference nor this allele while
+/// more than twice as many carry other alleles/haplotypes as carry this allele (preserving
+/// variants at >= 1/3 AF).
 #[inline]
 pub(crate) fn is_messy_locus(
     reads: crate::config::ReadKind,
+    messy_other_share: f64,
     depth: usize,
     count: usize,
     other_depth: usize,
 ) -> bool {
     reads == crate::config::ReadKind::Long
-        && other_depth as f64 >= LONG_MESSY_OTHER_SHARE * depth as f64
+        && other_depth as f64 >= messy_other_share * depth as f64
         && other_depth > 2 * count
 }
 
@@ -216,8 +216,13 @@ fn hypotheses(
     // The allele together with a neighbour can spell what a single allele (or
     // the reference) spells: in a run, one base inserted and two deleted is
     // one base deleted. A read showing that is explained by the single allele
-    // and says nothing for this one.
-    for &other in inside.iter().filter(|&&other| allele.compatible(other)) {
+    // and says nothing for this one. Insertions and deletions whose lengths
+    // cancel out spell a substitution block rather than an indel.
+    let allele_net = allele.inserted.len() as i64 - allele.deleted.len() as i64;
+    for &other in inside.iter().filter(|&&other| {
+        allele.compatible(other)
+            && allele_net + other.inserted.len() as i64 - other.deleted.len() as i64 != 0
+    }) {
         let mut pair = [allele, other];
         pair.sort();
         let pair = build(&pair, true);
@@ -608,6 +613,12 @@ struct Verdict {
     doubt: f32,
     /// Query index of the anchor base.
     anchor: usize,
+    forward: bool,
+    compared: usize,
+    with: u32,
+    with_prior: u32,
+    without: u32,
+    without_prior: u32,
 }
 
 /// What a read shows at a locus, or `None` when it has no trusted anchor or
@@ -633,113 +644,228 @@ fn classify(read: &ReadView, locus: &Locus, undecided: &mut u64) -> Option<Verdi
         anchor(locus.left, -1).filter(|&(_, q)| q + 1 >= read.aligned.0.max(read.usable.0) + MIN_ANCHOR_BASES);
     let right =
         anchor(locus.right, 1).filter(|&(_, q)| read.aligned.1.min(read.usable.1) >= q + MIN_ANCHOR_BASES);
-    // The side with more of the read behind it is the one to trust.
+    enum DirOutcome {
+        Decided(Verdict),
+        NothingFits(Option<Verdict>),
+        Undecided,
+        Unavailable,
+    }
+    let score = |forward: bool, anchor_pair: Option<(usize, usize)>| -> DirOutcome {
+        let Some((p, anchor_q)) = anchor_pair else {
+            return DirOutcome::Unavailable;
+        };
+        let (hypotheses, differs, offset, available) = if forward {
+            (
+                &locus.forward,
+                locus.forward_differs,
+                p + 1 - locus.forward_from,
+                read.usable.1.saturating_sub(anchor_q + 1),
+            )
+        } else {
+            (
+                &locus.backward,
+                locus.backward_differs,
+                locus.backward_to - p,
+                anchor_q.saturating_sub(read.usable.0),
+            )
+        };
+        let Some(shortest) = hypotheses
+            .iter()
+            .map(|h| h.bases.len())
+            .min()
+            .and_then(|m| m.checked_sub(offset))
+        else {
+            return DirOutcome::Unavailable;
+        };
+        let Some(longest) = hypotheses.iter().map(|h| h.bases.len()).max() else {
+            return DirOutcome::Unavailable;
+        };
+        let longest = longest - offset;
+        let n = available.min(shortest);
+        if offset + n < differs + MIN_DECIDING_BASES {
+            return DirOutcome::Undecided;
+        }
+        // Lowest cost with and without the allele: from mismatches alone, and with
+        // the cost of the indels each reading supposes.
+        let (mut with, mut without, mut without_is_reference) = (u32::MAX, u32::MAX, false);
+        let (mut with_prior, mut without_prior) = (u32::MAX, u32::MAX);
+        for h in hypotheses {
+            let (expected, caps) = (&h.bases[offset..offset + n], &h.caps[offset..offset + n]);
+            let at = |i: usize| {
+                let query = if forward {
+                    anchor_q + 1 + i
+                } else {
+                    anchor_q - 1 - i
+                };
+                read.mismatch(query, expected[i], &caps[i])
+            };
+            let cost: u32 = if h.indels == 0 {
+                // The reference up to some base, then junk: the cheapest such split.
+                let (mut matched, mut junk) = (0, RANDOM_BASE * n as u32);
+                for i in 0..n {
+                    matched += at(i);
+                    junk = junk.min(matched + RANDOM_BASE * (n - 1 - i) as u32);
+                }
+                without_prior = without_prior.min(JUNK_PRIOR + junk);
+                matched
+            } else {
+                (0..n).map(at).sum()
+            };
+            let supposed = cost + INDEL_PRIOR * h.indels;
+            if h.carries {
+                with = with.min(cost);
+                with_prior = with_prior.min(supposed);
+            } else {
+                without_prior = without_prior.min(supposed);
+                if cost < without {
+                    without = cost;
+                    without_is_reference = h.indels == 0;
+                }
+            }
+        }
+        let verdict = |shows, doubt| Verdict {
+            shows,
+            doubt,
+            anchor: anchor_q,
+            forward,
+            compared: n,
+            with,
+            with_prior,
+            without,
+            without_prior,
+        };
+        if with.min(without) > u32::from(MISMATCH_CAP) * (2 + n as u32 / 25) {
+            // Nothing fits. A read that reaches across the whole comparison shows something else.
+            return DirOutcome::NothingFits((available >= longest).then(|| verdict(Shows::Other, 0.0)));
+        }
+        if without_prior >= with_prior + MARGIN {
+            DirOutcome::Decided(verdict(
+                Shows::Allele,
+                10f32.powf(-((without_prior - with_prior) as f32) / 10.0),
+            ))
+        } else if with >= without + MARGIN {
+            let shows = if without_is_reference {
+                Shows::Reference
+            } else {
+                Shows::Other
+            };
+            DirOutcome::Decided(verdict(shows, 0.0))
+        } else {
+            DirOutcome::Undecided
+        }
+    };
+    // The side with more of the read behind it is tried first; if a sequencing error in the far
+    // tail leaves that direction unable to fit, try the opposite anchor before giving up.
     let forward = match (left, right) {
         (Some((_, ql)), Some((_, qr))) => ql + 1 - read.aligned.0 >= read.aligned.1 - qr,
         (Some(_), None) => true,
         (None, Some(_)) => false,
         (None, None) => return None,
     };
-    let (hypotheses, differs, offset, available, anchor_q) = if forward {
-        let (p, q) = left?;
-        let available = read.usable.1.saturating_sub(q + 1);
-        (
-            &locus.forward,
-            locus.forward_differs,
-            p + 1 - locus.forward_from,
-            available,
-            q,
-        )
+    let (first_anchor, second_anchor) = if forward { (left, right) } else { (right, left) };
+    match score(forward, first_anchor) {
+        DirOutcome::Decided(v) => Some(v),
+        DirOutcome::NothingFits(fallback) => match score(!forward, second_anchor) {
+            DirOutcome::Decided(v) => Some(v),
+            _ => fallback,
+        },
+        DirOutcome::Undecided => match score(!forward, second_anchor) {
+            DirOutcome::Decided(v) => Some(v),
+            _ => {
+                *undecided += 1;
+                None
+            }
+        },
+        DirOutcome::Unavailable => match score(!forward, second_anchor) {
+            DirOutcome::Decided(v) => Some(v),
+            DirOutcome::NothingFits(v) => v,
+            DirOutcome::Undecided => {
+                *undecided += 1;
+                None
+            }
+            DirOutcome::Unavailable => None,
+        },
+    }
+}
+
+/// Cost (mismatch sum, indel count) of a read's own CIGAR alignment over the same `n` query bases
+/// compared in [`classify`], when the read is aligned across them with at least one indel.
+/// Used to prevent a realigned read whose own alignment shows a different indel (or multiple
+/// independent slips) from being stolen by a nearby candidate that leaves mismatches in the read.
+fn own_cigar_cost(
+    read: &ReadView,
+    locus: &Locus,
+    reference: &[u8],
+    forward: bool,
+    anchor_q: usize,
+    n: usize,
+) -> Option<(u32, u32)> {
+    let (q_lo, q_hi) = if forward {
+        (anchor_q + 1, anchor_q + 1 + n)
     } else {
-        let (p, q) = right?;
-        (
-            &locus.backward,
-            locus.backward_differs,
-            locus.backward_to - p,
-            q.saturating_sub(read.usable.0),
-            q,
-        )
+        (anchor_q.checked_sub(n)?, anchor_q)
     };
-    let shortest = hypotheses
-        .iter()
-        .map(|h| h.bases.len())
-        .min()?
-        .checked_sub(offset)?;
-    let longest = hypotheses.iter().map(|h| h.bases.len()).max()? - offset;
-    let n = available.min(shortest);
-    if offset + n < differs + MIN_DECIDING_BASES {
-        *undecided += 1;
+    let (gap_lo, gap_hi) = (q_lo.min(anchor_q), q_hi.max(anchor_q + 1));
+    if read.aligned.0 > gap_lo || read.aligned.1 < gap_hi {
         return None;
     }
-    // Lowest cost with and without the allele: from mismatches alone, and with
-    // the cost of the indels each reading supposes.
-    let (mut with, mut without, mut without_is_reference) = (u32::MAX, u32::MAX, false);
-    let (mut with_prior, mut without_prior) = (u32::MAX, u32::MAX);
-    for h in hypotheses {
-        let (expected, caps) = (&h.bases[offset..offset + n], &h.caps[offset..offset + n]);
-        let at = |i: usize| {
-            let query = if forward {
-                anchor_q + 1 + i
-            } else {
-                anchor_q - 1 - i
-            };
-            read.mismatch(query, expected[i], &caps[i])
-        };
-        let cost: u32 = if h.indels == 0 {
-            // The reference up to some base, then junk: the cheapest such split.
-            let (mut matched, mut junk) = (0, RANDOM_BASE * n as u32);
-            for i in 0..n {
-                matched += at(i);
-                junk = junk.min(matched + RANDOM_BASE * (n - 1 - i) as u32);
-            }
-            without_prior = without_prior.min(JUNK_PRIOR + junk);
-            matched
-        } else {
-            (0..n).map(at).sum()
-        };
-        let supposed = cost + INDEL_PRIOR * h.indels;
-        if h.carries {
-            with = with.min(cost);
-            with_prior = with_prior.min(supposed);
-        } else {
-            without_prior = without_prior.min(supposed);
-            if cost < without {
-                without = cost;
-                without_is_reference = h.indels == 0;
+    let default_cap = [MISMATCH_CAP; 4];
+    let mut cost = 0u32;
+    let mut indels = 0u32;
+    let mut only_same_ins = false;
+    let cand = locus.candidate;
+    let cand_ins_len = cand.event.inserted.len();
+    let mut prev: Option<(usize, usize, usize)> = None;
+    for &(r, qb, len) in &read.blocks {
+        if qb >= gap_hi {
+            break;
+        }
+        if qb + len <= gap_lo {
+            continue;
+        }
+        if let Some((r0, q0, len0)) = prev {
+            let has_del = r > r0 + len0 && q0 + len0 > gap_lo && q0 + len0 < gap_hi;
+            let has_ins = qb > q0 + len0 && q0 + len0 < q_hi && qb > q_lo;
+            let added = u32::from(has_del) + u32::from(has_ins);
+            if added > 0 {
+                // A single insertion of the same length at the candidate's own locus is the
+                // candidate with base-call error(s) inside its inserted bases, not a separate
+                // competing indel (true multi-allelic insertions at one site are already in
+                // `Locus` neighbours).
+                only_same_ins = indels == 0
+                    && added == 1
+                    && has_ins
+                    && !has_del
+                    && cand_ins_len >= 2
+                    && qb - (q0 + len0) == cand_ins_len
+                    && r >= cand.event.start
+                    && r <= cand.span_end;
+                indels += added;
             }
         }
+        prev = Some((r, qb, len));
+        let s = qb.max(q_lo);
+        let e = (qb + len).min(q_hi);
+        for q in s..e {
+            let rp = r + (q - qb);
+            if rp >= reference.len() {
+                return None;
+            }
+            let cap = if forward {
+                rp.checked_sub(locus.forward_from)
+                    .and_then(|idx| locus.forward[0].caps.get(idx))
+                    .unwrap_or(&default_cap)
+            } else {
+                locus
+                    .backward_to
+                    .checked_sub(rp + 1)
+                    .and_then(|idx| locus.backward[0].caps.get(idx))
+                    .unwrap_or(&default_cap)
+            };
+            cost += read.mismatch(q, reference[rp], cap);
+        }
     }
-    let verdict = |shows, doubt| {
-        Some(Verdict {
-            shows,
-            doubt,
-            anchor: anchor_q,
-        })
-    };
-    if with.min(without) > u32::from(MISMATCH_CAP) * (2 + n as u32 / 25) {
-        // Nothing fits. A read that reaches across the whole comparison shows something else.
-        return if available >= longest {
-            verdict(Shows::Other, 0.0)
-        } else {
-            None
-        };
-    }
-    if without_prior >= with_prior + MARGIN {
-        verdict(
-            Shows::Allele,
-            10f32.powf(-((without_prior - with_prior) as f32) / 10.0),
-        )
-    } else if with >= without + MARGIN {
-        let shows = if without_is_reference {
-            Shows::Reference
-        } else {
-            Shows::Other
-        };
-        verdict(shows, 0.0)
-    } else {
-        *undecided += 1;
-        None
-    }
+    (indels > 0 && !only_same_ins).then_some((cost, indels))
 }
 
 fn homopolymer_run(seq: &[u8], start: usize) -> (u8, usize) {
@@ -807,11 +933,6 @@ fn judge(
         .count();
     let forward = support.iter().filter(|m| !m.reverse).count();
     let reverse = count - forward;
-    let other_reverse = molecules
-        .iter()
-        .filter(|m| m.shows != Shows::Allele && m.reverse)
-        .count();
-    let other_forward = depth - count - other_reverse;
     let mut strands = artifact::StrandTable::default();
     for m in &molecules {
         strands.add(m.evidence.stratum, m.reverse, m.shows == Shows::Allele);
@@ -837,19 +958,27 @@ fn judge(
     // Site-to-site variation of the error rate widens the tail, and the reported score with it.
     let total = probs.iter().sum::<f64>();
     let (p, ln_p) = error_model::widen_scored_tail(p, ln_p, count, total, total, phi);
+    summary.indel_pvalues.push(p);
     let lperr = lperr_from_ln(ln_p, p);
     let corrected = (p * ctx.indel_tests as f64).min(1.0);
-    let mut filters = statistical_filters(cfg, depth, count, method, corrected, strand_p, sor);
+    // As for SNVs: an allele held by most of a long-read site's molecules is judged against all of
+    // them below, not against the few that remain.
+    let test_p = if cfg.reads == crate::config::ReadKind::Long && count > depth - count {
+        1.0
+    } else {
+        strand_p
+    };
+    let mut filters = statistical_filters(cfg, depth, count, method, corrected, test_p, sor);
     // Long reads: molecules that lean heavily to one strand relative to the site's reads are a
     // systematic error of the pore.
     if cfg.reads == crate::config::ReadKind::Long
         && !filters.contains(&"STRAND_BIAS")
-        && site_test::long_strand_bias(count, forward, depth, forward + other_forward, sor)
+        && site_test::long_strand_bias(&strand, test_p, cfg.artifact.sor_max, &cfg.tuning)
     {
         filters.push("STRAND_BIAS");
     }
     let other_depth = depth - ref_depth - count;
-    if is_messy_locus(cfg.reads, depth, count, other_depth) {
+    if is_messy_locus(cfg.reads, cfg.tuning.messy_other_share, depth, count, other_depth) {
         filters.push("MESSY_LOCUS");
     }
     let pos0 = locus.vcf.pos as u64 - 1;
@@ -899,11 +1028,14 @@ fn judge(
         link: None,
         haplotype_link: None,
     };
-    // Long reads: a small indel that may be held for a control may pass by linkage instead.
+    // Long reads: a small indel that may be held for a control, or an indel stopped only by the
+    // error test, may pass by haplotype linkage instead.
     let may_be_held = cfg.reads == crate::config::ReadKind::Long
         && tested.filters.is_empty()
-        && tested.event.bases().len() <= 2;
-    let wanted = crate::linkage::linkage_eligible(&tested) || may_be_held;
+        && (tested.event.bases().len() <= 2 || tested.run.is_some());
+    let wanted = crate::linkage::linkage_eligible(cfg, &tested)
+        || may_be_held
+        || crate::linkage::haplotype_linkage_eligible(cfg, &tested);
     let carriers = (cfg.linkage_rescue && wanted).then(|| {
         gathered
             .iter()
@@ -990,7 +1122,7 @@ fn gather(
             let mut undecided = 0;
             let verdict = classify(read, locus, &mut undecided);
             locus.undecided += undecided;
-            let Some(verdict) = verdict else {
+            let Some(mut verdict) = verdict else {
                 continue;
             };
             let realigned = verdict.shows == Shows::Allele && {
@@ -1003,6 +1135,34 @@ fn gather(
                 });
                 !events.contains(&locus.candidate.event)
             };
+            // A read whose alignment does not carry this allele may instead carry a different
+            // indel (or two slips) not among the top neighbours: let its own alignment compete as
+            // an alternative reading without the allele.
+            if realigned {
+                if let Some((own_cost, own_indels)) = own_cigar_cost(
+                    read,
+                    locus,
+                    chunk.seq,
+                    verdict.forward,
+                    verdict.anchor,
+                    verdict.compared,
+                ) {
+                    let without_prior = verdict
+                        .without_prior
+                        .min(own_cost + INDEL_PRIOR * own_indels);
+                    let without = verdict.without.min(own_cost);
+                    if without_prior >= verdict.with_prior + MARGIN {
+                        verdict.doubt =
+                            10f32.powf(-((without_prior - verdict.with_prior) as f32) / 10.0);
+                    } else if verdict.with >= without + MARGIN {
+                        verdict.shows = Shows::Other;
+                        verdict.doubt = 0.0;
+                    } else {
+                        locus.undecided += 1;
+                        continue;
+                    }
+                }
+            }
             let molecule = Molecule {
                 shows: verdict.shows,
                 reverse: record.is_reverse(),
@@ -1212,7 +1372,8 @@ pub(crate) fn call_indels(
 }
 
 /// Molecules of a control at each of `events` (sorted, left-aligned candidate
-/// alleles of this contig), and those showing the allele.
+/// alleles of this contig), and those showing the allele: one entry per event, zeros where the
+/// control has no locus for it.
 pub(crate) fn control_counts(
     control: &mut bam::IndexedReader,
     ctx: &ChunkContext,
@@ -1223,7 +1384,10 @@ pub(crate) fn control_counts(
     let caps = |positions: &[u32]| model.mismatch_caps(ctx.chunk.tid, positions, MISMATCH_CAP);
     let mut loci = Vec::with_capacity(events.len());
     let mut extra = Vec::with_capacity(events.len());
-    for &(event, combos) in events {
+    // Where each locus's counts go: an event with no locus keeps zero molecules, and the later
+    // events keep their own slots.
+    let mut slot = Vec::with_capacity(events.len());
+    for (k, &(event, combos)) in events.iter().enumerate() {
         if let Some(locus) = all
             .binary_search_by(|c| c.event.cmp(event))
             .ok()
@@ -1231,15 +1395,16 @@ pub(crate) fn control_counts(
         {
             loci.push(locus);
             extra.push(combos);
+            slot.push(k);
         }
     }
     observe_combinations(control, ctx, None, all, &mut loci, &caps, &extra)?;
-    let mut counts = vec![(0, 0); loci.len()];
+    let mut counts = vec![(0, 0); events.len()];
     gather(control, ctx, None, &mut loci, |i, locus| {
         let molecules = std::mem::take(&mut locus.molecules);
         let shown = |what: Shows| molecules.values().filter(|m| m.shows == what).count();
         let count = shown(Shows::Allele);
-        counts[i] = (count + shown(Shows::Reference) + shown(Shows::Other), count);
+        counts[slot[i]] = (count + shown(Shows::Reference) + shown(Shows::Other), count);
         Ok(())
     })?;
     Ok(counts)
@@ -1399,11 +1564,11 @@ mod tests {
     fn long_read_messy_locus_guard_respects_read_kind_and_af() {
         use crate::config::ReadKind;
         // Short reads are never filtered by MESSY_LOCUS.
-        assert!(!is_messy_locus(ReadKind::Short, 100, 10, 80));
+        assert!(!is_messy_locus(ReadKind::Short, 0.65, 100, 10, 80));
         // Long reads with >= 65% other_depth and other_depth > 2 * count are filtered.
-        assert!(is_messy_locus(ReadKind::Long, 100, 10, 65));
-        assert!(!is_messy_locus(ReadKind::Long, 100, 10, 64));
+        assert!(is_messy_locus(ReadKind::Long, 0.65, 100, 10, 65));
+        assert!(!is_messy_locus(ReadKind::Long, 0.65, 100, 10, 64));
         // Variants at >= 1/3 allele fraction (other_depth <= 2 * count) are preserved.
-        assert!(!is_messy_locus(ReadKind::Long, 626, 218, 408));
+        assert!(!is_messy_locus(ReadKind::Long, 0.65, 626, 218, 408));
     }
 }

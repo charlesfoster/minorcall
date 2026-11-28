@@ -10,7 +10,10 @@
 //! [`MAX_READ_DIFFERENCES`] sporadic mismatches or indels per aligned base; otherwise Q30. A mismatch
 //! or indel is sporadic when under [`SPORADIC_SHARE`] of the reads at its position show it, so true
 //! variants and divergent strains, even clustered minor ones, do not mark their reads or neighbours.
-//! quality. The error model then learns the rates of the two classes from the sample.
+//! Short reads keep both classes (their base-quality threshold is Q10), and the error model learns the
+//! two classes' rates from the sample. Long reads keep only the Q30 class: their threshold is Q20, so
+//! the doubtful bases are left out of the counts, which is how the rebuild was validated (README,
+//! "Constant base qualities").
 
 use crate::reference::{read_fasta, Reference};
 use anyhow::{bail, Context, Result};

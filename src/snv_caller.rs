@@ -319,6 +319,17 @@ pub(crate) fn distinct_count(keys: &mut Vec<u128>) -> usize {
 /// A sorted output line: position, REF, ALT, and the full record text.
 pub(crate) type RecordLine = (u64, String, String, String);
 
+/// Long-read SNV deferred for batched distant haplotype linkage at chunk end.
+struct PendingLongSnv {
+    query: linkage::SnvLinkQuery,
+    ref_base: u8,
+    ref_count: usize,
+    other_depth: usize,
+    filters: Vec<&'static str>,
+    info_prefix: String,
+    allele_fraction: String,
+}
+
 /// Per-chunk SNV state: the alignment cache and the buffers reused at every site.
 #[derive(Default)]
 pub(crate) struct SnvCaller {
@@ -332,6 +343,7 @@ pub(crate) struct SnvCaller {
     /// Long reads: molecules skipped at this base because it lies beside an alignment indel.
     indel_masked: Vec<u128>,
     del_scratch: Vec<u8>,
+    pending_long_link: Vec<PendingLongSnv>,
 }
 
 /// Long reads: filter a substitution `SPANNING_DEL` when at least this share of
@@ -347,7 +359,8 @@ struct SiteCounts<'a> {
     ref_base: u8,
     depth: usize,
     ref_count: usize,
-    forward: usize,
+    dom_base: u8,
+    dom_count: usize,
     spanning: usize,
     indel_masked: usize,
     site: &'a SiteContext,
@@ -382,8 +395,18 @@ impl SnvCaller {
         summary.usable_observations += depth as u64;
         *summary.depth_counts.entry(depth as u32).or_default() += 1;
         let site = model.site(chunk.seq, chunk.tid, pos);
-        let ref_count = observations.iter().filter(|o| o.base == ref_base).count();
-        let forward = observations.iter().filter(|o| !o.reverse).count();
+        let mut per_base = [0usize; 4];
+        for o in observations {
+            per_base[base_index(o.base)] += 1;
+        }
+        let ref_count = per_base[base_index(ref_base)];
+        let bases = [b'A', b'C', b'G', b'T'];
+        let (dom_idx, &dom_count) = per_base
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, &n)| n)
+            .expect("non-empty observations");
+        let dom_base = bases[dom_idx];
         let spanning = distinct_count(&mut self.spanning_del);
         let indel_masked = distinct_count(&mut self.indel_masked);
         let counts = SiteCounts {
@@ -392,7 +415,8 @@ impl SnvCaller {
             ref_base,
             depth,
             ref_count,
-            forward,
+            dom_base,
+            dom_count,
             spanning,
             indel_masked,
             site: &site,
@@ -605,27 +629,69 @@ impl SnvCaller {
         summary.candidate_alleles += 1;
         let reverse = count - forward;
         let alt_index = base_index(alt);
-        let site_scaled = model.probabilities(s.site, observations, alt_index, &mut self.probs);
+        let has_dominant_other =
+            s.dom_base != ref_base && s.dom_base != alt && s.dom_count * 2 > depth;
+        let dom_site = has_dominant_other
+            .then(|| model.site_with_base(ctx.chunk.seq, ctx.chunk.tid, pos, base_index(s.dom_base)));
+        let dominant = dom_site.as_ref().map(|ds| {
+            let w = s.dom_count as f64 / (ref_count + s.dom_count) as f64;
+            (ds, w)
+        });
+        let site_scaled = model.probabilities_with_dominant(
+            s.site,
+            dominant,
+            observations,
+            alt_index,
+            &mut self.probs,
+        );
         let (p, method, ln_p) = candidate_test(&self.probs, count);
         let total: f64 = self.probs.iter().sum();
         let (p, ln_p) = model.widen_scored(p, ln_p, count, total, site_scaled);
+        summary.snv_pvalues.push(p);
         let lperr = lperr_from_ln(ln_p, p);
         let corrected = (p * ctx.ntests as f64).min(1.0);
         let mut strands = artifact::StrandTable::default();
-        for o in observations
-            .iter()
-            .filter(|o| o.base == alt || o.base == ref_base)
-        {
+        for o in observations.iter().filter(|o| {
+            o.base == alt || o.base == ref_base || (has_dominant_other && o.base == s.dom_base)
+        }) {
             strands.add(o.evidence.stratum, o.reverse, o.base == alt);
         }
         let strand = strands.test();
         let (strand_p, sor) = (strand.p, strand.sor);
-        let mut filters = statistical_filters(cfg, depth, count, method, corrected, strand_p, sor);
-        if cfg.reads == ReadKind::Long
-            && !filters.contains(&"STRAND_BIAS")
-            && site_test::long_strand_bias(count, forward, depth, s.forward, sor)
-        {
-            filters.push("STRAND_BIAS");
+        let other_depth = depth - ref_count - count;
+        // The test above sets the allele against the reference molecules. For long reads, an allele
+        // held by most of the site's molecules leaves too few of them to say what split to expect (a
+        // handful of reference reads is mostly one-strand pore error): the test below, against all
+        // molecules, judges it.
+        let test_p = if cfg.reads == ReadKind::Long && count > depth - count {
+            1.0
+        } else {
+            strand_p
+        };
+        let mut filters = statistical_filters(cfg, depth, count, method, corrected, test_p, sor);
+        if cfg.reads == ReadKind::Long && !filters.contains(&"STRAND_BIAS") {
+            let long_strand = if other_depth > 0 {
+                let mut all_strands = artifact::StrandTable::default();
+                for o in observations {
+                    all_strands.add(o.evidence.stratum, o.reverse, o.base == alt);
+                }
+                all_strands.test()
+            } else {
+                strand
+            };
+            let long_other_p = if count > depth - count {
+                1.0
+            } else {
+                long_strand.p
+            };
+            if site_test::long_strand_bias(
+                &long_strand,
+                long_other_p,
+                cfg.artifact.sor_max,
+                &cfg.tuning,
+            ) {
+                filters.push("STRAND_BIAS");
+            }
         }
         let mut read_end = false;
         let artifact_info = artifact_info(summary, sor, &filters, || {
@@ -649,32 +715,33 @@ impl SnvCaller {
         // A haplotype's own read geometry is not an artefact: an allele whose
         // molecules carry another minor allele nearby is exempt.
         let mut exemption = String::new();
-        if linkage::exemption_eligible(cfg, &filters, count, depth, strand.balance) {
-            if let Some(link) = linkage::snv_linkage(pileup, ctx, pos, alt) {
+        if linkage::exemption_eligible(cfg, &filters, count, forward, depth, strand.balance) {
+            let need_both_strands = filters.contains(&"ERROR_TEST");
+            if let Some(link) = linkage::snv_linkage(pileup, ctx, pos, alt, need_both_strands) {
                 exemption = format!(";LINKX={};LINKXF={}", link.info(), filters.join("&"));
                 filters.clear();
             }
         }
         let spanning = s.spanning;
         let excluded = spanning + s.indel_masked;
-        if cfg.reads == ReadKind::Long && excluded > 0 {
+        if cfg.reads == ReadKind::Long {
             let all = (depth + excluded) as f64;
-            if excluded as f64 / all >= LONG_SPANNING_DEL_MIN_SHARE
-                && (count as f64 / all) < LONG_SPANNING_DEL_MAX_AF
+            let af_all = count as f64 / all;
+            let spanning_del = excluded > 0
+                && excluded as f64 / all >= LONG_SPANNING_DEL_MIN_SHARE
+                && af_all < LONG_SPANNING_DEL_MAX_AF;
+            if spanning_del
+                || ctx.indel_model.compensating_indel(
+                    ctx.chunk.tid,
+                    ctx.chunk.seq,
+                    pos as usize,
+                    alt,
+                    af_all,
+                )
             {
                 filters.push("SPANNING_DEL");
             }
         }
-        summary
-            .af_bands
-            .observe(false, &mut filters, count, depth, cfg.min_af);
-        tally_artifact_filters(summary, &filters);
-        if filters.is_empty() {
-            summary.pass_alleles += 1;
-        }
-        filters.sort_unstable();
-        let (filter, as_filter) = filter_fields(&filters);
-        let other_depth = depth - ref_count - count;
         let allele_fraction = format!("{:.8}", count as f64 / depth as f64);
         let span_info = if spanning > 0 {
             format!(
@@ -684,23 +751,144 @@ impl SnvCaller {
         } else {
             String::new()
         };
-        let info = format!(
-            "DP={depth};AD={ref_count},{count};OD={other_depth};AF={allele_fraction};PERR={p:.8e};PCORR={corrected:.8e};LPERR={lperr:.4};PMETHOD={method};SBP={strand_p:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};{artifact_info}{span_info}{exemption};AS_FILTER={as_filter}",
+        let info_prefix = format!(
+            "DP={depth};AD={ref_count},{count};OD={other_depth};AF={allele_fraction};PERR={p:.8e};PCORR={corrected:.8e};LPERR={lperr:.4};PMETHOD={method};SBP={strand_p:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};{artifact_info}{span_info}",
             sum_bq / count as f64,
             sum_mq / count as f64,
             sum_aq / count as f64,
         );
+        if linkage::long_snv_linkage_eligible(cfg, &filters, count, forward, depth, strand.balance)
+        {
+            self.pending_long_link.push(PendingLongSnv {
+                query: linkage::SnvLinkQuery {
+                    pos,
+                    alt,
+                    count,
+                    depth,
+                },
+                ref_base,
+                ref_count,
+                other_depth,
+                filters,
+                info_prefix,
+                allele_fraction,
+            });
+            return None;
+        }
+        Self::finish_record(
+            cfg,
+            id,
+            pos,
+            ref_base,
+            alt,
+            depth,
+            ref_count,
+            count,
+            other_depth,
+            &allele_fraction,
+            &info_prefix,
+            &exemption,
+            filters,
+            summary,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_record(
+        cfg: &crate::config::CallerConfig,
+        id: &str,
+        pos: u64,
+        ref_base: u8,
+        alt: u8,
+        depth: usize,
+        ref_count: usize,
+        count: usize,
+        other_depth: usize,
+        allele_fraction: &str,
+        info_prefix: &str,
+        exemption: &str,
+        mut filters: Vec<&'static str>,
+        summary: &mut CallSummary,
+    ) -> Option<RecordLine> {
+        summary
+            .af_bands
+            .observe(false, &mut filters, count, depth, cfg.min_af);
+        tally_artifact_filters(summary, &filters);
+        if filters.is_empty() {
+            summary.pass_alleles += 1;
+        }
+        filters.sort_unstable();
+        let (filter, as_filter) = filter_fields(&filters);
         if !(cfg.emit_filtered || filter == "PASS") {
             return None;
         }
+        let info = format!("{info_prefix}{exemption};AS_FILTER={as_filter}");
         let (keys, lead) = site_test::format_keys(site_test::genotype(cfg, count, depth));
         Some((
             pos + 1,
             (ref_base as char).to_string(),
             (alt as char).to_string(),
-            format!("{id}\t{}\t.\t{}\t{}\t.\t{filter}\t{info}\t{keys}\t{lead}{depth}:{ref_count},{count}:{other_depth}:{allele_fraction}",
-                pos + 1, ref_base as char, alt as char),
+            format!(
+                "{id}\t{}\t.\t{}\t{}\t.\t{filter}\t{info}\t{keys}\t{lead}{depth}:{ref_count},{count}:{other_depth}:{allele_fraction}",
+                pos + 1,
+                ref_base as char,
+                alt as char
+            ),
         ))
+    }
+
+    /// Resolve deferred long-read SNV haplotype linkage tests in one batched BAM pass and emit
+    /// their final records.
+    pub(crate) fn finish_chunk(
+        &mut self,
+        bam: &mut rust_htslib::bam::IndexedReader,
+        ctx: &ChunkContext,
+        summary: &mut CallSummary,
+        records: &mut Vec<RecordLine>,
+    ) -> Result<()> {
+        if self.pending_long_link.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending_long_link);
+        let queries: Vec<linkage::SnvLinkQuery> = pending
+            .iter()
+            .map(|p| linkage::SnvLinkQuery {
+                pos: p.query.pos,
+                alt: p.query.alt,
+                count: p.query.count,
+                depth: p.query.depth,
+            })
+            .collect();
+        let links = linkage::snv_haplotype_linkage_batch(bam, ctx, &queries)?;
+        for (mut p, link) in pending.into_iter().zip(links) {
+            let exemption = if let Some(link) = link {
+                p.filters.sort_unstable();
+                let lifted = p.filters.join("&");
+                p.filters.clear();
+                format!(";LINKX={};LINKXF={lifted}", link.info())
+            } else {
+                String::new()
+            };
+            if let Some(line) = Self::finish_record(
+                ctx.cfg,
+                ctx.chunk.id,
+                p.query.pos,
+                p.ref_base,
+                p.query.alt,
+                p.query.depth,
+                p.ref_count,
+                p.query.count,
+                p.other_depth,
+                &p.allele_fraction,
+                &p.info_prefix,
+                &exemption,
+                p.filters,
+                summary,
+            ) {
+                records.push(line);
+            }
+        }
+        Ok(())
     }
 }
 

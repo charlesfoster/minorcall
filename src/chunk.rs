@@ -86,6 +86,8 @@ pub(crate) fn process_chunk(
             &mut records,
         )?;
     }
+    drop(pileups);
+    snv.finish_chunk(bam, ctx, &mut summary, &mut records)?;
     if !controls.is_empty() {
         // Each SNV that passes in the sample is counted in the controls.
         let mut kept = Vec::with_capacity(records.len());

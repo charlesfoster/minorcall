@@ -88,6 +88,7 @@ impl DepthProfile {
                     scope.spawn(move || -> Result<Vec<(usize, Vec<u32>, u64)>> {
                         let mut r = bam::IndexedReader::from_path(bam_path)
                             .with_context(|| format!("opening indexed BAM {}", bam_path.display()))?;
+                        let _ = r.set_threads(bam_io::extra_threads(workers));
                         let mut mine = Vec::new();
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);

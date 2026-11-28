@@ -187,6 +187,9 @@ pub struct Report<'a> {
     pub platform: String,
     /// Long reads: chemistry, basecaller and aligner lines (`Provenance::describe_lines`).
     pub provenance: Vec<String>,
+    /// What had to be guessed about the platform and what to pass to settle it
+    /// (`ReadDetection::notices`).
+    pub platform_notices: Vec<String>,
     /// `--platform hifi` or a PacBio BAM.
     pub hifi: bool,
     /// PacBio BAM whose high indel rate or `map-pb` preset points to legacy CCS/CLR rather than HiFi.
@@ -278,6 +281,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
     // Preparation steps actually taken, one line each.
     let mut prepare: Vec<String> = vec![format!("{} reads: {}", style.ok(), report.platform)];
     prepare.extend(report.provenance.iter().map(|line| format!("  {line}")));
+    prepare.extend(report.platform_notices.iter().map(|line| format!("  note: {line}")));
     if let Some(c) = &s.snv_calibration {
         prepare.push(format!(
             "{} SNV error rates learned from {} sites (observed / nominal error {:.2})",
@@ -846,6 +850,7 @@ mod tests {
             long_reads: false,
             platform: "Illumina (short reads), from paired reads".to_owned(),
             provenance: Vec::new(),
+            platform_notices: Vec::new(),
             hifi: false,
             hifi_legacy_indels: false,
             small_indels_held: false,

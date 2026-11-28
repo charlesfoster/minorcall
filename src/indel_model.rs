@@ -327,6 +327,9 @@ pub struct IndelModelSummary {
 pub(crate) struct IndelModel {
     /// Candidates of each BAM contig, sorted by start.
     candidates: Vec<Vec<Candidate>>,
+    /// Per contig, largest `span_end - event.start` among short (`<= COMPENSATING_MAX_LEN`)
+    /// candidates, for bounded lookup in [`Self::compensating_indel`].
+    max_short_span: Vec<usize>,
     /// Cautious upper rate per fold, fitted on the other folds.
     upper: Vec<Table<f64>>,
     phi: [[f64; DISPERSION_CLASSES]; 2],
@@ -381,6 +384,67 @@ impl IndelModel {
 
     pub(crate) fn candidates(&self, tid: u32) -> &[Candidate] {
         self.candidates.get(tid as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// Long reads: whether `(pos, alt)` at `snv_af_all` (alt / all covering molecules) sits at the
+    /// exact shifted boundary of a common short (`<= 3` bp) indel where a compensating opposite-sign
+    /// homopolymer slip cancels the net length change so the aligner writes a gapless substitution.
+    pub(crate) fn compensating_indel(
+        &self,
+        tid: u32,
+        seq: &[u8],
+        pos: usize,
+        alt: u8,
+        snv_af_all: f64,
+    ) -> bool {
+        const MAX_LEN: usize = 3;
+        const MIN_INDEL_AF: f64 = 0.12;
+        const MAX_SNV_RATIO: f64 = 0.45;
+        let list = self.candidates(tid);
+        if list.is_empty() {
+            return false;
+        }
+        let max_span = self.max_short_span.get(tid as usize).copied().unwrap_or(0);
+        let hi = list.partition_point(|c| c.event.start <= pos + MAX_LEN);
+        let lo_bound = pos.saturating_sub(max_span + MAX_LEN);
+        for c in list[..hi].iter().rev() {
+            if c.event.start < lo_bound {
+                break;
+            }
+            let bases = c.event.bases();
+            let len = bases.len();
+            if len == 0 || len > MAX_LEN {
+                continue;
+            }
+            let raw_af = f64::from(c.raw_spanning) / f64::from(c.spanning.max(1));
+            let iaf = match c.run {
+                Some(r) if r.carries() => raw_af.max(r.af),
+                Some(_) => continue,
+                None => raw_af,
+            };
+            if iaf < MIN_INDEL_AF || snv_af_all > MAX_SNV_RATIO * iaf {
+                continue;
+            }
+            let ev_start = c.event.start;
+            let sp_end = c.span_end;
+            let matches = if c.event.is_insertion() {
+                (pos < ev_start
+                    && pos + len >= ev_start
+                    && alt.eq_ignore_ascii_case(&bases[pos + len - ev_start]))
+                    || (pos >= sp_end
+                        && pos < sp_end + len
+                        && alt.eq_ignore_ascii_case(&bases[(pos - ev_start) % len]))
+            } else {
+                ev_start <= pos + 1
+                    && pos <= sp_end
+                    && ((pos + len < seq.len() && alt.eq_ignore_ascii_case(&seq[pos + len]))
+                        || (pos >= len && alt.eq_ignore_ascii_case(&seq[pos - len])))
+            };
+            if matches {
+                return true;
+            }
+        }
+        false
     }
 
     /// Probability that a molecule without the allele shows an event of its class at its site.
@@ -618,6 +682,7 @@ fn scan_all(
     let work = || -> Result<Vec<(usize, Scan)>> {
         let mut reader = bam::IndexedReader::from_path(bam_path)
             .with_context(|| format!("opening indexed BAM {}", bam_path.display()))?;
+        let _ = reader.set_threads(crate::bam_io::extra_threads(cfg.threads));
         let mut mine = Vec::new();
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
@@ -1030,27 +1095,39 @@ pub(crate) fn train(
             sites[kind][class] += count;
         }
     }
+    let censoring = Censoring {
+        cap: censor,
+        contamination: CONTAMINATION,
+    };
+    let class_cap = |class: usize| {
+        if matches!(class, 0 | 4 | 6) {
+            f64::INFINITY
+        } else {
+            RUN_DISPERSION_MAX
+        }
+    };
     let mut phi = [[0.0; DISPERSION_CLASSES]; 2];
     for kind in 0..2 {
+        // A class with too few sites borrows from its neighbour in the run-length order, or, for the
+        // others, from the one-base class; when that class is itself short of sites, from all the
+        // kind's sites together. The class cap applies to a borrowed value as to a fitted one.
+        let pooled_sites: u64 = sites[kind].iter().sum();
+        let pooled = if pooled_sites >= MIN_DISPERSION_SITES {
+            estimate_dispersion_censored(stats[kind].iter().flatten().copied(), &censoring)
+        } else {
+            0.0
+        };
         for class in 0..DISPERSION_CLASSES {
-            phi[kind][class] = if sites[kind][class] >= MIN_DISPERSION_SITES {
-                estimate_dispersion_censored(
-                    stats[kind][class].iter().copied(),
-                    &Censoring {
-                        cap: censor,
-                        contamination: CONTAMINATION,
-                    },
-                )
-                .min(if matches!(class, 0 | 4 | 6) {
-                    f64::INFINITY
-                } else {
-                    RUN_DISPERSION_MAX
-                })
+            let value = if sites[kind][class] >= MIN_DISPERSION_SITES {
+                estimate_dispersion_censored(stats[kind][class].iter().copied(), &censoring)
             } else if (1..4).contains(&class) {
                 phi[kind][class - 1]
-            } else {
+            } else if class != 0 && sites[kind][0] >= MIN_DISPERSION_SITES {
                 phi[kind][0]
+            } else {
+                pooled
             };
+            phi[kind][class] = value.min(class_cap(class));
         }
     }
 
@@ -1065,8 +1142,19 @@ pub(crate) fn train(
         target.dispersion = phi[kind];
         target.dispersion_sites = sites[kind];
     }
+    let max_short_span = candidates
+        .iter()
+        .map(|list| {
+            list.iter()
+                .filter(|c| c.event.bases().len() <= 3)
+                .map(|c| c.span_end.saturating_sub(c.event.start))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
     Ok(IndelModel {
         candidates,
+        max_short_span,
         upper: fitted.into_iter().map(|(_, upper)| upper).collect(),
         phi,
         common,

@@ -288,6 +288,14 @@ impl StrandTable {
                 p: 1.0,
                 sor: strand_odds_ratio(0, 0, fw, rv),
                 balance: 1.0,
+                informative_alt: 0,
+                informative_alt_fw: 0,
+                expected_fw: if fw + rv > 0 {
+                    fw as f64 / (fw + rv) as f64
+                } else {
+                    0.5
+                },
+                site_balance: 1.0,
             };
         }
         let other: usize = informative.iter().map(|t| t[0] + t[1]).sum();
@@ -296,13 +304,13 @@ impl StrandTable {
             .fold((0, 0), |(f, r), t| (f + t[2], r + t[3]));
         // The other molecules' forward share in each stratum, weighted by the
         // alternate molecules there: the split the alternate should show.
-        let expected_fw: f64 = informative
+        let other_fw: f64 = informative
             .iter()
             .map(|t| (t[2] + t[3]) as f64 / alt as f64 * t[0] as f64 / (t[0] + t[1]) as f64)
             .sum();
         let sor = odds_ratio_of(
-            other as f64 * expected_fw,
-            other as f64 * (1.0 - expected_fw),
+            other as f64 * other_fw,
+            other as f64 * (1.0 - other_fw),
             alt_fw as f64,
             alt_rv as f64,
         );
@@ -314,19 +322,46 @@ impl StrandTable {
             stats::mantel_haenszel(&informative)
         };
         // The scarcer strand's alternate molecules over the number expected there.
-        let expected = |share: f64| alt as f64 * share;
-        let balance = (alt_fw as f64 / expected(expected_fw))
-            .min(alt_rv as f64 / expected(1.0 - expected_fw))
-            .clamp(0.0, 1.0);
+        let ratio_balance = |share: f64| {
+            let b = (alt_fw as f64 / (alt as f64 * share))
+                .min(alt_rv as f64 / (alt as f64 * (1.0 - share)))
+                .clamp(0.0, 1.0);
+            if b.is_nan() {
+                1.0
+            } else {
+                b
+            }
+        };
+        let balance = ratio_balance(other_fw);
+        // All molecules' forward share in each stratum, weighted by the alternate
+        // molecules there: equal to the site's forward share without --primers.
+        let expected_fw: f64 = if informative.iter().all(|t| t[1] == 0 && t[3] == 0) {
+            1.0
+        } else {
+            informative
+                .iter()
+                .map(|t| {
+                    let n = t[0] + t[1] + t[2] + t[3];
+                    (t[2] + t[3]) as f64 / alt as f64 * (t[0] + t[2]) as f64 / n as f64
+                })
+                .sum::<f64>()
+                .clamp(0.0, 1.0)
+        };
+        let site_balance = ratio_balance(expected_fw);
         StrandResult {
             p,
             sor,
-            balance: if balance.is_nan() { 1.0 } else { balance },
+            balance,
+            informative_alt: alt,
+            informative_alt_fw: alt_fw,
+            expected_fw,
+            site_balance,
         }
     }
 }
 
 /// The stratified strand test of one allele.
+#[derive(Clone, Copy)]
 pub(crate) struct StrandResult {
     pub(crate) p: f64,
     pub(crate) sor: f64,
@@ -334,6 +369,15 @@ pub(crate) struct StrandResult {
     /// molecules' split predicts there (at most 1): near zero when the allele
     /// is on one strand only.
     pub(crate) balance: f64,
+    /// Total and forward alternate molecules across the informative strata.
+    pub(crate) informative_alt: usize,
+    pub(crate) informative_alt_fw: usize,
+    /// All molecules' forward share across informative strata, weighted by
+    /// alternate molecules per stratum.
+    pub(crate) expected_fw: f64,
+    /// Alternate molecules on the scarcer strand over the number `expected_fw`
+    /// predicts there (at most 1).
+    pub(crate) site_balance: f64,
 }
 
 /// Everything computed about one alternate allele.

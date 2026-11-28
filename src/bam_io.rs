@@ -97,8 +97,15 @@ pub(crate) fn mask_indel_neighbors(record: &Record, errors: &mut [u16], sentinel
     });
 }
 
+/// Extra BGZF decompression threads for each reader of a run with `workers` parallel workers:
+/// what the cores leave over, at most three. Decompression is most of the time of a pass over a
+/// BAM, and it does not change the records or their order.
+pub(crate) fn extra_threads(workers: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (cores / workers.max(1)).saturating_sub(1).min(3)
+}
+
 /// Whether `qpos` lies within `margin` query bases of an internal alignment indel.
-#[cfg(test)]
 pub(crate) fn beside_indel(record: &Record, qpos: usize, margin: usize) -> bool {
     if margin == 0 {
         return false;

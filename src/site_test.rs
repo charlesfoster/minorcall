@@ -1,6 +1,7 @@
 //! The allele-count tail test and filter bookkeeping shared by SNV and indel calling.
 
 use crate::config::CallerConfig;
+use crate::platform::PlatformTuning;
 use crate::stats;
 use crate::summary::CallSummary;
 
@@ -110,30 +111,30 @@ pub(crate) fn statistical_filters(
 /// Long reads: systematic pore errors lean strongly to one strand relative to
 /// the reads covering the site, whereas an arbitrary low-count cutoff filters
 /// genuinely two-stranded minor alleles (`7:9`, `16:8`, `17:8`) when a site is
-/// only mildly strand-skewed.
-pub(crate) const LONG_STRAND_ALPHA: f64 = 0.05;
-pub(crate) const LONG_STRAND_MIN_SHARE: f64 = 0.5;
-pub(crate) const LONG_STRAND_SKEW_SOR: f64 = 2.0;
-
+/// only mildly strand-skewed. The thresholds are `PlatformTuning::strand_alpha`,
+/// `strand_min_share` and `strand_skew_sor`.
 /// Whether a long-read allele shows a one-strand skew strong enough to be a
 /// systematic pore error rather than sampling fluctuation.
+///
+/// `other_p` is the stratified Fisher p-value against the other molecules when the allele is a
+/// minor allele (preventing biased minor alleles from diluting the site's expected strand split),
+/// or `1.0` when the allele is in the majority.
 pub(crate) fn long_strand_bias(
-    count: usize,
-    forward: usize,
-    depth: usize,
-    site_forward_count: usize,
-    sor: f64,
+    strand: &crate::artifact::StrandResult,
+    other_p: f64,
+    sor_max: f64,
+    tuning: &PlatformTuning,
 ) -> bool {
-    if depth == 0 || count == 0 {
+    let count = strand.informative_alt;
+    let forward = strand.informative_alt_fw;
+    if count == 0 {
         return false;
     }
-    let reverse = count.saturating_sub(forward);
-    let site_forward = site_forward_count as f64 / depth as f64;
-    let expected = count as f64 * site_forward;
-    let large = (forward as f64) < LONG_STRAND_MIN_SHARE * expected
-        || (reverse as f64) < LONG_STRAND_MIN_SHARE * (count as f64 - expected);
-    (sor > LONG_STRAND_SKEW_SOR || large)
-        && stats::binomial_two_sided(forward, count, site_forward) < LONG_STRAND_ALPHA
+    let one_strand_extreme = (forward == 0 || forward == count) && count >= 5 && strand.sor > sor_max;
+    one_strand_extreme
+        || ((strand.sor > tuning.strand_skew_sor || strand.site_balance < tuning.strand_min_share)
+            && (stats::binomial_two_sided(forward, count, strand.expected_fw) < tuning.strand_alpha
+                || other_p < tuning.strand_alpha))
 }
 
 /// The strand odds ratio and, for statistically significant alleles, the
@@ -167,18 +168,99 @@ pub(crate) fn filter_fields(filters: &[&str]) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifact::StrandTable;
+    use crate::config::ReadKind;
+    use crate::preflight::{Chemistry, Platform};
+
+    fn nanopore() -> PlatformTuning {
+        PlatformTuning::new(ReadKind::Long, Platform::Nanopore, Chemistry::Unspecified)
+    }
+
+    fn check_unstratified(
+        count: usize,
+        forward: usize,
+        depth: usize,
+        site_forward_count: usize,
+        sor: f64,
+    ) -> bool {
+        let expected_fw = site_forward_count as f64 / depth as f64;
+        let reverse = count - forward;
+        let balance = (forward as f64 / (count as f64 * expected_fw))
+            .min(reverse as f64 / (count as f64 * (1.0 - expected_fw)))
+            .clamp(0.0, 1.0);
+        let site_balance = if balance.is_nan() { 1.0 } else { balance };
+        let res = crate::artifact::StrandResult {
+            p: 1.0,
+            sor,
+            balance: site_balance,
+            informative_alt: count,
+            informative_alt_fw: forward,
+            expected_fw,
+            site_balance,
+        };
+        long_strand_bias(&res, 1.0, 3.0, &nanopore())
+    }
+
+    fn from_table(strata: &[(u32, usize, usize, usize, usize)]) -> (crate::artifact::StrandResult, bool) {
+        let mut table = StrandTable::default();
+        let (mut other_tot, mut alt_tot) = (0usize, 0usize);
+        for &(stratum, ref_fw, ref_rv, alt_fw, alt_rv) in strata {
+            other_tot += ref_fw + ref_rv;
+            alt_tot += alt_fw + alt_rv;
+            for _ in 0..ref_fw {
+                table.add(stratum, false, false);
+            }
+            for _ in 0..ref_rv {
+                table.add(stratum, true, false);
+            }
+            for _ in 0..alt_fw {
+                table.add(stratum, false, true);
+            }
+            for _ in 0..alt_rv {
+                table.add(stratum, true, true);
+            }
+        }
+        let r = table.test();
+        let other_p = if alt_tot > other_tot { 1.0 } else { r.p };
+        let flag = long_strand_bias(&r, other_p, 3.0, &nanopore());
+        (r, flag)
+    }
 
     #[test]
     fn long_strand_bias_flags_one_strand_errors_and_spares_balanced_minor_alleles() {
         // Low-count strictly one-stranded (6:0, SOR=3.91) and biased moderate-count (9:30,
         // SOR=2.36) calls are still caught without a count < 30 cutoff.
-        assert!(long_strand_bias(6, 6, 120, 58, 3.91));
-        assert!(long_strand_bias(39, 9, 400, 192, 2.36));
-        assert!(long_strand_bias(39, 9, 400, 175, 2.36));
+        assert!(check_unstratified(6, 6, 120, 58, 3.91));
+        assert!(check_unstratified(39, 9, 400, 192, 2.36));
+        assert!(check_unstratified(39, 9, 400, 175, 2.36));
 
         // Two-stranded minor alleles at slightly skewed sites are not filtered.
-        assert!(!long_strand_bias(16, 7, 100, 75, 0.50));
-        assert!(!long_strand_bias(25, 17, 125, 45, 1.72));
-        assert!(!long_strand_bias(24, 16, 120, 48, 1.29));
+        assert!(!check_unstratified(16, 7, 100, 75, 0.50));
+        assert!(!check_unstratified(25, 17, 125, 45, 1.72));
+        assert!(!check_unstratified(24, 16, 120, 48, 1.29));
+    }
+
+    #[test]
+    fn long_strand_bias_respects_amplicon_stratification() {
+        // Amplicon-dropout true variant: stranded in stratum 1 only, where both alt and ref
+        // are forward-skewed; pooled looks biased, stratified is spared.
+        let (_, pooled_dropout) = from_table(&[(0, 210, 210, 50, 2)]);
+        assert!(pooled_dropout);
+        let (_, stratified_dropout) = from_table(&[(1, 200, 10, 50, 2), (2, 10, 200, 0, 0)]);
+        assert!(!stratified_dropout);
+
+        // Genuine one-strand pore error within a balanced amplicon, even with another
+        // uninvolved skewed amplicon present, is caught.
+        let (_, pore_error) = from_table(&[(1, 100, 100, 20, 0), (2, 200, 0, 0, 0)]);
+        assert!(pore_error);
+
+        // Balanced high-AF / consensus variant with one-stranded reference errors is spared.
+        let (_, consensus_variant) = from_table(&[(1, 14, 0, 460, 470)]);
+        assert!(!consensus_variant);
+
+        // Fixed 100% variant on a one-stranded amplicon has no informative strata and is spared.
+        let (fixed_res, fixed_flag) = from_table(&[(1, 0, 0, 50, 0)]);
+        assert_eq!(fixed_res.informative_alt, 0);
+        assert!(!fixed_flag);
     }
 }

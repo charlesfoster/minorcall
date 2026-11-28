@@ -100,6 +100,8 @@ pub struct CallerConfig {
     pub artifact: artifact::ArtifactConfig,
     /// Control BAMs (same reference): alleles a control also carries are filtered `IN_CONTROL`.
     pub controls: Vec<std::path::PathBuf>,
+    /// The settings that depend on the platform and chemistry (see [`crate::platform`]).
+    pub tuning: crate::platform::PlatformTuning,
 }
 
 impl Default for CallerConfig {
@@ -127,6 +129,7 @@ impl Default for CallerConfig {
             profile: None,
             artifact: artifact::ArtifactConfig::default(),
             controls: Vec::new(),
+            tuning: crate::platform::PlatformTuning::default(),
         }
     }
 }

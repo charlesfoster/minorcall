@@ -103,6 +103,8 @@ mod tests {
             sampled_reads: 1_000,
             provenance: provenance(&[], &[], &BTreeSet::new()),
             qualities: BaseQualities::Informative,
+            chemistry: Chemistry::Unspecified,
+            platform_given: false,
         };
         let clean = detection(0.3, "read-group PL:PACBIO");
         assert!(!clean.hifi_legacy_indels());
@@ -130,8 +132,44 @@ pub enum Platform {
     Nanopore,
     /// PacBio HiFi: long-read models.
     HiFi,
+    /// PacBio continuous long reads (CLR) and other PacBio reads with frequent indel errors.
+    Clr,
     /// Told only from read length or indel rate, which say short or long but not the platform.
     Unknown,
+}
+
+/// Nanopore pore and flow cell chemistry, as given with `--platform ont-r9`/`ont-r10` or read from
+/// the header and read names. Other platforms have none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chemistry {
+    /// R9.4.1 and earlier: frequent homopolymer indel errors.
+    R9,
+    /// R10.4.1 and later.
+    R10,
+    /// Not given and not in the header or read names.
+    Unspecified,
+}
+
+impl Chemistry {
+    /// From a provenance chemistry value such as `R9.4.1` or `R10.4.1`.
+    pub fn from_provenance(value: &str) -> Self {
+        let v = value.trim().to_ascii_uppercase();
+        if v.starts_with("R10") {
+            Self::R10
+        } else if v.starts_with("R9") {
+            Self::R9
+        } else {
+            Self::Unspecified
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::R9 => "R9",
+            Self::R10 => "R10",
+            Self::Unspecified => "unspecified",
+        }
+    }
 }
 
 /// What the reads were taken to be, and why.
@@ -150,6 +188,10 @@ pub struct ReadDetection {
     /// no call depends on it.
     pub provenance: Provenance,
     pub qualities: BaseQualities,
+    /// Nanopore chemistry: given (`--platform ont-r9`/`ont-r10`) or read from the provenance.
+    pub chemistry: Chemistry,
+    /// Whether `--platform` named the platform (otherwise it was told from the BAM).
+    pub platform_given: bool,
 }
 
 /// Whether the base qualities of the sampled reads tell good bases from bad.
@@ -222,6 +264,31 @@ impl ReadDetection {
             && (self.indels_per_kb >= 5.0 || self.evidence.contains("map-pb"))
     }
 
+    /// The settings for these reads (see [`crate::platform`]).
+    pub fn tuning(&self) -> crate::platform::PlatformTuning {
+        crate::platform::PlatformTuning::new(self.reads, self.platform, self.chemistry)
+    }
+
+    /// What the run had to guess, for the report and the audit: the platform when only read
+    /// length or indel rate told it, and the Nanopore chemistry when neither the options, the
+    /// header nor the read names give it. Each says what to pass to settle it.
+    pub fn notices(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.platform == Platform::Unknown {
+            out.push(format!(
+                "the platform is not in the BAM header: the reads were taken to be {} from {}; pass --platform (illumina, ont-r9, ont-r10, hifi or clr) to settle it",
+                if self.reads == ReadKind::Long { "long" } else { "short" },
+                self.evidence
+            ));
+        } else if self.platform == Platform::Nanopore && self.chemistry == Chemistry::Unspecified {
+            out.push(
+                "the Nanopore chemistry is not in the header or read names; pass --platform ont-r9 or ont-r10 for settings fitted to it"
+                    .to_owned(),
+            );
+        }
+        out
+    }
+
     /// One line for reports: platform, the evidence and the measured indel rate.
     pub fn describe(&self) -> String {
         let what = match (self.platform, self.reads) {
@@ -231,6 +298,7 @@ impl ReadDetection {
                 "PacBio long reads (long-read models; elevated indel rate suggests non-HiFi/legacy CCS or CLR)"
             }
             (Platform::HiFi, _) => "PacBio HiFi (long-read models)",
+            (Platform::Clr, _) => "PacBio CLR (long-read models)",
             (Platform::Unknown, ReadKind::Short) => "short reads (Illumina models)",
             (Platform::Unknown, ReadKind::Long) => "long reads (long-read models)",
         };
@@ -256,7 +324,11 @@ impl ReadDetection {
 /// reads 0.1 to 0.3. The rate counts only indel alleles carried by under half of the sampled reads
 /// spanning them, so a reference far from the sample, whose fixed indels every read shows, does
 /// not raise it. The rate and read length are measured in every case, for the report.
-pub fn detect_platform(bam_path: &Path, forced: Option<Platform>) -> Result<ReadDetection> {
+pub fn detect_platform(
+    bam_path: &Path,
+    forced: Option<Platform>,
+    forced_chemistry: Option<Chemistry>,
+) -> Result<ReadDetection> {
     let mut reader = bam::Reader::from_path(bam_path)?;
     let header = bam::Header::from_template(reader.header()).to_hashmap();
     let mut paired = false;
@@ -414,12 +486,20 @@ pub fn detect_platform(bam_path: &Path, forced: Option<Platform>) -> Result<Read
     };
     let reads = match platform {
         Platform::Illumina => ReadKind::Short,
-        Platform::Nanopore | Platform::HiFi => ReadKind::Long,
+        Platform::Nanopore | Platform::HiFi | Platform::Clr => ReadKind::Long,
         Platform::Unknown if median_aligned_length > LONG_READ_MIN_MEDIAN || error_rate => {
             ReadKind::Long
         }
         Platform::Unknown => ReadKind::Short,
     };
+    let provenance = provenance(&header_records("RG"), &header_records("PG"), &name_models);
+    let chemistry = forced_chemistry.unwrap_or_else(|| {
+        if platform == Platform::Nanopore {
+            Chemistry::from_provenance(&provenance.chemistry.value)
+        } else {
+            Chemistry::Unspecified
+        }
+    });
     Ok(ReadDetection {
         reads,
         platform,
@@ -427,8 +507,10 @@ pub fn detect_platform(bam_path: &Path, forced: Option<Platform>) -> Result<Read
         indels_per_kb: rate_per_kb,
         median_aligned_length,
         sampled_reads: spans.len(),
-        provenance: provenance(&header_records("RG"), &header_records("PG"), &name_models),
+        provenance,
         qualities: BaseQualities::from_histogram(&quality_histogram),
+        chemistry,
+        platform_given: forced.is_some(),
     })
 }
 

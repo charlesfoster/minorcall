@@ -116,8 +116,8 @@ pub(crate) fn assess(
 }
 
 /// Molecules of a control with a usable base at `pos`, and those showing `alt`.
-/// Mates that disagree are left out, as in the sample; bases from primers or
-/// beside a long split-read junction are excluded as in the sample.
+/// Mates that disagree are left out, as in the sample; bases from primers, beside a long
+/// split-read junction or beside an indel of the same long read are excluded as in the sample.
 pub(crate) fn snv_counts(
     control: &mut bam::IndexedReader,
     tid: u32,
@@ -166,7 +166,9 @@ pub(crate) fn snv_counts(
             .qual()
             .get(query)
             .is_none_or(|&q| !bam_io::usable_bq(q, cfg.min_baseq))
-            || (long_reads && bam_io::beside_junction(&record, query))
+            || (long_reads
+                && (bam_io::beside_junction(&record, query)
+                    || bam_io::beside_indel(&record, query, bam_io::LONG_SNV_INDEL_MARGIN)))
         {
             continue;
         }

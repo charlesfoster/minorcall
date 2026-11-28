@@ -7,8 +7,10 @@ use crate::indel::Event;
 use crate::indel_caller::control_counts;
 use crate::indel_caller::Tested;
 use crate::linkage::{
-    haplotype_linkage, haplotype_linkage_eligible, linkage_eligible, linkage_evidence, HapLink,
+    haplotype_linkage_batch, haplotype_linkage_eligible, linkage_eligible, linkage_evidence,
+    HapLink,
 };
+use crate::platform::PlatformTuning;
 use crate::run_length::RunEvidence;
 use crate::site_test::{self, filter_fields, tally_artifact_filters};
 use crate::snv_caller::RecordLine;
@@ -155,7 +157,7 @@ pub(crate) fn finish_indels(
         );
         candidate.filters.sort_unstable();
         candidate.filters.dedup();
-        if let Some(carriers) = carriers.as_ref().filter(|_| linkage_eligible(&candidate)) {
+        if let Some(carriers) = carriers.as_ref().filter(|_| linkage_eligible(cfg, &candidate)) {
             summary.linkage_tested_indels += 1;
             if let Some(link) = linkage_evidence(
                 bam,
@@ -177,14 +179,14 @@ pub(crate) fn finish_indels(
     }
     let long_reads = cfg.reads == ReadKind::Long;
     // One- and two-base indels recur at the same sites on long reads, at up to about 20%: below
-    // SMALL_INDEL_FREE_AF only a control, linkage to a haplotype, a homopolymer run-length
+    // `small_indel_free_af` only a control, linkage to a haplotype, a homopolymer run-length
     // estimate above RLMIN (crate::run_length), or a clean non-homopolymer signal passes.
     let held = |c: &IndelCandidate| {
         long_reads
-            && c.event.bases().len() <= 2
-            && (c.count as f64) < SMALL_INDEL_FREE_AF * c.depth as f64
+            && (c.event.bases().len() <= 2 || c.run.is_some())
+            && (c.count as f64) < cfg.tuning.small_indel_free_af * c.depth as f64
             && !c.run.is_some_and(|r| r.carries())
-            && !is_clean_non_hp_small_indel(c, chunk.seq)
+            && !is_clean_non_hp_small_indel(c, chunk.seq, &cfg.tuning)
     };
     for (c, _, _) in candidates.iter_mut() {
         if long_reads && c.shifted {
@@ -229,27 +231,40 @@ pub(crate) fn finish_indels(
             candidate.control = Some(evidence);
         }
     }
-    for (mut candidate, _, carriers) in candidates {
-        // Long reads: a held indel whose reads are those of one haplotype passes without a control.
-        if let Some(carriers) = carriers.filter(|_| haplotype_linkage_eligible(&candidate)) {
-            summary.haplotype_linkage_tested_indels += 1;
-            let evidence = haplotype_linkage(
-                bam,
-                chunk.tid,
-                chunk.id,
-                chunk.seq,
-                &candidate,
-                &carriers,
-                ctx.indel_model,
-                ctx.primers,
-                cfg,
-            )?;
+    // Long reads: held or error-filtered indels whose reads belong to one haplotype pass in one
+    // batched BAM scan per chunk.
+    let hap_indices: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (c, _, carriers))| carriers.is_some() && haplotype_linkage_eligible(cfg, c))
+        .map(|(i, _)| i)
+        .collect();
+    if !hap_indices.is_empty() {
+        summary.haplotype_linkage_tested_indels += hap_indices.len() as u64;
+        let items: Vec<_> = hap_indices
+            .iter()
+            .map(|&i| (&candidates[i].0, candidates[i].2.as_ref().expect("checked")))
+            .collect();
+        let evidences = haplotype_linkage_batch(
+            bam,
+            chunk.tid,
+            chunk.id,
+            chunk.seq,
+            &items,
+            ctx.indel_model,
+            ctx.primers,
+            cfg,
+        )?;
+        for (idx, evidence) in hap_indices.into_iter().zip(evidences) {
             if let Some(evidence) = evidence {
+                let candidate = &mut candidates[idx].0;
                 candidate.filters.clear();
                 candidate.haplotype_link = Some(evidence);
                 summary.haplotype_linkage_rescued_indels += 1;
             }
         }
+    }
+    for (candidate, _, _) in candidates {
         tally_artifact_filters(summary, &candidate.filters);
         if candidate.filters.is_empty() {
             summary.indel_pass_alleles += 1;
@@ -264,15 +279,6 @@ pub(crate) fn finish_indels(
     Ok(())
 }
 
-/// Long reads: one- and two-base indels at or above this allele fraction PASS without a control.
-const SMALL_INDEL_FREE_AF: f64 = 0.4;
-/// Long reads: minimum allele fraction for an unlinked non-homopolymer 1–2 bp indel with low class
-/// error rate (`IEQ`) and low other-allele noise (`OD/DP`) away from homopolymer runs.
-pub(crate) const CLEAN_SMALL_INDEL_MIN_AF: f64 = 0.05;
-/// Long reads: minimum sample-fitted indel class error Phred (`IEQ`) for the clean non-HP gate.
-pub(crate) const CLEAN_SMALL_INDEL_MIN_IEQ: f64 = 30.0;
-/// Long reads: maximum `OD/DP` ratio for the clean non-HP gate.
-pub(crate) const CLEAN_SMALL_INDEL_MAX_OD_FRAC: f64 = 0.15;
 const CLEAN_SMALL_INDEL_HP_FLANK: usize = 2;
 const CLEAN_SMALL_INDEL_HP_MIN_RUN: usize = 3;
 
@@ -313,15 +319,20 @@ fn near_homopolymer(
 
 /// Long reads: a non-homopolymer 1–2 bp indel clears `SMALL_INDEL_NEEDS_CONTROL` on a single sample
 /// when its fitted error class is clean (`IEQ`), other-allele noise (`OD/DP`) is low, allele
-/// fraction meets [`CLEAN_SMALL_INDEL_MIN_AF`], and no >=3 bp homopolymer sits within 2 bp.
-pub(crate) fn is_clean_non_hp_small_indel(c: &IndelCandidate, seq: &[u8]) -> bool {
+/// fraction meets `clean_min_af` (`PlatformTuning`, with `clean_min_ieq` and `clean_max_od_frac`),
+/// and no >=3 bp homopolymer sits within 2 bp.
+pub(crate) fn is_clean_non_hp_small_indel(
+    c: &IndelCandidate,
+    seq: &[u8],
+    tuning: &PlatformTuning,
+) -> bool {
     if c.run.is_some() || c.depth == 0 || c.event.bases().len() > 2 {
         return false;
     }
     let depth = c.depth as f64;
-    if (c.count as f64) < CLEAN_SMALL_INDEL_MIN_AF * depth
-        || c.error_q < CLEAN_SMALL_INDEL_MIN_IEQ
-        || (c.other_depth as f64) > CLEAN_SMALL_INDEL_MAX_OD_FRAC * depth
+    if (c.count as f64) < tuning.clean_min_af * depth
+        || c.error_q < tuning.clean_min_ieq
+        || (c.other_depth as f64) > tuning.clean_max_od_frac * depth
     {
         return false;
     }
@@ -399,28 +410,33 @@ mod tests {
     fn clean_non_hp_small_indel_checks_all_gates() {
         let iso = b"ACGTACGTACGATGATCGATCGACGTACGT";
         let near = b"ACGTACGTTTTACGATCGATCGACGTACGT";
+        let tuning = PlatformTuning::new(
+            crate::config::ReadKind::Long,
+            crate::preflight::Platform::Nanopore,
+            crate::preflight::Chemistry::Unspecified,
+        );
 
         // Passes: isolated, IEQ=32, AF=0.06, OD/DP=0.04.
         let good = dummy_candidate(16, b"GA", b"", 32.0, 6, 4);
-        assert!(is_clean_non_hp_small_indel(&good, iso));
+        assert!(is_clean_non_hp_small_indel(&good, iso, &tuning));
 
         // Low IEQ fails.
         let low_ieq = dummy_candidate(16, b"GA", b"", 28.5, 6, 4);
-        assert!(!is_clean_non_hp_small_indel(&low_ieq, iso));
+        assert!(!is_clean_non_hp_small_indel(&low_ieq, iso, &tuning));
 
         // Low AF fails.
         let low_af = dummy_candidate(16, b"GA", b"", 33.0, 4, 4);
-        assert!(!is_clean_non_hp_small_indel(&low_af, iso));
+        assert!(!is_clean_non_hp_small_indel(&low_af, iso, &tuning));
 
         // High OD/DP fails.
         let high_od = dummy_candidate(16, b"GA", b"", 33.0, 6, 16);
-        assert!(!is_clean_non_hp_small_indel(&high_od, iso));
+        assert!(!is_clean_non_hp_small_indel(&high_od, iso, &tuning));
 
         // Within 2 bp of homopolymer ([7..11) TTTT) fails; 3 bp away passes.
         let beside_hp = dummy_candidate(12, b"GA", b"", 33.0, 6, 4);
-        assert!(!is_clean_non_hp_small_indel(&beside_hp, near));
+        assert!(!is_clean_non_hp_small_indel(&beside_hp, near, &tuning));
         let three_away = dummy_candidate(13, b"GA", b"", 33.0, 6, 4);
-        assert!(is_clean_non_hp_small_indel(&three_away, near));
+        assert!(is_clean_non_hp_small_indel(&three_away, near, &tuning));
 
         // Homopolymer run-length events are governed by run_length, not this gate.
         let mut has_rl = good;
@@ -430,6 +446,6 @@ mod tests {
             dominant: (0.92, 0),
             minor_af: 0.15,
         });
-        assert!(!is_clean_non_hp_small_indel(&has_rl, iso));
+        assert!(!is_clean_non_hp_small_indel(&has_rl, iso, &tuning));
     }
 }

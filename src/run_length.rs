@@ -35,7 +35,7 @@ const MIN_READ_SHARE: f64 = 0.6;
 /// Shortest reference run a candidate is measured at.
 const MIN_RUN: usize = 2;
 /// True lengths considered: the reference length and this many bases either side.
-const SPREAD: usize = 2;
+const SPREAD: usize = 3;
 const COMPONENTS: usize = 2 * SPREAD + 1;
 /// Smallest probability of a length change the kernel allows.
 const FLOOR: f64 = 1e-5;
@@ -155,18 +155,22 @@ fn run_at(seq: &[u8], start: usize) -> Option<(usize, usize)> {
     Some((base, len))
 }
 
-/// The run a left-aligned one- or two-base homopolymer indel changes, and the change. A deletion of
-/// a whole run is not a change of its length.
+/// The run a left-aligned one- to three-base homopolymer indel changes, and the change. A deletion
+/// of a whole run is not a change of its length, and three-base changes are modelled only in runs
+/// of at least four bases.
 fn run_change(event: &Event, seq: &[u8]) -> Option<(usize, usize, i32)> {
     let bases = event.bases();
     if bases.is_empty()
-        || bases.len() > 2
+        || bases.len() > SPREAD
         || bases.iter().any(|&b| !b.eq_ignore_ascii_case(&bases[0]))
     {
         return None;
     }
     let (base, len) = run_at(seq, event.start)?;
     if base_of(bases[0]) != Some(base) || !(MIN_RUN..=MAX_RUN).contains(&len) {
+        return None;
+    }
+    if bases.len() == 3 && len <= 3 {
         return None;
     }
     if !event.is_insertion() && len <= bases.len() {

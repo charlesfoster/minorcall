@@ -6,7 +6,8 @@
 //! into components by molecules that inform both (so two alleles that no single molecule spans are
 //! still linked through a third that overlaps both), and each component is fitted with a mixture of
 //! haplotypes: a molecule drawn from haplotype `h` shows each allele it informs as `h` has it, except
-//! with probability `error_rate` (0.01 by default). Molecules that cover only part of a
+//! with probability `error_rate` (0.01 by default; for short reads each site's rate is learned with
+//! the haplotypes and is never lower than that). Molecules that cover only part of a
 //! component count for the alleles they cover. Haplotypes are added one at a time, starting from the
 //! pattern the current model explains worst, and kept only while the likelihood gain pays for them and
 //! each is supported by enough molecules (`min_haplotype_molecules`, `min_haplotype_fraction`).
@@ -14,9 +15,10 @@
 //! The molecule is the unit (a read pair for Illumina; a single read for long reads), so the same model
 //! applies to any read length; the reach of a component is set by the molecules, not assumed.
 //!
-//! Limits: components never cross a window, so phase beyond `max_span` is not inferred; `error_rate`
-//! is one value for sequencing and library error, so an error that recurs on one background can look like a rare
-//! haplotype; frequency intervals are a bootstrap over molecules and ignore uncertainty in the
+//! Limits: components never cross a window, so phase beyond `max_span` is not inferred; for long reads
+//! `error_rate` is one value for sequencing and library error, so an error that recurs on one
+//! background can look like a rare haplotype (short reads learn it per site, which absorbs an error
+//! that recurs at one site but not one that recurs with other alleles); frequency intervals are a bootstrap over molecules and ignore uncertainty in the
 //! haplotypes themselves.
 
 use crate::haplotype::{self, HaplotypeConfig, ReadCache, Site};
@@ -29,8 +31,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MISSING: u8 = 2;
 const BOOTSTRAP: usize = 100;
-/// New-haplotype candidates compared at each step.
-const CANDIDATES: usize = 64;
 /// Long reads: an allele within `MASK_WINDOW` bp of a position where at least `MASK_DELETED` of the reads covering it delete the base is
 /// left out. Aligners place the gap of a deletion that most reads of one haplotype carry in more than one way, which writes
 /// mismatches (a split of that haplotype into near-copies) on the bases around it.
@@ -39,11 +39,10 @@ const MASK_DELETED: f64 = 0.25;
 /// Shortest PASS deletion kept despite the mask, when no other indel allele is within the window.
 const MASK_KEEP_DEL: usize = 3;
 /// A long-read haplotype set apart from another by fewer than this many independent events (differing sites within `EVENT_GAP` bp
-/// count as one: a misalignment or read end writes several mismatches at once) must reach `NEAR_COPY_FLOOR` of the molecules; below
-/// the systematic error of the platform it cannot be told from an error recurring at those sites.
-const NEAR_EVENTS: usize = 3;
+/// count as one: a misalignment or read end writes several mismatches at once) must reach `near_copy_floor` of the molecules; below
+/// the systematic error of the platform it cannot be told from an error recurring at those sites
+/// (`PlatformTuning::near_copy_events`, `near_copy_floor`).
 const EVENT_GAP: i64 = 10;
-const NEAR_COPY_FLOOR: f64 = 0.02;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FastaMode {
@@ -153,11 +152,18 @@ impl Patterns {
 
 #[derive(Clone)]
 struct Model {
-    /// Long-read fitting: an outlier component, candidates ranked by the molecules they explain, carried haplotypes kept apart.
+    /// Long-read fitting: carried haplotypes kept apart, merged by their heavier member (not by OR), and
+    /// frequencies weighted by the sites each molecule informs.
     robust: bool,
     haps: Vec<Vec<u8>>,
     pi: Vec<f64>,
+    /// The prior mean, and floor, of every site's error rate (`--error-rate`).
     eps: f64,
+    /// The error rate at each site, learned with the haplotypes; empty before the first fit, when
+    /// every site has `eps`.
+    eps_site: Vec<f64>,
+    /// Whether fitting learns `eps_site` (only when pruning, never while haplotypes are searched for).
+    learn_sites: bool,
     /// For each haplotype, which seeded (carried-over) haplotype it descends from, if any.
     ids: Vec<Option<usize>>,
     /// The seeds' known alleles (2 where unknown); a haplotype that descends from a seed keeps them.
@@ -186,16 +192,25 @@ fn hap_mask(hap: &[u8], words: usize) -> Vec<u64> {
     m
 }
 
+/// How a molecule's mismatches with a haplotype are priced.
+enum Errors {
+    /// One error rate everywhere: a molecule costs `seen - bad` matches and `bad` mismatches.
+    Uniform { ln_match: f64, ln_miss: f64 },
+    /// An error rate per site: `base` is each pattern's log-likelihood were it to match its
+    /// haplotype everywhere it is informed, and `delta` what a mismatch at a site adds to that.
+    PerSite { base: Vec<f64>, delta: Vec<f64> },
+}
+
 /// A model prepared for scoring many patterns: haplotypes as bit masks and the log weights.
 struct Scorer {
     masks: Vec<Vec<u64>>,
     ln_pi: Vec<f64>,
-    ln_match: f64,
-    ln_miss: f64,
+    errors: Errors,
 }
 
 impl Scorer {
-    fn new(model: &Model, words: usize) -> Self {
+    fn new(model: &Model, data: &Patterns) -> Self {
+        let words = data.words;
         let masks = model
             .haps
             .iter()
@@ -209,25 +224,70 @@ impl Scorer {
                 m
             })
             .collect();
+        let errors = if model.eps_site.len() == data.width && data.width > 0 {
+            let ln_ok: Vec<f64> = model.eps_site.iter().map(|e| (1.0 - e).ln()).collect();
+            let delta = model
+                .eps_site
+                .iter()
+                .zip(&ln_ok)
+                .map(|(e, ok)| e.ln() - ok)
+                .collect();
+            let base = (0..data.rows.len())
+                .map(|i| {
+                    let mut ll = 0.0;
+                    for w in 0..words {
+                        let mut seen = data.obs[i * words + w];
+                        while seen != 0 {
+                            ll += ln_ok[w * 64 + seen.trailing_zeros() as usize];
+                            seen &= seen - 1;
+                        }
+                    }
+                    ll
+                })
+                .collect();
+            Errors::PerSite { base, delta }
+        } else {
+            Errors::Uniform {
+                ln_match: (1.0 - model.eps).ln(),
+                ln_miss: model.eps.ln(),
+            }
+        };
         Self {
             masks,
             ln_pi: model.pi.iter().map(|p| p.max(1e-300).ln()).collect(),
-            ln_match: (1.0 - model.eps).ln(),
-            ln_miss: model.eps.ln(),
+            errors,
+        }
+    }
+
+    /// `ln P(pattern i | haplotype)` for a haplotype given as a bit mask.
+    fn ln_pattern(&self, data: &Patterns, i: usize, mask: &[u64]) -> f64 {
+        let (from, to) = (i * data.words, (i + 1) * data.words);
+        let (obs, alt) = (&data.obs[from..to], &data.alt[from..to]);
+        match &self.errors {
+            Errors::Uniform { ln_match, ln_miss } => {
+                let bad: u32 = (0..data.words)
+                    .map(|w| ((alt[w] ^ mask[w]) & obs[w]).count_ones())
+                    .sum();
+                f64::from(data.seen[i] - bad) * ln_match + f64::from(bad) * ln_miss
+            }
+            Errors::PerSite { base, delta } => {
+                let mut ll = base[i];
+                for w in 0..data.words {
+                    let mut bad = (alt[w] ^ mask[w]) & obs[w];
+                    while bad != 0 {
+                        ll += delta[w * 64 + bad.trailing_zeros() as usize];
+                        bad &= bad - 1;
+                    }
+                }
+                ll
+            }
         }
     }
 
     /// `ln pi_h + ln P(pattern i | h)` for every haplotype.
     fn terms(&self, data: &Patterns, i: usize, out: &mut [f64]) {
-        let (from, to) = (i * data.words, (i + 1) * data.words);
-        let (obs, alt) = (&data.obs[from..to], &data.alt[from..to]);
         for (h, mask) in self.masks.iter().enumerate() {
-            let bad: u32 = (0..data.words)
-                .map(|w| ((alt[w] ^ mask[w]) & obs[w]).count_ones())
-                .sum();
-            out[h] = self.ln_pi[h]
-                + f64::from(data.seen[i] - bad) * self.ln_match
-                + f64::from(bad) * self.ln_miss;
+            out[h] = self.ln_pi[h] + self.ln_pattern(data, i, mask);
         }
     }
 }
@@ -238,7 +298,7 @@ fn log_sum_exp(terms: &[f64]) -> f64 {
 }
 
 fn total_loglik(model: &Model, data: &Patterns) -> f64 {
-    let scorer = Scorer::new(model, data.words);
+    let scorer = Scorer::new(model, data);
     let mut terms = vec![0.0; model.haps.len()];
     (0..data.rows.len())
         .map(|i| {
@@ -308,7 +368,7 @@ fn fit_with_counts(
     let mut loglik = previous;
     let mut terms = vec![0.0; k];
     for _ in 0..max_iter {
-        let scorer = Scorer::new(model, data.words);
+        let scorer = Scorer::new(model, data);
         let mut weight = vec![0.0; k];
         let mut votes = vec![[0.0f64; 2]; if fixed { 0 } else { k * width }];
         loglik = 0.0;
@@ -359,6 +419,29 @@ fn fit_with_counts(
                     locked,
                 );
             }
+        }
+        if !fixed && model.learn_sites {
+            // Each site's error rate: the molecules that show a base other than their haplotype's
+            // there, with a prior of one error in `1 / eps` molecules, never below `eps` (the
+            // rate allowed everywhere). A site whose minor allele does not travel with other
+            // alleles is then explained by error, not by a haplotype of its own.
+            let eps0 = model.eps;
+            let ceiling = eps0.max(0.5);
+            model.eps_site = (0..width)
+                .map(|s| {
+                    let (mut bad, mut seen) = (0.0, 0.0);
+                    for h in 0..k {
+                        let [w0, w1] = votes[h * width + s];
+                        seen += w0 + w1;
+                        bad += match model.haps[h][s] {
+                            1 => w0,
+                            0 => w1,
+                            _ => 0.0,
+                        };
+                    }
+                    ((bad + 1.0) / (seen + 1.0 / eps0)).max(eps0).min(ceiling)
+                })
+                .collect();
         }
         let norm: f64 = model.pi.iter().sum();
         model.pi.iter_mut().for_each(|p| *p /= norm);
@@ -687,6 +770,187 @@ fn merge_pairs_with_threads(
     }
 }
 
+/// Short reads: drops each haplotype whose molecules the others explain, with an error rate learned
+/// for every site, at a cost under the haplotype's price (the one that admitted it). Searching for
+/// haplotypes with a rate per site lost real rare ones (it takes their alleles for errors before any
+/// haplotype carries them); judging the finished set with it removes the ones that only stand for an
+/// error that recurs at one site, whatever its frequency. Seeded haplotypes stay: a chain owns them.
+fn prune_site_errors(model: &mut Model, loglik: &mut f64, data: &Patterns, ln_n: f64) {
+    let mut full = model.clone();
+    full.learn_sites = true;
+    let mut ll_full = fit(&mut full, data, false, 200);
+    while full.haps.len() > 1 {
+        let k = full.haps.len();
+        let mut best: Option<(f64, Model, f64)> = None;
+        for h in 0..k {
+            if full.ids[h].is_some() {
+                continue;
+            }
+            let nearest = (0..k)
+                .filter(|&o| o != h)
+                .map(|o| hamming(&full.haps[h], &full.haps[o]))
+                .min()
+                .unwrap_or(usize::MAX);
+            let price = 0.5 * (1 + nearest) as f64 * ln_n;
+            let mut without = full.clone();
+            without.haps.remove(h);
+            without.pi.remove(h);
+            without.ids.remove(h);
+            let norm: f64 = without.pi.iter().sum();
+            without.pi.iter_mut().for_each(|p| *p /= norm);
+            let ll = fit(&mut without, data, false, 200);
+            let margin = ll_full - ll - price;
+            if margin <= 0.0 && best.as_ref().is_none_or(|b| margin < b.0) {
+                best = Some((margin, without, ll));
+            }
+        }
+        let Some((_, m, ll)) = best else {
+            break;
+        };
+        full = m;
+        ll_full = ll;
+    }
+    *model = full;
+    *loglik = ll_full;
+}
+
+/// The model with `hap` added at weight `share` (refitted), when it is admitted: distinct from the
+/// others, not a long-read near-copy, every haplotype still supported, and a log-likelihood gain
+/// that pays the price of the alleles that set it apart from its nearest relative.
+fn admit(
+    model: &Model,
+    loglik: f64,
+    hap: &[u8],
+    share: f64,
+    data: &Patterns,
+    cfg: &ReconstructConfig,
+    ln_n: f64,
+) -> Option<(Model, f64)> {
+    let mut candidate = model.clone();
+    candidate.pi.iter_mut().for_each(|p| *p *= 1.0 - share);
+    candidate.haps.push(hap.to_vec());
+    candidate.pi.push(share);
+    candidate.ids.push(None);
+    let candidate_loglik = fit(&mut candidate, data, false, 200);
+    let supported = candidate.pi.iter().all(|&p| {
+        p * data.total >= cfg.reads.min_haplotype_molecules as f64
+            && p >= cfg.reads.min_haplotype_fraction
+    });
+    let new = candidate.haps.last().expect("the new haplotype");
+    let others = &candidate.haps[..candidate.haps.len() - 1];
+    // Alleles that set it apart from its nearest relative.
+    let nearest = others.iter().map(|h| hamming(new, h)).min().unwrap_or(usize::MAX);
+    let near_copy = cfg.reads.long_reads && {
+        let apart = others
+            .iter()
+            .map(|h| events(new, h, &data.pos))
+            .min()
+            .unwrap_or(usize::MAX);
+        apart < cfg.reads.tuning.near_copy_events
+            && candidate
+                .pi
+                .last()
+                .is_some_and(|&p| p < cfg.reads.tuning.near_copy_floor)
+            || others
+                .iter()
+                .any(|h| differs_only_at(new, h, &data.no_new, &data.pos))
+    };
+    // A haplotype costs its weight and those alleles.
+    let price = 0.5 * (1 + nearest) as f64 * ln_n;
+    (closest_pair(&candidate.haps) > 0
+        && nearest > 0
+        && !near_copy
+        && supported
+        && candidate_loglik - loglik > price)
+        .then_some((candidate, candidate_loglik))
+}
+
+/// Alleles the haplotypes do not account for. A called allele's frequency among the molecules that
+/// inform it should be the weight of the haplotypes that carry it (give or take the error rate);
+/// an allele well above that is on molecules no haplotype explains. The search for haplotypes
+/// ends at the first candidate refused, and an allele on no haplotype may never be proposed: a
+/// 4% allele, far above the error rate, was left on none. For each such allele (largest excess
+/// first) the haplotype that fits the molecules showing it best, with the allele added, is tried
+/// as any other haplotype is.
+fn rescue_alleles(
+    model: &mut Model,
+    loglik: &mut f64,
+    data: &Patterns,
+    cfg: &ReconstructConfig,
+    ln_n: f64,
+) {
+    const TRIED: usize = 4;
+    while model.haps.len() < cfg.max_haplotypes {
+        let mut informed = vec![0.0f64; data.width];
+        let mut carried = vec![0.0f64; data.width];
+        for (i, &count) in data.counts.iter().enumerate().take(data.rows.len()) {
+            for w in 0..data.words {
+                let (mut obs, alt) = (data.obs[i * data.words + w], data.alt[i * data.words + w]);
+                while obs != 0 {
+                    let bit = obs.trailing_zeros() as usize;
+                    obs &= obs - 1;
+                    informed[w * 64 + bit] += count;
+                    if (alt >> bit) & 1 == 1 {
+                        carried[w * 64 + bit] += count;
+                    }
+                }
+            }
+        }
+        // Molecules in excess of what the haplotypes (and the error rate) predict, per allele.
+        let mut excess: Vec<(usize, f64)> = (0..data.width)
+            .filter(|&s| informed[s] > 0.0)
+            .map(|s| {
+                let implied: f64 = model
+                    .haps
+                    .iter()
+                    .zip(&model.pi)
+                    .map(|(h, &p)| p * if h[s] == 1 { 1.0 - model.eps } else { model.eps })
+                    .sum();
+                (s, carried[s] - (implied + model.eps) * informed[s])
+            })
+            .filter(|&(_, e)| e >= cfg.reads.min_haplotype_molecules as f64)
+            .collect();
+        excess.sort_by(|a, b| b.1.partial_cmp(&a.1).expect("finite"));
+        let scorer = Scorer::new(model, data);
+        let mut best: Option<(Model, f64, f64)> = None;
+        for &(s, e) in excess.iter().take(TRIED) {
+            // The haplotype whose molecules-with-this-allele are best explained by it plus the allele.
+            let mut chosen: Option<(f64, Vec<u8>)> = None;
+            for h in &model.haps {
+                if h[s] == 1 {
+                    continue;
+                }
+                let mut hap = h.clone();
+                hap[s] = 1;
+                for group in data.sibling_groups.iter().filter(|g| g.contains(&s)) {
+                    for &o in group.iter().filter(|&&o| o != s) {
+                        hap[o] = 0;
+                    }
+                }
+                let mask = hap_mask(&hap, data.words);
+                let fit_to_carriers: f64 = (0..data.rows.len())
+                    .filter(|&i| (data.alt[i * data.words + s / 64] >> (s % 64)) & 1 == 1)
+                    .map(|i| data.counts[i] * scorer.ln_pattern(data, i, &mask))
+                    .sum();
+                if chosen.as_ref().is_none_or(|c| fit_to_carriers > c.0) {
+                    chosen = Some((fit_to_carriers, hap));
+                }
+            }
+            let Some((_, hap)) = chosen else { continue };
+            let share = (e / data.total).clamp(0.01, 0.5);
+            if let Some((m, ll)) = admit(model, *loglik, &hap, share, data, cfg, ln_n) {
+                let margin = ll - *loglik;
+                if best.as_ref().is_none_or(|b| margin > b.2) {
+                    best = Some((m, ll, margin));
+                }
+            }
+        }
+        let Some((m, ll, _)) = best else { break };
+        *model = m;
+        *loglik = ll;
+    }
+}
+
 /// Grows the mixture from one haplotype while a new one pays for itself.
 ///
 /// With `seeds` (haplotypes carried over from the neighbouring window, partly known) the fit starts
@@ -708,6 +972,8 @@ fn reconstruct_with_threads(
             haps: vec![majority_haplotype(data)],
             pi: vec![1.0],
             eps: cfg.error_rate,
+            eps_site: Vec::new(),
+            learn_sites: false,
             ids: vec![None],
             seed_bits: Vec::new(),
         }
@@ -762,6 +1028,8 @@ fn reconstruct_with_threads(
             haps: initial_haps,
             pi: seeds.iter().map(|s| s.1 / total).collect(),
             eps: cfg.error_rate,
+            eps_site: Vec::new(),
+            learn_sites: false,
             ids: (0..seeds.len()).map(Some).collect(),
             seed_bits: seeds.iter().map(|s| s.0.clone()).collect(),
         }
@@ -787,8 +1055,8 @@ fn reconstruct_with_threads(
     let ln_n = data.total.max(2.0).ln();
     while model.haps.len() < cfg.max_haplotypes {
         // Candidates: the patterns the model explains worst. A chimeric or mismapped molecule is explained worst of all but is
-        // alone, so each candidate is ranked by how many molecules it would explain better than the model does.
-        let scorer = Scorer::new(&model, data.words);
+        // alone, so each candidate is ranked by the log-likelihood it would gain over the model across all molecules.
+        let scorer = Scorer::new(&model, data);
         let mut terms = vec![0.0; model.haps.len()];
         let mut lse = vec![0.0; data.rows.len()];
         let mut deficits: Vec<(usize, f64)> = Vec::new();
@@ -800,8 +1068,8 @@ fn reconstruct_with_threads(
             }
         }
         deficits.sort_by(|a, b| b.1.partial_cmp(&a.1).expect("finite"));
-        let mut best: Option<(Vec<u8>, f64, f64)> = None; // haplotype, molecules it explains better, log-likelihood gain
-        let n_cand = if cfg.reads.long_reads { CANDIDATES } else { 8 };
+        // Each candidate: haplotype, molecules it explains better than the model, log-likelihood gain.
+        let n_cand = cfg.reads.tuning.candidates;
         let cand_indices: Vec<usize> = deficits.iter().take(n_cand).map(|&(idx, _)| idx).collect();
         let score_cand = |idx: usize| -> (Vec<u8>, f64, f64) {
             let row = &data.rows[idx];
@@ -815,13 +1083,7 @@ fn reconstruct_with_threads(
             let ln_share = (data.counts[idx] / data.total).clamp(0.01, 0.5).ln();
             let (mut better, mut gain) = (0.0, 0.0);
             for (i, &old_lse) in lse.iter().enumerate() {
-                let (from, to) = (i * data.words, (i + 1) * data.words);
-                let bad: u32 = (0..data.words)
-                    .map(|w| ((data.alt[from + w] ^ mask[w]) & data.obs[from..to][w]).count_ones())
-                    .sum();
-                let own = ln_share
-                    + f64::from(data.seen[i] - bad) * scorer.ln_match
-                    + f64::from(bad) * scorer.ln_miss;
+                let own = ln_share + scorer.ln_pattern(data, i, &mask);
                 if own > old_lse {
                     better += data.counts[i];
                     gain += data.counts[i] * (own - old_lse);
@@ -829,80 +1091,49 @@ fn reconstruct_with_threads(
             }
             (hap, better, gain)
         };
-        if threads > 1 && cand_indices.len() >= 4 && data.rows.len() >= 64 {
-            let n_workers = threads.min(cand_indices.len());
-            let chunk_size = cand_indices.len().div_ceil(n_workers);
-            let score_ref = &score_cand;
-            let chunk_bests: Vec<Option<(Vec<u8>, f64, f64)>> = std::thread::scope(|s| {
-                let handles: Vec<_> = cand_indices
-                    .chunks(chunk_size)
-                    .map(|chunk| {
-                        s.spawn(move || {
-                            let mut local_best: Option<(Vec<u8>, f64, f64)> = None;
-                            for &idx in chunk {
-                                let (hap, better, gain) = score_ref(idx);
-                                if local_best.as_ref().is_none_or(|b| gain > b.2) {
-                                    local_best = Some((hap, better, gain));
-                                }
-                            }
-                            local_best
+        // Scored in candidate order whatever the thread count, so the ranking below is deterministic.
+        let ranked: Vec<(Vec<u8>, f64, f64)> =
+            if threads > 1 && cand_indices.len() >= 4 && data.rows.len() >= 64 {
+                let n_workers = threads.min(cand_indices.len());
+                let chunk_size = cand_indices.len().div_ceil(n_workers);
+                let score_ref = &score_cand;
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = cand_indices
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            s.spawn(move || {
+                                chunk.iter().map(|&idx| score_ref(idx)).collect::<Vec<_>>()
+                            })
                         })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("candidate scoring worker"))
-                    .collect()
-            });
-            for (hap, better, gain) in chunk_bests.into_iter().flatten() {
-                if best.as_ref().is_none_or(|b| gain > b.2) {
-                    best = Some((hap, better, gain));
-                }
-            }
-        } else {
-            for idx in cand_indices {
-                let (hap, better, gain) = score_cand(idx);
-                if best.as_ref().is_none_or(|b| gain > b.2) {
-                    best = Some((hap, better, gain));
-                }
-            }
-        }
-        let Some((hap, better, _)) = best else {
-            break;
-        };
-        let share = (better / data.total).clamp(0.01, 0.5);
-        let mut candidate = model.clone();
-        candidate.pi.iter_mut().for_each(|p| *p *= 1.0 - share);
-        candidate.haps.push(hap);
-        candidate.pi.push(share);
-        candidate.ids.push(None);
-        let candidate_loglik = fit(&mut candidate, data, false, 200);
-        let distinct = closest_pair(&candidate.haps);
-        let supported = candidate.pi.iter().all(|&p| {
-            p * data.total >= cfg.reads.min_haplotype_molecules as f64
-                && p >= cfg.reads.min_haplotype_fraction
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().expect("candidate scoring worker"))
+                        .collect()
+                })
+            } else {
+                cand_indices.iter().map(|&idx| score_cand(idx)).collect()
+            };
+        // Only the best candidate is tried: on real data the next-best after a refusal (a near-copy, or
+        // one that leaves another haplotype unsupported) added false haplotypes and recovered none.
+        let best = ranked.iter().fold(None, |best: Option<&(Vec<u8>, f64, f64)>, c| {
+            best.map_or(Some(c), |b| Some(if c.2 > b.2 { c } else { b }))
         });
-        // A haplotype costs its weight and the alleles that set it apart from its nearest relative.
-        let price = 0.5 * (1 + distinct) as f64 * ln_n;
-        let near_copy = cfg.reads.long_reads && {
-            let new = candidate.haps.last().expect("the new haplotype");
-            let apart = candidate.haps[..candidate.haps.len() - 1]
-                .iter()
-                .map(|h| events(new, h, &data.pos))
-                .min()
-                .unwrap_or(usize::MAX);
-            apart < NEAR_EVENTS && candidate.pi.last().is_some_and(|&p| p < NEAR_COPY_FLOOR)
-                || candidate.haps[..candidate.haps.len() - 1]
-                    .iter()
-                    .any(|h| differs_only_at(new, h, &data.no_new, &data.pos))
-        };
-        if distinct == 0 || near_copy || !supported || candidate_loglik - loglik <= price {
+        let accepted = best.and_then(|(hap, better, _)| {
+            let share = (better / data.total).clamp(0.01, 0.5);
+            admit(&model, loglik, hap, share, data, cfg, ln_n)
+        });
+        let Some((candidate, candidate_loglik)) = accepted else {
             break;
-        }
+        };
         model = candidate;
         loglik = candidate_loglik;
     }
+    rescue_alleles(&mut model, &mut loglik, data, cfg, ln_n);
     merge_pairs_with_threads(&mut model, &mut loglik, data, threads);
+    if !model.robust {
+        prune_site_errors(&mut model, &mut loglik, data, ln_n);
+    }
     model
 }
 
@@ -951,7 +1182,7 @@ fn site_weighted_pi_with_counts(
         return model.pi.clone();
     }
     let k = model.haps.len();
-    let scorer = Scorer::new(model, data.words);
+    let scorer = Scorer::new(model, data);
     let mut terms = vec![0.0; k];
     let mut weight = vec![0.0; k];
     for (i, &count) in counts.iter().enumerate().take(data.rows.len()) {
@@ -1185,12 +1416,7 @@ struct Chain {
 /// Whether chain haplotype `a` differs from `k` over the chain sites `overlap` enough to be told
 /// from it: at `major` sites, or for a rare one (below 5%) at up to five, since near-copies of a
 /// major haplotype are usually its errors or recombinants, and carrying them swaps identities.
-fn sites_apart(haps: &[ChainHap], overlap: &[usize], a: usize, k: usize, major: usize) -> bool {
-    let apart = if haps[a].freq >= 0.05 {
-        major
-    } else {
-        (overlap.len() / 2).clamp(2, 5)
-    };
+fn overlap_diffs(haps: &[ChainHap], overlap: &[usize], a: usize, k: usize) -> usize {
     overlap
         .iter()
         .filter(|&&ci| {
@@ -1198,7 +1424,15 @@ fn sites_apart(haps: &[ChainHap], overlap: &[usize], a: usize, k: usize, major: 
             x != MISSING && y != MISSING && x != y
         })
         .count()
-        >= apart
+}
+
+fn sites_apart(haps: &[ChainHap], overlap: &[usize], a: usize, k: usize, major: usize) -> bool {
+    let apart = if haps[a].freq >= 0.05 {
+        major
+    } else {
+        (overlap.len() / 2).clamp(2, 5)
+    };
+    overlap_diffs(haps, overlap, a, k) >= apart
 }
 
 /// Whether molecules join two carried haplotypes across a window, fitted as `haps[a]` and
@@ -1305,7 +1539,7 @@ fn track_events(a: &ChainHap, b: &ChainHap, pos: &[i64]) -> usize {
 /// Which of the chain's haplotypes a window can carry forward: each must be `distinct` from every
 /// more frequent one carried. On short reads two major (5% or more) haplotypes the window cannot
 /// tell apart end the join for all; on long reads they alone end, except that a near-copy of the
-/// more frequent one (fewer than `NEAR_EVENTS` events apart over all it was followed over, `pos`
+/// more frequent one (fewer than `near_events` events apart over all it was followed over, `pos`
 /// the reference positions of the chain sites) is left behind and the other goes on. Also returns
 /// whether no haplotype at `min_fraction` or more was left out.
 fn carry(
@@ -1313,6 +1547,7 @@ fn carry(
     pos: &[i64],
     min_fraction: f64,
     long_reads: bool,
+    near_events: usize,
     distinct: &dyn Fn(usize, usize) -> bool,
 ) -> (Vec<usize>, bool) {
     let mut order: Vec<usize> = (0..haps.len()).collect();
@@ -1332,7 +1567,7 @@ fn carry(
             }
             if confused
                 .iter()
-                .all(|&k| track_events(&haps[a], &haps[k], pos) < NEAR_EVENTS)
+                .all(|&k| track_events(&haps[a], &haps[k], pos) < near_events)
             {
                 continue;
             }
@@ -2791,7 +3026,7 @@ fn assign_reads_and_consensus(
             let fits = (mismatches[h1] as f64) <= ASSIGN_MAX_MISMATCH_FRACTION * informative as f64;
             let assigned =
                 fits && like_better && p1 >= ASSIGN_MIN_POSTERIOR && margin >= ASSIGN_MIN_MARGIN;
-            // Long reads: a molecule that cannot choose between haplotypes because they are the
+            // A molecule that cannot choose between haplotypes because they are the
             // same wherever it reads them (a stretch they share) most likely comes from the most
             // frequent of them, and builds that one's consensus: a long row there would otherwise
             // have no depth. (Rarer ones may differ there at alleles not called.)
@@ -3222,7 +3457,14 @@ fn reconstruct_contig(
                     |a: usize, k: usize| base.len() >= 3 && sites_apart(haps, &base, a, k, 2);
                 let mut clean = false;
                 if base.len() >= 3 {
-                    (carried, clean) = carry(haps, &pos, min_fraction, long, &base_apart);
+                    (carried, clean) = carry(
+                        haps,
+                        &pos,
+                        min_fraction,
+                        long,
+                        cfg.reads.tuning.near_copy_events,
+                        &base_apart,
+                    );
                 }
                 if long && !clean {
                     // A molecule reaches well beyond the overlap, so a pair the overlap cannot
@@ -3243,7 +3485,7 @@ fn reconstruct_contig(
                     let overlap = overlap_of(&chains[c], &wide_sites);
                     // Every pair the window's own overlap does not tell apart is checked by
                     // molecules after the fit, so one differing site will do here.
-                    carried = carry(haps, &pos, min_fraction, long, &|a, k| {
+                    carried = carry(haps, &pos, min_fraction, long, cfg.reads.tuning.near_copy_events, &|a, k| {
                         base_apart(a, k) || sites_apart(haps, &overlap, a, k, 1)
                     })
                     .0;
@@ -3260,6 +3502,26 @@ fn reconstruct_contig(
                         let mut data = component_patterns(&rows, &cols, &wide_sites, sites, long);
                         data.no_new[..back.len()].fill(true);
                         wide = Some((data, wide_sites, back.len()));
+                    }
+                } else if !long && !clean && base.len() >= 3 {
+                    // On short reads, pairs separated by at least one site in the overlap can
+                    // still be carried when paired-end molecules directly bridge that site to
+                    // the new alleles (verified by `joined` after the fit).
+                    carried = carry(
+                        haps,
+                        &pos,
+                        min_fraction,
+                        long,
+                        cfg.reads.tuning.near_copy_events,
+                        &|a, k| base_apart(a, k) || overlap_diffs(haps, &base, a, k) >= 1,
+                    )
+                    .0;
+                    for (x, &a) in carried.iter().enumerate() {
+                        for &k in &carried[x + 1..] {
+                            if !base_apart(a, k) || !base_apart(k, a) {
+                                checked.push((a, k));
+                            }
+                        }
                     }
                 }
             }
@@ -3300,20 +3562,39 @@ fn reconstruct_contig(
                     model.ids.iter().position(|&id| id == Some(x))
                 };
                 let mut torn: Vec<usize> = Vec::new();
+                let mut abort_short = false;
                 for &(a, k) in &checked {
                     if let (Some(ha), Some(hk)) = (fitted_as(a), fitted_as(k)) {
                         let need = cfg.reads.min_haplotype_molecules;
                         if !joined(&data, &model.haps, ha, hk, &left, need) {
-                            torn.extend([a, k]);
+                            if !long {
+                                if chains[c].haps[a].freq >= 0.05 && chains[c].haps[k].freq >= 0.05
+                                {
+                                    abort_short = true;
+                                } else {
+                                    let drop = if chains[c].haps[a].freq < chains[c].haps[k].freq {
+                                        a
+                                    } else {
+                                        k
+                                    };
+                                    torn.push(drop);
+                                }
+                            } else {
+                                torn.extend([a, k]);
+                            }
                         }
                     }
                 }
-                if torn.is_empty() {
+                if abort_short {
+                    carried.clear();
+                    checked.clear();
+                } else if torn.is_empty() {
                     break model;
+                } else {
+                    carried.retain(|a| !torn.contains(a));
+                    sealed.extend(torn);
+                    checked.retain(|(a, k)| carried.contains(a) && carried.contains(k));
                 }
-                carried.retain(|a| !torn.contains(a));
-                sealed.extend(torn);
-                checked.retain(|(a, k)| carried.contains(a) && carried.contains(k));
                 if carried.is_empty() {
                     data = component_patterns(&molecules, &component.members, &own, sites, long);
                     component_sites = own.clone();
@@ -3990,6 +4271,8 @@ mod tests {
             haps: vec![vec![0; 8], vec![1; 8]],
             pi: vec![0.5, 0.5],
             eps: 0.01,
+            eps_site: Vec::new(),
+            learn_sites: false,
             ids: vec![None, None],
             seed_bits: Vec::new(),
         };
@@ -4013,6 +4296,8 @@ mod tests {
             haps: vec![vec![0, 0, 0, 0, 0, 0], vec![0, 1, 1, 1, 1, 1]],
             pi: vec![0.9999, 0.0001],
             eps: 0.01,
+            eps_site: Vec::new(),
+            learn_sites: false,
             ids: vec![None, None],
             seed_bits: Vec::new(),
         };
@@ -4029,6 +4314,11 @@ mod tests {
         // (55%, 25%, 12%, 5%, 3%) where h4 (3%) is close to h2 (25%).
         let mut c = cfg();
         c.reads.long_reads = true;
+        c.reads.tuning = crate::platform::PlatformTuning::new(
+            crate::config::ReadKind::Long,
+            crate::preflight::Platform::Nanopore,
+            crate::preflight::Chemistry::Unspecified,
+        );
         c.reads.min_haplotype_fraction = 0.005;
 
         let n_sites = 250usize;
@@ -4616,6 +4906,8 @@ mod tests {
             haps: vec![vec![1, 0, 0], vec![0, 1, 0]],
             pi: vec![0.99, 0.01],
             eps: 0.01,
+            eps_site: Vec::new(),
+            learn_sites: false,
             ids: vec![None, None],
             seed_bits: Vec::new(),
         };
@@ -5167,8 +5459,11 @@ mod tests {
         for s in 0..35 {
             let mut r = h1.clone();
             r[s % 10] = MISSING;
-            r[(s * 3 + 1) % 10] ^= 1;
-            r[(s * 7 + 2) % 10] ^= 1;
+            for flip in [(s * 3 + 1) % 10, (s * 7 + 2) % 10] {
+                if r[flip] != MISSING {
+                    r[flip] ^= 1;
+                }
+            }
             rows.push((r, 1.0));
         }
         let d = Patterns::new(

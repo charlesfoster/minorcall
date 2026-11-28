@@ -47,10 +47,18 @@ enum PlatformArg {
     Auto,
     /// Short accurate reads: Illumina models
     Illumina,
-    /// Oxford Nanopore reads: long-read models
+    /// Oxford Nanopore reads, chemistry not given: long-read models
     Ont,
+    /// Oxford Nanopore R9.4.1 (or earlier) reads: long-read models, settings for R9
+    #[value(name = "ont-r9")]
+    OntR9,
+    /// Oxford Nanopore R10.4.1 (or later) reads: long-read models, settings for R10
+    #[value(name = "ont-r10")]
+    OntR10,
     /// PacBio HiFi reads: long-read models
     Hifi,
+    /// PacBio continuous long reads (CLR) and other PacBio reads with frequent indel errors
+    Clr,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -314,7 +322,7 @@ struct ReconstructArgs {
     /// Minimum molecules supporting a reported haplotype.
     #[arg(long, default_value_t = 5)]
     min_haplotype_molecules: usize,
-    /// Minimum haplotype fraction [default: 0.01 short reads; 0.005 long reads].
+    /// Minimum haplotype fraction [default: 0.01 short reads; 0.0025 long reads].
     ///
     /// Fraction of the molecules a haplotype needs to be reported.
     #[arg(long)]
@@ -327,7 +335,8 @@ struct ReconstructArgs {
     /// Chance that a molecule shows the wrong base at an allele it informs, from sequencing and
     /// library error together. Reported frequencies are corrected for it. The default allows for
     /// amplicon and RT-PCR error; an error that recurs on one background, or a haplotype rarer than
-    /// this rate, cannot be told from an error.
+    /// this rate, cannot be told from an error. For short reads each allele's own rate is also
+    /// learned from the molecules, and is never lower than this.
     #[arg(long, default_value_t = 0.01)]
     error_rate: f64,
     /// Include unjoined single-window rare haplotypes below 5% (may include artefacts).
@@ -659,8 +668,18 @@ fn to_platform(platform: PlatformArg) -> Option<Platform> {
     match platform {
         PlatformArg::Auto => None,
         PlatformArg::Illumina => Some(Platform::Illumina),
-        PlatformArg::Ont => Some(Platform::Nanopore),
+        PlatformArg::Ont | PlatformArg::OntR9 | PlatformArg::OntR10 => Some(Platform::Nanopore),
         PlatformArg::Hifi => Some(Platform::HiFi),
+        PlatformArg::Clr => Some(Platform::Clr),
+    }
+}
+
+fn to_chemistry(platform: PlatformArg) -> Option<minorcall::preflight::Chemistry> {
+    use minorcall::preflight::Chemistry;
+    match platform {
+        PlatformArg::OntR9 => Some(Chemistry::R9),
+        PlatformArg::OntR10 => Some(Chemistry::R10),
+        _ => None,
     }
 }
 
@@ -696,7 +715,7 @@ fn run_annotate(args: AnnotateArgs) -> Result<()> {
 
 /// The kind of reads of `bam`, from `--platform` or the alignments.
 fn detect(platform: &PlatformArg, bam: &std::path::Path) -> Result<ReadDetection> {
-    minorcall::preflight::detect_platform(bam, to_platform(*platform))
+    minorcall::preflight::detect_platform(bam, to_platform(*platform), to_chemistry(*platform))
 }
 
 /// The kind of reads of `bam`; the platform line goes to stderr unless `quiet`.
@@ -708,6 +727,9 @@ fn long_reads(platform: &PlatformArg, bam: &std::path::Path, quiet: bool) -> Res
             for line in detection.provenance.describe_lines() {
                 eprintln!("         {line}");
             }
+        }
+        for notice in detection.notices() {
+            eprintln!("  Note: {notice}");
         }
     }
     Ok(detection)
@@ -728,13 +750,12 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
             },
             min_molecules: args.min_molecules,
             min_haplotype_molecules: args.min_haplotype_molecules,
-            min_haplotype_fraction: args.min_haplotype_fraction.unwrap_or(if long_reads {
-                0.005
-            } else {
-                0.01
-            }),
+            min_haplotype_fraction: args
+                .min_haplotype_fraction
+                .unwrap_or(detection.tuning().min_haplotype_fraction),
             long_reads,
             primers: args.primers,
+            tuning: detection.tuning(),
         },
         max_haplotypes: args.max_haplotypes,
         error_rate: args.error_rate,
@@ -776,6 +797,7 @@ fn run_haplotype(args: HaplotypeArgs) -> Result<()> {
         min_haplotype_fraction: args.min_haplotype_fraction,
         long_reads,
         primers: args.primers,
+        tuning: detection.tuning(),
     };
     let summary =
         minorcall::haplotype::run(&args.reference, &args.bam, &args.vcf, &args.output, &cfg)?;
@@ -974,10 +996,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         reads,
         controls,
         min_mapq: args.min_mapq,
-        min_baseq: args.min_baseq.unwrap_or(match reads {
-            ReadKind::Short => 10,
-            ReadKind::Long => 20,
-        }),
+        min_baseq: args.min_baseq.unwrap_or(detection.tuning().min_baseq),
         min_depth: args.min_depth,
         min_alt_count: args.min_alt_count,
         alpha: args.alpha,
@@ -1003,6 +1022,7 @@ fn run_call(args: CallArgs) -> Result<()> {
             },
             sor_max: args.sor_max,
         },
+        tuning: detection.tuning(),
     };
 
     let interactive = std::io::stderr().is_terminal();
@@ -1097,6 +1117,9 @@ fn run_call(args: CallArgs) -> Result<()> {
                 "platform": format!("{:?}", detection.platform).to_lowercase(),
                 "reads": format!("{:?}", detection.reads).to_lowercase(),
                 "evidence": detection.evidence,
+                "platform_given": detection.platform_given,
+                "chemistry": detection.chemistry.name(),
+                "notices": detection.notices(),
                 "indels_per_kb": detection.indels_per_kb,
                 "median_aligned_length": detection.median_aligned_length,
                 "sampled_reads": detection.sampled_reads,
@@ -1140,6 +1163,7 @@ fn run_call(args: CallArgs) -> Result<()> {
                 } else {
                     Vec::new()
                 },
+                platform_notices: detection.notices(),
                 hifi: detection.platform == Platform::HiFi,
                 hifi_legacy_indels: detection.hifi_legacy_indels(),
                 small_indels_held: cfg.reads == ReadKind::Long

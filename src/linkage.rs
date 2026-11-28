@@ -28,10 +28,11 @@ const LINKAGE_MIN_COUNT: usize = 10;
 /// of a percent can share reads at any depth.
 const LINKAGE_MIN_AF: f64 = 0.01;
 
-/// An indel only the error test stopped, below the allele fraction at which
-/// the widening no longer applies.
-pub(crate) fn linkage_eligible(c: &IndelCandidate) -> bool {
-    !c.filters.is_empty()
+/// A short-read indel only the error test stopped, below the allele fraction at which
+/// the widening no longer applies. Long reads use [`haplotype_linkage_batch`] instead.
+pub(crate) fn linkage_eligible(cfg: &CallerConfig, c: &IndelCandidate) -> bool {
+    cfg.reads == ReadKind::Short
+        && !c.filters.is_empty()
         && c.filters.iter().all(|f| *f == "ERROR_TEST")
         && c.count >= LINKAGE_MIN_COUNT
         && c.count as f64 >= LINKAGE_MIN_AF * c.depth as f64
@@ -244,17 +245,30 @@ pub(crate) fn exemption_eligible(
     cfg: &CallerConfig,
     filters: &[&str],
     count: usize,
+    forward: usize,
     depth: usize,
     strand_balance: f64,
 ) -> bool {
-    cfg.reads == crate::config::ReadKind::Short
-        && strand_balance >= EXEMPT_MIN_BALANCE
-        && !filters.is_empty()
+    if cfg.reads != crate::config::ReadKind::Short
+        || strand_balance < EXEMPT_MIN_BALANCE
+        || filters.is_empty()
+        || count < EXEMPT_MIN_COUNT
+        || (count as f64) < LINKAGE_MIN_AF * depth as f64
+    {
+        return false;
+    }
+    if filters
+        .iter()
+        .all(|f| matches!(*f, "STRAND_BIAS" | "READ_END"))
+    {
+        return true;
+    }
+    let reverse = count.saturating_sub(forward);
+    forward >= 2
+        && reverse >= 2
         && filters
             .iter()
-            .all(|f| matches!(*f, "STRAND_BIAS" | "READ_END"))
-        && count >= EXEMPT_MIN_COUNT
-        && count as f64 >= LINKAGE_MIN_AF * depth as f64
+            .all(|f| matches!(*f, "STRAND_BIAS" | "READ_END" | "ERROR_TEST"))
 }
 
 /// The partner that exempts an SNV from the read-geometry filters.
@@ -288,6 +302,9 @@ impl SiteLink {
 struct WindowMolecule {
     /// Shows the SNV's allele; `None` when its reads disagree at the site.
     alternate: Option<bool>,
+    /// Whether this molecule was observed on the forward / reverse strand at the site.
+    has_fw: bool,
+    has_rv: bool,
     /// Aligned blocks, zero-based half-open.
     blocks: Vec<(i64, i64)>,
     /// Confident non-reference bases.
@@ -317,6 +334,7 @@ pub(crate) fn snv_linkage(
     ctx: &ChunkContext,
     pos: u64,
     alt: u8,
+    require_two_stranded_partner: bool,
 ) -> Option<SiteLink> {
     let (cfg, chunk) = (ctx.cfg, ctx.chunk);
     let seq = chunk.seq;
@@ -364,6 +382,11 @@ pub(crate) fn snv_linkage(
             None if !m.blocks.is_empty() => None,
             _ => Some(shows),
         };
+        if rec.is_reverse() {
+            m.has_rv = true;
+        } else {
+            m.has_fw = true;
+        }
         let (mut ref_pos, mut query_pos) = (rec.pos(), 0usize);
         for op in rec.cigar().iter() {
             match *op {
@@ -424,21 +447,26 @@ pub(crate) fn snv_linkage(
         .collect();
     candidates.sort_unstable();
     let tally = |group: &[WindowMolecule], d: (i64, u8)| {
-        group.iter().fold((0, 0), |(with, over), m| {
+        group.iter().fold((0, 0, 0, 0), |(with, over, fw, rv), m| {
             if m.covers(d.0) {
+                let has = m.differences.binary_search(&d).is_ok();
                 (
-                    with + usize::from(m.differences.binary_search(&d).is_ok()),
+                    with + usize::from(has),
                     over + 1,
+                    fw + usize::from(has && m.has_fw),
+                    rv + usize::from(has && m.has_rv),
                 )
             } else {
-                (with, over)
+                (with, over, fw, rv)
             }
         })
     };
     let mut examined = 0u64;
     let mut best: Option<SiteLink> = None;
     for d in candidates {
-        let (with, without) = (tally(&carriers, d), tally(&others, d));
+        let (w_alt, w_over, w_fw, w_rv) = tally(&carriers, d);
+        let (o_alt, o_over, o_fw, o_rv) = tally(&others, d);
+        let (with, without) = ((w_alt, w_over), (o_alt, o_over));
         if with.1 < EXEMPT_MIN_READS || without.1 < EXEMPT_MIN_READS {
             continue;
         }
@@ -447,6 +475,11 @@ pub(crate) fn snv_linkage(
             continue;
         }
         examined += 1;
+        if require_two_stranded_partner
+            && (w_fw + o_fw < 2 || w_rv + o_rv < 2 || w_fw == 0 || w_rv == 0)
+        {
+            continue;
+        }
         let carried = with.0 as f64 / with.1 as f64;
         let outside = without.0 as f64 / without.1 as f64;
         if carried < EXEMPT_MIN_CARRIED || outside > EXEMPT_MAX_OUTSIDE * carried {
@@ -524,9 +557,20 @@ impl HapLink {
     }
 }
 
-/// A long-read indel of one or two bases that only the control rule holds back.
-pub(crate) fn haplotype_linkage_eligible(c: &IndelCandidate) -> bool {
-    c.filters.len() == 1 && c.filters[0] == "SMALL_INDEL_NEEDS_CONTROL"
+/// A long-read indel held only by the control rule and/or the error test. When the error test
+/// stopped it, it must also meet the linkage count and allele-fraction floors.
+pub(crate) fn haplotype_linkage_eligible(cfg: &CallerConfig, c: &IndelCandidate) -> bool {
+    if cfg.reads != ReadKind::Long || c.filters.is_empty() {
+        return false;
+    }
+    if c.filters.len() == 1 && c.filters[0] == "SMALL_INDEL_NEEDS_CONTROL" {
+        return true;
+    }
+    c.filters
+        .iter()
+        .all(|f| matches!(*f, "ERROR_TEST" | "SMALL_INDEL_NEEDS_CONTROL"))
+        && c.count >= LINKAGE_MIN_COUNT
+        && c.count as f64 >= LINKAGE_MIN_AF * c.depth as f64
 }
 
 /// Whether reads with the partner allele carry the indel more often than the others.
@@ -547,83 +591,28 @@ struct Split {
     without_reference: usize,
 }
 
-/// Long reads: an error indel is scattered over the reads of every haplotype, a real one sits on
-/// the reads of one haplotype, which carry that haplotype's other alleles too, often kilobases
-/// away. Partners are the substitutions common in the sample (at least 3 reads and 1% at a
-/// position) and the other candidate indels, at least [`HAP_MIN_DISTANCE`] bases from the indel,
-/// on the reads over it. Each is tested as its allele (the reads with that base, or with or
-/// without that indel: a haplotype, or the reference side of one) against the other reads at its
-/// position, for carrying the indel (one-sided Fisher exact test, corrected for the partners
-/// examined and for the candidate indels of one or two bases in the genome, any of which could
-/// be tested). The best significant partner rescues the indel if its reads carry the indel
-/// nearly as often as the other reads fit the reference ([`HAP_MIN_CARRIED`]) and the indel is at
-/// most a fifth as common among those other reads. A variant beside the indel's homopolymer run
-/// changes the run on its haplotype, and with it the error rate there: such positions are never
-/// partners, and when one of them is linked to the indel the carried share must be higher
-/// ([`HAP_CONTEXT_MIN_CARRIED`]). An indel that is the only difference of its haplotype over
-/// more than a read length has no partner and stays held. Returns the evidence when it rescues.
-// The chunk's reader and reference, as for the short-read linkage test.
+/// Long reads: batch [`haplotype_linkage`] over all eligible candidates in a chunk using one BAM
+/// fetch per bounded batch instead of fetching once per candidate. Results are identical to
+/// evaluating each candidate independently.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn haplotype_linkage(
+pub(crate) fn haplotype_linkage_batch(
     bam: &mut bam::IndexedReader,
     tid: u32,
     contig: &str,
     seq: &[u8],
-    c: &IndelCandidate,
-    carriers: &KeyMap<Shows>,
+    items: &[(&IndelCandidate, &KeyMap<Shows>)],
     model: &IndelModel,
     primers: &Intervals,
     cfg: &CallerConfig,
-) -> Result<Option<HapLink>> {
+) -> Result<Vec<Option<HapLink>>> {
+    let mut results: Vec<Option<HapLink>> = (0..items.len()).map(|_| None).collect();
+    if items.is_empty() {
+        return Ok(results);
+    }
     let contig_primers = primers.of_contig(contig);
     let long_reads = cfg.reads == ReadKind::Long;
-    let anchor = c.pos as usize - 1;
-    let af = c.count as f64 / c.depth as f64;
-    // The indel's run, or its span; the reach around it where a variant changes the context;
-    // and the stretch inside which no partner is taken.
-    let run_end = anchor + 1 + c.hrun.1.max(c.reference.len().max(c.alternate.len()) - 1);
-    let context = (
-        anchor.saturating_sub(HAP_CONTEXT_REACH),
-        run_end + HAP_CONTEXT_REACH,
-    );
-    let in_context = |p: usize| p >= context.0 && p < context.1;
-    let excluded = (
-        anchor.saturating_sub(HAP_MIN_DISTANCE),
-        run_end + HAP_MIN_DISTANCE,
-    );
-    let band = |share: f64| share >= 0.5 * af && share <= (2.0 * af).min(0.95);
-    let (lo, hi) = (
-        anchor.saturating_sub(HAP_MAX_REACH),
-        run_end + HAP_MAX_REACH,
-    );
-    // The partner allele may be the reference base, at a position where the substitution is
-    // common, so every listed position is read; inside the context reach, for the context check.
-    let mut positions: Vec<usize> = model
-        .common_between(tid, lo as u32, hi as u32)
-        .iter()
-        .map(|e| e.0 as usize)
-        .filter(|&p| in_context(p) || p < excluded.0 || p >= excluded.1)
-        .collect();
-    positions.dedup();
-    let indels: Vec<&Event> = model
-        .candidates(tid)
-        .iter()
-        .filter(|o| {
-            o.event.start >= lo
-                && o.event.start < hi
-                && (o.span_end < excluded.0 || o.event.start >= excluded.1)
-                && !o.shifted
-                && o.raw as usize >= HAP_MIN_READS
-        })
-        .map(|o| &o.event)
-        .collect();
-    if positions.is_empty() && indels.is_empty() {
-        return Ok(None);
-    }
-    // Per position: reads by base (A, C, G, T) and by what they show at the indel (reference,
-    // the indel, something else); per partner indel: reads without and with it, the same way.
-    let mut tally = vec![[[0usize; 3]; 4]; positions.len()];
-    let mut indel_tally = vec![[[0usize; 3]; 2]; indels.len()];
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| items[i].0.pos);
     let code = |b: u8| match b.to_ascii_uppercase() {
         b'A' => Some(0usize),
         b'C' => Some(1),
@@ -631,192 +620,628 @@ pub(crate) fn haplotype_linkage(
         b'T' => Some(3),
         _ => None,
     };
-    bam.fetch((tid, anchor as i64, run_end as i64))?;
-    let mut scratch = Vec::new();
-    let mut seen: KeyMap<()> = KeyMap::default();
-    let mut events: Vec<Event> = Vec::new();
-    for rec in bam.records() {
-        let rec = rec?;
-        if bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
+
+    let mut pos_start = 0usize;
+    while pos_start < order.len() {
+        // Choose a batch whose tally tables fit comfortably in memory.
+        let first_c = items[order[pos_start]].0;
+        let probe_lo = (first_c.pos as usize - 1).saturating_sub(HAP_MAX_REACH);
+        let probe_hi = first_c.pos as usize + HAP_MAX_REACH + 10_000;
+        let est_partners = model
+            .common_between(tid, probe_lo as u32, probe_hi as u32)
+            .len()
+            + model.candidates(tid).len().min(2000);
+        let batch_cap = (200_000 / est_partners.max(1)).clamp(1, 256);
+        let batch = &order[pos_start..(pos_start + batch_cap).min(order.len())];
+        pos_start += batch.len();
+
+        struct Slot<'a> {
+            out_idx: usize,
+            c: &'a IndelCandidate,
+            carriers: &'a KeyMap<Shows>,
+            anchor: usize,
+            run_end: usize,
+            lo: usize,
+            hi: usize,
+            context: (usize, usize),
+            excluded: (usize, usize),
+            seen: KeyMap<()>,
+            snv_tally: Vec<[[usize; 3]; 4]>,
+            indel_tally: Vec<[[usize; 3]; 2]>,
+        }
+
+        let mut fetch_lo = usize::MAX;
+        let mut fetch_hi = 0usize;
+        let mut partner_lo = usize::MAX;
+        let mut partner_hi = 0usize;
+        for &idx in batch {
+            let c = items[idx].0;
+            let anchor = c.pos as usize - 1;
+            let run_end = anchor + 1 + c.hrun.1.max(c.reference.len().max(c.alternate.len()) - 1);
+            fetch_lo = fetch_lo.min(anchor);
+            fetch_hi = fetch_hi.max(run_end);
+            partner_lo = partner_lo.min(anchor.saturating_sub(HAP_MAX_REACH));
+            partner_hi = partner_hi.max(run_end + HAP_MAX_REACH);
+        }
+
+        let mut positions: Vec<usize> = model
+            .common_between(tid, partner_lo as u32, partner_hi as u32)
+            .iter()
+            .map(|e| e.0 as usize)
+            .collect();
+        positions.dedup();
+        let indels: Vec<(&Event, usize)> = model
+            .candidates(tid)
+            .iter()
+            .filter(|o| {
+                o.event.start >= partner_lo
+                    && o.event.start < partner_hi
+                    && !o.shifted
+                    && o.raw as usize >= HAP_MIN_READS
+            })
+            .map(|o| (&o.event, o.span_end))
+            .collect();
+        if positions.is_empty() && indels.is_empty() {
             continue;
         }
-        let key = molecule_key(&mut scratch, &rec);
-        let Some(&shows) = carriers.get(&key) else {
-            continue;
-        };
-        let state = match shows {
-            Shows::Reference => 0,
-            Shows::Allele => 1,
-            _ => 2,
-        };
-        // A molecule counts once, through its first alignment over the indel.
-        if seen.insert(key, ()).is_some() {
-            continue;
-        }
-        let span = if contig_primers.is_empty() {
-            (0, 0)
-        } else {
-            bam_io::aligned_span(&rec)
-        };
-        let junction = if long_reads {
-            bam_io::junction_bounds(&rec)
-        } else {
-            (0, rec.seq_len())
-        };
-        if bam_io::in_primer_end(contig_primers, span, anchor as u64) {
-            continue;
-        }
-        let (read_seq, qualities) = (rec.seq(), rec.qual());
-        let (mut ref_pos, mut query_pos) = (rec.pos(), 0usize);
-        for op in rec.cigar().iter() {
-            match *op {
-                Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
-                    let (start, end) = (ref_pos as usize, (ref_pos + i64::from(n)) as usize);
-                    let from = positions.partition_point(|&p| p < start);
-                    for (i, &p) in positions.iter().enumerate().skip(from) {
-                        if p >= end {
-                            break;
-                        }
-                        if bam_io::in_primer_end(contig_primers, span, p as u64) {
-                            continue;
-                        }
-                        let q = query_pos + (p - start);
-                        if q < qualities.len()
-                            && q >= junction.0
-                            && q < junction.1
-                            && bam_io::usable_bq(qualities[q], cfg.min_baseq)
-                        {
-                            if let Some(b) = code(read_seq[q]) {
-                                tally[i][b][state] += 1;
-                            }
-                        }
-                    }
-                    ref_pos += i64::from(n);
-                    query_pos += n as usize;
+
+        let mut slots: Vec<Slot<'_>> = batch
+            .iter()
+            .map(|&idx| {
+                let (c, carriers) = items[idx];
+                let anchor = c.pos as usize - 1;
+                let run_end =
+                    anchor + 1 + c.hrun.1.max(c.reference.len().max(c.alternate.len()) - 1);
+                Slot {
+                    out_idx: idx,
+                    c,
+                    carriers,
+                    anchor,
+                    run_end,
+                    lo: anchor.saturating_sub(HAP_MAX_REACH),
+                    hi: run_end + HAP_MAX_REACH,
+                    context: (
+                        anchor.saturating_sub(HAP_CONTEXT_REACH),
+                        run_end + HAP_CONTEXT_REACH,
+                    ),
+                    excluded: (
+                        anchor.saturating_sub(HAP_MIN_DISTANCE),
+                        run_end + HAP_MIN_DISTANCE,
+                    ),
+                    seen: KeyMap::default(),
+                    snv_tally: vec![[[0usize; 3]; 4]; positions.len()],
+                    indel_tally: vec![[[0usize; 3]; 2]; indels.len()],
                 }
-                Cigar::Del(n) | Cigar::RefSkip(n) => ref_pos += i64::from(n),
-                Cigar::Ins(n) | Cigar::SoftClip(n) => query_pos += n as usize,
-                Cigar::HardClip(_) | Cigar::Pad(_) => {}
+            })
+            .collect();
+
+        bam.fetch((tid, fetch_lo as i64, fetch_hi as i64))?;
+        let mut record = bam::Record::new();
+        let mut scratch = Vec::new();
+        let mut events: Vec<Event> = Vec::new();
+        let mut matched: Vec<(usize, usize)> = Vec::new();
+        let mut read_snvs: Vec<(usize, usize)> = Vec::new();
+        let mut read_indels: Vec<(usize, usize)> = Vec::new();
+
+        while let Some(res) = bam.read(&mut record) {
+            res?;
+            if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates) {
+                continue;
             }
-        }
-        // Partner indels the read reaches across, with a margin on both sides.
-        let (first, last) = (rec.pos() + HAP_INDEL_MARGIN, ref_pos - HAP_INDEL_MARGIN);
-        let from = indels.partition_point(|e| (e.start as i64) < first);
-        if indels.get(from).is_some_and(|e| (e.start as i64) < last) {
-            events.clear();
-            cigar_events_at(&rec, seq, cfg.max_indel_len, &mut 0, |e, q| {
-                if q >= junction.0
-                    && q < junction.1
-                    && !bam_io::in_primer_end(contig_primers, span, e.start as u64)
-                {
-                    events.extend(left_aligned(&e, seq));
-                }
-            });
-            events.sort_unstable();
-            for (k, e) in indels.iter().enumerate().skip(from) {
-                if e.start as i64 >= last {
+            let rec_start = record.pos().max(0) as usize;
+            let rec_ref_len: usize = record
+                .raw_cigar()
+                .iter()
+                .map(|&op| match op & 0xf {
+                    0 | 2 | 3 | 7 | 8 => (op >> 4) as usize,
+                    _ => 0,
+                })
+                .sum();
+            let rec_end = rec_start + rec_ref_len;
+            let key = molecule_key(&mut scratch, &record);
+            let span = if contig_primers.is_empty() {
+                (0, 0)
+            } else {
+                bam_io::aligned_span(&record)
+            };
+            matched.clear();
+            for (si, slot) in slots.iter_mut().enumerate() {
+                if slot.anchor >= rec_end {
                     break;
                 }
-                if (e.end() as i64) < last
-                    && !bam_io::in_primer_end(contig_primers, span, e.start as u64)
+                if slot.run_end <= rec_start {
+                    continue;
+                }
+                let Some(&shows) = slot.carriers.get(&key) else {
+                    continue;
+                };
+                if slot.seen.insert(key, ()).is_some() {
+                    continue;
+                }
+                if bam_io::in_primer_end(contig_primers, span, slot.anchor as u64) {
+                    continue;
+                }
+                let state = match shows {
+                    Shows::Reference => 0,
+                    Shows::Allele => 1,
+                    _ => 2,
+                };
+                matched.push((si, state));
+            }
+            if matched.is_empty() {
+                continue;
+            }
+
+            let junction = if long_reads {
+                bam_io::junction_bounds(&record)
+            } else {
+                (0, record.seq_len())
+            };
+            let (read_seq, qualities) = (record.seq(), record.qual());
+            let (mut ref_pos, mut query_pos) = (record.pos(), 0usize);
+            read_snvs.clear();
+            for op in record.cigar().iter() {
+                match *op {
+                    Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
+                        let (start, end) = (ref_pos as usize, (ref_pos + i64::from(n)) as usize);
+                        let from = positions.partition_point(|&p| p < start);
+                        for (i, &p) in positions.iter().enumerate().skip(from) {
+                            if p >= end {
+                                break;
+                            }
+                            if bam_io::in_primer_end(contig_primers, span, p as u64) {
+                                continue;
+                            }
+                            let q = query_pos + (p - start);
+                            if q < qualities.len()
+                                && q >= junction.0
+                                && q < junction.1
+                                && bam_io::usable_bq(qualities[q], cfg.min_baseq)
+                            {
+                                if let Some(b) = code(read_seq[q]) {
+                                    read_snvs.push((i, b));
+                                }
+                            }
+                        }
+                        ref_pos += i64::from(n);
+                        query_pos += n as usize;
+                    }
+                    Cigar::Del(n) | Cigar::RefSkip(n) => ref_pos += i64::from(n),
+                    Cigar::Ins(n) | Cigar::SoftClip(n) => query_pos += n as usize,
+                    Cigar::HardClip(_) | Cigar::Pad(_) => {}
+                }
+            }
+            read_indels.clear();
+            let (first, last) = (record.pos() + HAP_INDEL_MARGIN, ref_pos - HAP_INDEL_MARGIN);
+            let from = indels.partition_point(|&(e, _)| (e.start as i64) < first);
+            if indels.get(from).is_some_and(|&(e, _)| (e.start as i64) < last) {
+                events.clear();
+                cigar_events_at(&record, seq, cfg.max_indel_len, &mut 0, |e, q| {
+                    if q >= junction.0
+                        && q < junction.1
+                        && !bam_io::in_primer_end(contig_primers, span, e.start as u64)
+                    {
+                        events.extend(left_aligned(&e, seq));
+                    }
+                });
+                events.sort_unstable();
+                for (k, &(e, _)) in indels.iter().enumerate().skip(from) {
+                    if e.start as i64 >= last {
+                        break;
+                    }
+                    if (e.end() as i64) < last
+                        && !bam_io::in_primer_end(contig_primers, span, e.start as u64)
+                    {
+                        read_indels.push((k, usize::from(events.binary_search(e).is_ok())));
+                    }
+                }
+            }
+            for &(si, state) in &matched {
+                let slot = &mut slots[si];
+                for &(pi, b) in &read_snvs {
+                    slot.snv_tally[pi][b][state] += 1;
+                }
+                for &(ki, shows) in &read_indels {
+                    slot.indel_tally[ki][shows][state] += 1;
+                }
+            }
+        }
+
+        let split = |pos: usize, allele: String, group: &[usize; 3], all: &[usize; 3]| Split {
+            pos,
+            allele,
+            with: (group[1], group.iter().sum()),
+            without: (
+                all[1] - group[1],
+                all.iter().sum::<usize>() - group.iter().sum::<usize>(),
+            ),
+            without_reference: all[0] - group[0],
+        };
+        let total = |t: &[[usize; 3]]| {
+            t.iter().fold([0usize; 3], |mut a, x| {
+                (0..3).for_each(|k| a[k] += x[k]);
+                a
+            })
+        };
+        let meets = |s: &Split, min_carried: f64| {
+            let carried = s.with.0 as f64 / s.with.1 as f64;
+            let outside = s.without.0 as f64 / s.without.1 as f64;
+            let fit = s.without_reference as f64 / s.without.1 as f64;
+            carried >= min_carried * fit && outside <= HAP_MAX_OUTSIDE * carried
+        };
+
+        for slot in &slots {
+            let c = slot.c;
+            let af = c.count as f64 / c.depth as f64;
+            let af_clean = c.count as f64 / (c.ref_depth + c.count).max(1) as f64;
+            let in_context = |p: usize| p >= slot.context.0 && p < slot.context.1;
+            let band = |share: f64| share >= 0.5 * af && share <= (2.0 * af_clean).min(0.95);
+            let mut splits: Vec<Split> = Vec::new();
+            for (&p, t) in positions.iter().zip(&slot.snv_tally) {
+                if p < slot.lo
+                    || p >= slot.hi
+                    || !(in_context(p) || p < slot.excluded.0 || p >= slot.excluded.1)
                 {
-                    let shows = events.binary_search(e).is_ok();
-                    indel_tally[k][usize::from(shows)][state] += 1;
+                    continue;
+                }
+                let all = total(t);
+                for (b, x) in t.iter().enumerate() {
+                    splits.push(split(p, (b"ACGT"[b] as char).to_string(), x, &all));
+                }
+            }
+            for (&(e, span_end), t) in indels.iter().zip(&slot.indel_tally) {
+                if e.start < slot.lo
+                    || e.start >= slot.hi
+                    || !(span_end < slot.excluded.0 || e.start >= slot.excluded.1)
+                {
+                    continue;
+                }
+                let bases = String::from_utf8_lossy(e.bases()).into_owned();
+                let sign = if e.is_insertion() { '+' } else { '-' };
+                let all = total(t);
+                splits.push(split(e.start, format!("{sign}{bases}"), &t[1], &all));
+                splits.push(split(e.start, format!("~{sign}{bases}"), &t[0], &all));
+            }
+            let mut examined = 0u64;
+            let mut linked_context = false;
+            let mut best: Option<(f64, &Split)> = None;
+            let mut best_meeting: Option<(f64, &Split)> = None;
+            for s in &splits {
+                let (with, without) = (s.with, s.without);
+                if with.1 < HAP_MIN_READS || without.1 < HAP_MIN_READS {
+                    continue;
+                }
+                let share = with.1 as f64 / (with.1 + without.1) as f64;
+                if in_context(s.pos) {
+                    if share >= 0.5 * af
+                        && share <= 0.95
+                        && enriched(with, without)
+                        && fisher(with, without) < HAP_CONTEXT_ALPHA
+                    {
+                        linked_context = true;
+                    }
+                    continue;
+                }
+                if !band(share) {
+                    continue;
+                }
+                examined += 1;
+                if !enriched(with, without) {
+                    continue;
+                }
+                let p_value = fisher(with, without);
+                if best.is_none_or(|x| p_value < x.0) {
+                    best = Some((p_value, s));
+                }
+                if meets(s, HAP_MIN_CARRIED) && best_meeting.is_none_or(|x| p_value < x.0) {
+                    best_meeting = Some((p_value, s));
+                }
+            }
+            let min_carried = if linked_context {
+                HAP_CONTEXT_MIN_CARRIED
+            } else {
+                HAP_MIN_CARRIED
+            };
+            let Some((p, s)) = best_meeting.or(best) else {
+                continue;
+            };
+            let tests = if c.filters.contains(&"ERROR_TEST") || c.event.bases().len() > 2 {
+                model.summary.candidate_alleles.max(1) as f64
+            } else {
+                model.small_candidates.max(1) as f64
+            };
+            let corrected = (p * examined as f64 * tests).min(1.0);
+            if corrected <= cfg.alpha && meets(s, min_carried) {
+                results[slot.out_idx] = Some(HapLink {
+                    partner: format!("{}{}", s.pos + 1, s.allele),
+                    with: s.with,
+                    without: s.without,
+                    without_reference: s.without_reference,
+                    corrected,
+                });
+            }
+        }
+    }
+    Ok(results)
+}
+
+/// Long-read SNV held only by `STRAND_BIAS` and/or `ERROR_TEST`, seen on both strands with
+/// enough reads and allele fraction for distant haplotype linkage to separate a true minor
+/// haplotype from a sequencing error.
+pub(crate) fn long_snv_linkage_eligible(
+    cfg: &CallerConfig,
+    filters: &[&str],
+    count: usize,
+    forward: usize,
+    depth: usize,
+    strand_balance: f64,
+) -> bool {
+    let reverse = count.saturating_sub(forward);
+    cfg.reads == ReadKind::Long
+        && forward >= 2
+        && reverse >= 2
+        && strand_balance >= EXEMPT_MIN_BALANCE
+        && !filters.is_empty()
+        && filters
+            .iter()
+            .all(|f| matches!(*f, "STRAND_BIAS" | "ERROR_TEST"))
+        && count >= EXEMPT_MIN_COUNT
+        && count as f64 >= LINKAGE_MIN_AF * depth as f64
+}
+
+/// Query passed into [`snv_haplotype_linkage_batch`].
+pub(crate) struct SnvLinkQuery {
+    pub(crate) pos: u64,
+    pub(crate) alt: u8,
+    pub(crate) count: usize,
+    pub(crate) depth: usize,
+}
+
+/// Long reads: batch distant (`>= HAP_MIN_DISTANCE`, up to `HAP_MAX_REACH`) two-stranded SNV
+/// haplotype linkage across all eligible SNVs in a chunk in one bounded-memory BAM pass per batch.
+/// Requires both the partner allele and the double-carrier molecules to appear on both strands,
+/// preventing strand-specific pore errors from rescuing one another.
+pub(crate) fn snv_haplotype_linkage_batch(
+    bam: &mut bam::IndexedReader,
+    ctx: &ChunkContext,
+    items: &[SnvLinkQuery],
+) -> Result<Vec<Option<SiteLink>>> {
+    let mut results: Vec<Option<SiteLink>> = (0..items.len()).map(|_| None).collect();
+    if items.is_empty() {
+        return Ok(results);
+    }
+    let (cfg, chunk, model) = (ctx.cfg, ctx.chunk, ctx.indel_model);
+    let contig_primers = ctx.primers.of_contig(chunk.id);
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| items[i].pos);
+    let code = |b: u8| match b.to_ascii_uppercase() {
+        b'A' => Some(0u8),
+        b'C' => Some(1u8),
+        b'G' => Some(2u8),
+        b'T' => Some(3u8),
+        _ => None,
+    };
+
+    let mut pos_start = 0usize;
+    while pos_start < order.len() {
+        let first_p = items[order[pos_start]].pos as usize;
+        let probe_lo = first_p.saturating_sub(HAP_MAX_REACH);
+        let probe_hi = first_p + HAP_MAX_REACH + 10_000;
+        let est_partners = model
+            .common_between(chunk.tid, probe_lo as u32, probe_hi as u32)
+            .len();
+        let batch_cap = (150_000 / est_partners.max(1)).clamp(1, 256);
+        let batch = &order[pos_start..(pos_start + batch_cap).min(order.len())];
+        pos_start += batch.len();
+
+        let mut fetch_lo = usize::MAX;
+        let mut fetch_hi = 0usize;
+        for &idx in batch {
+            let p = items[idx].pos as usize;
+            fetch_lo = fetch_lo.min(p);
+            fetch_hi = fetch_hi.max(p + 1);
+        }
+        let partner_lo = fetch_lo.saturating_sub(HAP_MAX_REACH);
+        let partner_hi = fetch_hi + HAP_MAX_REACH;
+
+        let mut positions: Vec<usize> = model
+            .common_between(chunk.tid, partner_lo as u32, partner_hi as u32)
+            .iter()
+            .map(|e| e.0 as usize)
+            .collect();
+        for &idx in batch {
+            positions.push(items[idx].pos as usize);
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        if positions.len() <= 1 {
+            continue;
+        }
+
+        struct Slot {
+            out_idx: usize,
+            pos: usize,
+            pos_idx: usize,
+            alt_code: u8,
+            af: f64,
+            lo: usize,
+            hi: usize,
+            seen: KeyMap<()>,
+            /// `[partner_pos][base 0..4][carrier*2 + reverse]`
+            tally: Vec<[[usize; 4]; 4]>,
+        }
+
+        let mut slots: Vec<Slot> = batch
+            .iter()
+            .filter_map(|&idx| {
+                let q = &items[idx];
+                let alt_code = code(q.alt)?;
+                let pos = q.pos as usize;
+                let pos_idx = positions.binary_search(&pos).ok()?;
+                Some(Slot {
+                    out_idx: idx,
+                    pos,
+                    pos_idx,
+                    alt_code,
+                    af: q.count as f64 / q.depth.max(1) as f64,
+                    lo: pos.saturating_sub(HAP_MAX_REACH),
+                    hi: pos + HAP_MAX_REACH + 1,
+                    seen: KeyMap::default(),
+                    tally: vec![[[0usize; 4]; 4]; positions.len()],
+                })
+            })
+            .collect();
+        if slots.is_empty() {
+            continue;
+        }
+
+        bam.fetch((chunk.tid, fetch_lo as i64, fetch_hi as i64))?;
+        let mut record = bam::Record::new();
+        let mut scratch = Vec::new();
+        let mut cap_scratch = Vec::new();
+        let mut read_snvs: Vec<(usize, u8)> = Vec::new();
+
+        while let Some(res) = bam.read(&mut record) {
+            res?;
+            if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates)
+                || !ctx.depth_cap.keep_record(&record, &mut cap_scratch)
+            {
+                continue;
+            }
+            let span = if contig_primers.is_empty() {
+                (0, 0)
+            } else {
+                bam_io::aligned_span(&record)
+            };
+            let junction = bam_io::junction_bounds(&record);
+            let (read_seq, qualities) = (record.seq(), record.qual());
+            let (mut ref_pos, mut query_pos) = (record.pos().max(0) as usize, 0usize);
+            read_snvs.clear();
+            for op in record.cigar().iter() {
+                match *op {
+                    Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
+                        let (start, end) = (ref_pos, ref_pos + n as usize);
+                        let from = positions.partition_point(|&p| p < start);
+                        for (i, &p) in positions.iter().enumerate().skip(from) {
+                            if p >= end {
+                                break;
+                            }
+                            if bam_io::in_primer_end(contig_primers, span, p as u64) {
+                                continue;
+                            }
+                            let q = query_pos + (p - start);
+                            if q < qualities.len()
+                                && q >= junction.0
+                                && q < junction.1
+                                && bam_io::usable_bq(qualities[q], cfg.min_baseq)
+                            {
+                                if let Some(b) = code(read_seq[q]) {
+                                    read_snvs.push((i, b));
+                                }
+                            }
+                        }
+                        ref_pos += n as usize;
+                        query_pos += n as usize;
+                    }
+                    Cigar::Del(n) | Cigar::RefSkip(n) => ref_pos += n as usize,
+                    Cigar::Ins(n) | Cigar::SoftClip(n) => query_pos += n as usize,
+                    Cigar::HardClip(_) | Cigar::Pad(_) => {}
+                }
+            }
+            if read_snvs.len() <= 1 {
+                continue;
+            }
+            let key = molecule_key(&mut scratch, &record);
+            let rev = usize::from(record.is_reverse());
+            let first_idx = read_snvs[0].0;
+            let last_idx = read_snvs[read_snvs.len() - 1].0;
+            for slot in &mut slots {
+                if slot.pos_idx < first_idx {
+                    continue;
+                }
+                if slot.pos_idx > last_idx {
+                    break;
+                }
+                let Ok(found) = read_snvs.binary_search_by_key(&slot.pos_idx, |&(pi, _)| pi) else {
+                    continue;
+                };
+                if slot.seen.insert(key, ()).is_some() {
+                    continue;
+                }
+                let is_carrier = read_snvs[found].1 == slot.alt_code;
+                let state = usize::from(is_carrier) * 2 + rev;
+                for &(pi, b) in &read_snvs {
+                    let p = positions[pi];
+                    if p >= slot.lo && p < slot.hi && p.abs_diff(slot.pos) >= HAP_MIN_DISTANCE {
+                        slot.tally[pi][b as usize][state] += 1;
+                    }
+                }
+            }
+        }
+
+        for slot in &slots {
+            let mut examined = 0u64;
+            let mut best: Option<SiteLink> = None;
+            for (&p, t) in positions.iter().zip(&slot.tally) {
+                if p < slot.lo || p >= slot.hi || p.abs_diff(slot.pos) < HAP_MIN_DISTANCE {
+                    continue;
+                }
+                let Some(ref_code) = chunk.seq.get(p).and_then(|&b| code(b)) else {
+                    continue;
+                };
+                let mut with_tot = 0usize;
+                let mut without_tot = 0usize;
+                for base_counts in t {
+                    without_tot += base_counts[0] + base_counts[1];
+                    with_tot += base_counts[2] + base_counts[3];
+                }
+                if with_tot < EXEMPT_MIN_READS || without_tot < EXEMPT_MIN_READS {
+                    continue;
+                }
+                for (b, c) in t.iter().enumerate() {
+                    if b as u8 == ref_code {
+                        continue;
+                    }
+                    let (without_fw, without_rv, with_fw, with_rv) = (c[0], c[1], c[2], c[3]);
+                    let with_alt = with_fw + with_rv;
+                    let without_alt = without_fw + without_rv;
+                    let share = (with_alt + without_alt) as f64 / (with_tot + without_tot) as f64;
+                    if share < 0.5 * slot.af || share > (2.0 * slot.af).min(0.95) {
+                        continue;
+                    }
+                    examined += 1;
+                    // Both the partner allele and the co-carrying molecules must appear on both
+                    // strands, ruling out strand-specific nanopore error pairs.
+                    if with_fw + without_fw < 2
+                        || with_rv + without_rv < 2
+                        || with_fw == 0
+                        || with_rv == 0
+                    {
+                        continue;
+                    }
+                    let carried = with_alt as f64 / with_tot as f64;
+                    let outside = without_alt as f64 / without_tot as f64;
+                    if carried < EXEMPT_MIN_CARRIED || outside > EXEMPT_MAX_OUTSIDE * carried {
+                        continue;
+                    }
+                    let p_val = fisher((with_alt, with_tot), (without_alt, without_tot));
+                    if best.as_ref().is_none_or(|cur| p_val < cur.corrected) {
+                        best = Some(SiteLink {
+                            partner: (p as i64, b"ACGT"[b]),
+                            with: (with_alt, with_tot),
+                            without: (without_alt, without_tot),
+                            corrected: p_val,
+                        });
+                    }
+                }
+            }
+            if let Some(mut link) = best {
+                link.corrected = (link.corrected * examined as f64 * ctx.ntests as f64).min(1.0);
+                if link.corrected <= cfg.alpha {
+                    results[slot.out_idx] = Some(link);
                 }
             }
         }
     }
-    let mut splits: Vec<Split> = Vec::new();
-    // A group of reads split off at a partner, against the rest there.
-    let split = |pos: usize, allele: String, group: &[usize; 3], all: &[usize; 3]| Split {
-        pos,
-        allele,
-        with: (group[1], group.iter().sum()),
-        without: (
-            all[1] - group[1],
-            all.iter().sum::<usize>() - group.iter().sum::<usize>(),
-        ),
-        without_reference: all[0] - group[0],
-    };
-    let total = |t: &[[usize; 3]]| {
-        t.iter().fold([0usize; 3], |mut a, x| {
-            (0..3).for_each(|k| a[k] += x[k]);
-            a
-        })
-    };
-    for (&p, t) in positions.iter().zip(&tally) {
-        let all = total(t);
-        for (b, x) in t.iter().enumerate() {
-            splits.push(split(p, (b"ACGT"[b] as char).to_string(), x, &all));
-        }
-    }
-    for (e, t) in indels.iter().zip(&indel_tally) {
-        let bases = String::from_utf8_lossy(e.bases()).into_owned();
-        let sign = if e.is_insertion() { '+' } else { '-' };
-        let all = total(t);
-        splits.push(split(e.start, format!("{sign}{bases}"), &t[1], &all));
-        splits.push(split(e.start, format!("~{sign}{bases}"), &t[0], &all));
-    }
-    let meets = |s: &Split, min_carried: f64| {
-        let carried = s.with.0 as f64 / s.with.1 as f64;
-        let outside = s.without.0 as f64 / s.without.1 as f64;
-        let fit = s.without_reference as f64 / s.without.1 as f64;
-        carried >= min_carried * fit && outside <= HAP_MAX_OUTSIDE * carried
-    };
-    let mut examined = 0u64;
-    let mut linked_context = false;
-    // The best partner of all, and the best that meets the carrier conditions, by p.
-    let mut best: Option<(f64, &Split)> = None;
-    let mut best_meeting: Option<(f64, &Split)> = None;
-    for s in &splits {
-        let (with, without) = (s.with, s.without);
-        if with.1 < HAP_MIN_READS || without.1 < HAP_MIN_READS {
-            continue;
-        }
-        let share = with.1 as f64 / (with.1 + without.1) as f64;
-        if in_context(s.pos) {
-            // A variant beside the run: is its haplotype the one that shows the indel?
-            if share >= 0.5 * af
-                && share <= 0.95
-                && enriched(with, without)
-                && fisher(with, without) < HAP_CONTEXT_ALPHA
-            {
-                linked_context = true;
-            }
-            continue;
-        }
-        if !band(share) {
-            continue;
-        }
-        examined += 1;
-        if !enriched(with, without) {
-            continue;
-        }
-        let p_value = fisher(with, without);
-        if best.is_none_or(|x| p_value < x.0) {
-            best = Some((p_value, s));
-        }
-        if meets(s, HAP_MIN_CARRIED) && best_meeting.is_none_or(|x| p_value < x.0) {
-            best_meeting = Some((p_value, s));
-        }
-    }
-    let min_carried = if linked_context {
-        HAP_CONTEXT_MIN_CARRIED
-    } else {
-        HAP_MIN_CARRIED
-    };
-    let Some((p, s)) = best_meeting.or(best) else {
-        return Ok(None);
-    };
-    let corrected = (p * examined as f64 * model.small_candidates.max(1) as f64).min(1.0);
-    if corrected > cfg.alpha || !meets(s, min_carried) {
-        return Ok(None);
-    }
-    Ok(Some(HapLink {
-        partner: format!("{}{}", s.pos + 1, s.allele),
-        with: s.with,
-        without: s.without,
-        without_reference: s.without_reference,
-        corrected,
-    }))
+    Ok(results)
 }
