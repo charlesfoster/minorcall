@@ -122,14 +122,16 @@ struct Locus<'a> {
     candidate: &'a Candidate,
     vcf: indel::VcfAlleles,
     /// Preferred anchor left of the allele, when the contig has room for one,
-    /// the reference position where the forward sequences begin, and those sequences.
+    /// the reference span the forward sequences cover, and those sequences.
     left: Option<usize>,
     forward_from: usize,
+    forward_to: usize,
     forward: Vec<Hypothesis>,
     /// Index in those sequences where the reference's and the allele's first differ.
     forward_differs: usize,
     /// The same to the right; the backward sequences run leftwards from `backward_to - 1`.
     right: Option<usize>,
+    backward_from: usize,
     backward_to: usize,
     backward: Vec<Hypothesis>,
     backward_differs: usize,
@@ -326,8 +328,14 @@ impl<'a> Locus<'a> {
             std::iter::once(index).chain(others).collect()
         };
         // Sequences start one base inside the outermost anchor position, so
-        // every allowed anchor has the bases beyond it.
+        // every allowed anchor has the bases beyond it. For a multi-base
+        // insertion, extend the far end by its extra bases (`len - 1`) so the
+        // reading still covers reference sequence past the inserted bases
+        // instead of truncating inside them.
+        let extra_ins = event.inserted.len().saturating_sub(1);
         let forward_from = left.map_or(0, |a| a.saturating_sub(ANCHOR_SLACK) + 1);
+        let forward_to = (reach.1 + extra_ins).min(len);
+        let backward_from = reach.0.saturating_sub(extra_ins);
         let backward_to = right.map_or(len, |b| (b + ANCHOR_SLACK).min(len - 1));
         // An allele between the allowed anchor positions would shift the anchor itself.
         let ahead: Vec<&Event> = neighbours
@@ -343,7 +351,7 @@ impl<'a> Locus<'a> {
         let forward = hypotheses(
             reference,
             caps,
-            (forward_from, reach.1),
+            (forward_from, forward_to),
             event,
             &ahead,
             false,
@@ -351,7 +359,7 @@ impl<'a> Locus<'a> {
         let backward = hypotheses(
             reference,
             caps,
-            (reach.0, backward_to),
+            (backward_from, backward_to),
             event,
             &behind,
             true,
@@ -366,9 +374,11 @@ impl<'a> Locus<'a> {
             vcf,
             left,
             forward_from,
+            forward_to,
             forward_differs: differs(&forward),
             forward,
             right,
+            backward_from,
             backward_to,
             backward_differs: differs(&backward),
             backward,
@@ -435,7 +445,7 @@ impl<'a> Locus<'a> {
         let events: Vec<&Event> = combo.iter().map(|&i| &all[i].event).collect();
         let forward = self.left.map(|a| {
             let ahead: Vec<&Event> = events.iter().copied().filter(|n| n.start > a).collect();
-            let range = (self.forward_from, self.reach.1);
+            let range = (self.forward_from, self.forward_to);
             reading(reference, caps, range, &ahead, true, false)
         });
         let backward = self.right.map(|b| {
@@ -444,7 +454,7 @@ impl<'a> Locus<'a> {
                 .copied()
                 .filter(|n| n.end() < b && n.start >= self.reach.0)
                 .collect();
-            let range = (self.reach.0, self.backward_to);
+            let range = (self.backward_from, self.backward_to);
             reading(reference, caps, range, &behind, true, true)
         });
         (forward, backward)
@@ -685,6 +695,9 @@ fn classify(read: &ReadView, locus: &Locus, undecided: &mut u64) -> Option<Verdi
         if offset + n < differs + MIN_DECIDING_BASES {
             return DirOutcome::Undecided;
         }
+        let extra_ins = locus.candidate.event.inserted.len().saturating_sub(1);
+        let pre_end = differs.saturating_sub(offset).min(n);
+        let post_len = (offset + n).saturating_sub(differs + extra_ins);
         // Lowest cost with and without the allele: from mismatches alone, and with
         // the cost of the indels each reading supposes.
         let (mut with, mut without, mut without_is_reference) = (u32::MAX, u32::MAX, false);
@@ -701,10 +714,20 @@ fn classify(read: &ReadView, locus: &Locus, undecided: &mut u64) -> Option<Verdi
             };
             let cost: u32 = if h.indels == 0 {
                 // The reference up to some base, then junk: the cheapest such split.
+                // For a multi-base insertion, a chimera or adapter break at `differs` can
+                // match the candidate's own inserted bases, so do not charge junk for those
+                // extra inserted bases; the bases past the insertion must prove the read
+                // returns to the reference.
                 let (mut matched, mut junk) = (0, RANDOM_BASE * n as u32);
+                if extra_ins > 0 && pre_end == 0 {
+                    junk = junk.min(RANDOM_BASE * post_len as u32);
+                }
                 for i in 0..n {
                     matched += at(i);
                     junk = junk.min(matched + RANDOM_BASE * (n - 1 - i) as u32);
+                    if extra_ins > 0 && i + 1 == pre_end {
+                        junk = junk.min(matched + RANDOM_BASE * post_len as u32);
+                    }
                 }
                 without_prior = without_prior.min(JUNK_PRIOR + junk);
                 matched

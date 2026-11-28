@@ -39,8 +39,8 @@ const RUN_MULTI: usize = NOVEL + 1;
 const MULTI: usize = RUN_MULTI + 8;
 pub(crate) const CELLS: usize = MULTI + 6;
 /// Classes whose site-to-site variation is fitted separately: one base of runs
-/// of 1, 2, 3-4 and 5 or more bases, new-base insertions, several bases of a
-/// run, and other longer events.
+/// of 1, 2, 3 and 4 or more bases, new-base insertions, several bases of a
+/// run of 4 or more bases, and other longer events.
 const DISPERSION_CLASSES: usize = 7;
 /// Error tests one reference position can give rise to: a class of event is
 /// tested against the rate of any event of that class at the site, and a site
@@ -77,25 +77,24 @@ const SITE_COUNT_EXACT: u32 = 40;
 /// Fewer fitted sites than this in a class borrow another class's variation.
 const MIN_DISPERSION_SITES: u64 = 100;
 /// Upper limit of the fitted gamma variance for events within homopolymer
-/// runs (`HRUN >= 2`). Real indel errors are strongly clustered (unbounded fits
-/// reach 16), but on simulated reads with known truth an unbounded fit costs a
-/// fifth of the true 1-2% indels in runs (docs/validation.md). The other classes
-/// (single-base sites with `HRUN=1`, new-base insertions, and longer events
-/// outside runs) keep the fitted value: their errors are rare on average and
-/// concentrated at few sites, which is what a large variance says, and a real
-/// allele of those classes stands far above its class's rate at any fraction
-/// worth calling.
+/// runs of 4 or more bases (`HRUN >= 4`, one or more bases). Real indel errors
+/// are strongly clustered (unbounded fits reach 16), but on long homopolymers
+/// with high error rates an unbounded fit costs true 1-5% indels
+/// (docs/validation.md). The rarer classes (`HRUN <= 3`, new-base insertions,
+/// and longer events outside `HRUN >= 4` runs) keep the fitted value: their
+/// errors are rare on average and concentrated at few sites, which is what a
+/// large variance says, and a real allele of those classes stands far above its
+/// class's rate at any fraction worth calling.
 const RUN_DISPERSION_MAX: f64 = 1.0;
 /// Assumed share of sites carrying a real indel the exclusion rule missed.
 const CONTAMINATION: f64 = 3e-3;
 
 /// A handful of real low-frequency indels would otherwise drive the fit:
-/// counts above a few times the expectation count as "at least this many".
-/// The limit follows the expectation, so that at high depth, where a class
-/// expects hundreds of error reads per site, the spread between sites is
-/// still seen.
+/// counts above several times the expectation count as "at least this many".
+/// Using 8x mu (matching `error_model::dispersion_censor`) avoids censoring
+/// the normal Gamma-Poisson variance tail at high depth.
 fn censor(mu: f64) -> u32 {
-    (3.0 + (2.0 * mu).ceil()).min(1e9) as u32
+    (3.0 + (8.0 * mu).ceil()).min(1e9) as u32
 }
 
 /// A site count as grouped for the dispersion fit.
@@ -172,11 +171,11 @@ fn dispersion_class(cell: usize) -> usize {
         c if c < SLIP_CELLS => match c % RUN_BINS {
             0 => 0,
             1 => 1,
-            2 | 3 => 2,
+            2 => 2,
             _ => 3,
         },
         NOVEL => 4,
-        c if c < MULTI => 5,
+        c if (RUN_MULTI + 2..MULTI).contains(&c) => 5,
         _ => 6,
     }
 }
@@ -304,9 +303,9 @@ pub struct KindSummary {
     pub run_longer: Vec<ClassSummary>,
     /// Other longer events, indexed `length class * 2 + tandem` with length classes 2, 3-5, 6+.
     pub longer: Vec<ClassSummary>,
-    /// Gamma variance of the site-to-site error rate for one base of runs of 1, 2, 3-4 and
-    /// 5 or more bases, new-base insertions, several bases of a run, and other longer
-    /// events; and the sites behind each fit.
+    /// Gamma variance of the site-to-site error rate for one base of runs of 1, 2, 3 and
+    /// 4 or more bases, new-base insertions, several bases of a run of 4 or more bases, and
+    /// other longer events; and the sites behind each fit.
     pub dispersion: [f64; DISPERSION_CLASSES],
     pub dispersion_sites: [u64; DISPERSION_CLASSES],
 }
@@ -1100,7 +1099,7 @@ pub(crate) fn train(
         contamination: CONTAMINATION,
     };
     let class_cap = |class: usize| {
-        if matches!(class, 0 | 4 | 6) {
+        if matches!(class, 0 | 1 | 2 | 4 | 6) {
             f64::INFINITY
         } else {
             RUN_DISPERSION_MAX
