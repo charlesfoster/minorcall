@@ -460,6 +460,8 @@ impl IndelModel {
 
 struct Scan {
     depth: Vec<u32>,
+    /// Depth of reads spanning each position with a CIGAR deletion (`D`), unmasked.
+    del_depth: Vec<u32>,
     /// Junction-unmasked depth (including primer ends) for event-spanning shares.
     span_depth: Vec<u32>,
     /// Alignments ending at each position (exclusive reference end).
@@ -498,9 +500,11 @@ fn scan_chunk(
 ) -> Result<Scan> {
     let (start, end) = (chunk.start as usize, chunk.end as usize);
     let mut steps = vec![0i32; end - start + 1];
+    let mut del_steps = vec![0i32; end - start + 1];
     let mut span_steps = vec![0i32; end - start + 1];
     let mut scan = Scan {
         depth: Vec::new(),
+        del_depth: Vec::new(),
         span_depth: Vec::new(),
         ends: vec![0; end - start],
         other: vec![[0; 4]; end - start],
@@ -566,10 +570,16 @@ fn scan_chunk(
                     }
                     if op & 0xf == 2 {
                         has_indel = true;
+                        if lo < hi {
+                            del_steps[lo - start] += 1;
+                            del_steps[hi - start] -= 1;
+                        }
                         for p in lo..hi {
                             if bam_io::in_primer_end(contig_primers, span, p as u64) {
                                 steps[p - start] -= 1;
                                 steps[p - start + 1] += 1;
+                                del_steps[p - start] -= 1;
+                                del_steps[p - start + 1] += 1;
                             }
                         }
                     } else {
@@ -657,6 +667,14 @@ fn scan_chunk(
         .map(|step| {
             depth += step;
             depth as u32
+        })
+        .collect();
+    let mut d_depth = 0i32;
+    scan.del_depth = del_steps[..end - start]
+        .iter()
+        .map(|step| {
+            d_depth += step;
+            d_depth as u32
         })
         .collect();
     let mut s_depth = 0i32;
@@ -920,7 +938,18 @@ pub(crate) fn train(
                     && targets.is_none_or(|x| x.contains(chunk.id, pos as u64))
             })
             .count() as u64;
-        for (i, (other, &n)) in scan.other.iter().zip(&scan.depth).enumerate() {
+        for (i, ((other, &n), &del_n)) in scan
+            .other
+            .iter()
+            .zip(&scan.depth)
+            .zip(&scan.del_depth)
+            .enumerate()
+        {
+            // Bases inside a majority spanning deletion are mostly misaligned remnants; do not
+            // let them lower the mismatch cap that distinguishes the true deletion from shifted ones.
+            if del_n * 2 >= n {
+                continue;
+            }
             for (base, &count) in other.iter().enumerate() {
                 let share = f64::from(count) / f64::from(n.max(1));
                 if count >= COMMON_MIN_READS && share >= COMMON_MIN_FRACTION {

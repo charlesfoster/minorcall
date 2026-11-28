@@ -80,7 +80,10 @@ pub(crate) fn is_messy_locus(
     count: usize,
     other_depth: usize,
 ) -> bool {
+    let ref_depth = depth.saturating_sub(count + other_depth);
+    let fixed_nonref = ref_depth * 50 < depth && count * 5 >= depth;
     reads == crate::config::ReadKind::Long
+        && !fixed_nonref
         && other_depth as f64 >= messy_other_share * depth as f64
         && other_depth > 2 * count
 }
@@ -913,7 +916,6 @@ fn within_callable(ctx: &ChunkContext, start: usize, len: usize) -> bool {
                 && ctx
                     .targets
                     .is_none_or(|t| t.contains(ctx.chunk.id, p as u64))
-                && !ctx.primers.contains(ctx.chunk.id, p as u64)
         })
 }
 
@@ -984,9 +986,12 @@ fn judge(
     summary.indel_pvalues.push(p);
     let lperr = lperr_from_ln(ln_p, p);
     let corrected = (p * ctx.indel_tests as f64).min(1.0);
-    // As for SNVs: an allele held by most of a long-read site's molecules is judged against all of
-    // them below, not against the few that remain.
-    let test_p = if cfg.reads == crate::config::ReadKind::Long && count > depth - count {
+    // As for SNVs: a majority allele leaves too few reference molecules to tell what strand split
+    // to expect (a handful of reference errors is often one-stranded); keep testing short reads
+    // whose own alt split disagrees with the site's overall strand balance.
+    let test_p = if count > depth - count
+        && (cfg.reads == crate::config::ReadKind::Long || strand.site_balance >= 0.1)
+    {
         1.0
     } else {
         strand_p
@@ -1112,6 +1117,7 @@ fn gather(
     let mut scratch = Vec::new();
     let mut cap_scratch = Vec::new();
     let long_reads = cfg.reads == crate::config::ReadKind::Long;
+    let contig_primers = ctx.primers.of_contig(chunk.id);
     while let Some(result) = bam.read(&mut record) {
         result?;
         let pos = record.pos();
@@ -1130,6 +1136,7 @@ fn gather(
             continue;
         }
         let end = reference_end(&record);
+        let span = (pos.max(0) as u64, end.max(0) as u64);
         while next < order.len() && loci[order[next]].first < end {
             active.push(order[next]);
             next += 1;
@@ -1139,6 +1146,16 @@ fn gather(
         for &i in &active {
             let locus = &mut loci[i];
             if locus.first >= end || pos > locus.last {
+                continue;
+            }
+            if !contig_primers.is_empty()
+                && (locus.candidate.event.start
+                    ..locus
+                        .candidate
+                        .span_end
+                        .max(locus.candidate.event.start + 1))
+                    .any(|p| bam_io::in_primer_end(contig_primers, span, p as u64))
+            {
                 continue;
             }
             let read = view.get_or_insert_with(|| ReadView::new(&record, long_reads));

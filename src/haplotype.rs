@@ -96,6 +96,8 @@ pub(crate) struct Site {
     pub(crate) od_frac: Option<f64>,
     /// Indels: VCF INFO/HRUN (reference homopolymer run length) when present.
     pub(crate) hrun: Option<usize>,
+    /// VCF INFO/AF when present.
+    pub(crate) af: Option<f64>,
 }
 
 #[derive(Debug, Default)]
@@ -199,6 +201,13 @@ pub(crate) fn load_sites(
             .flatten()
             .map(|v| v.to_vec())
             .unwrap_or_default();
+        let af_vals: Vec<f32> = record
+            .info(b"AF")
+            .float()
+            .ok()
+            .flatten()
+            .map(|v| v.to_vec())
+            .unwrap_or_default();
         for (alt_idx, alt) in alleles.iter().skip(1).enumerate() {
             let alt = alt.to_ascii_uppercase();
             summary.sites += 1;
@@ -234,6 +243,12 @@ pub(crate) fn load_sites(
                 .copied()
                 .map(f64::from)
                 .filter(|v| v.is_finite());
+            let af = af_vals
+                .get(alt_idx)
+                .or_else(|| af_vals.first())
+                .copied()
+                .map(f64::from)
+                .filter(|v| v.is_finite());
             sites.push(Site {
                 contig: contig.clone(),
                 pos0,
@@ -245,6 +260,7 @@ pub(crate) fn load_sites(
                 ieq,
                 od_frac,
                 hrun,
+                af,
             });
         }
     }
@@ -268,6 +284,19 @@ pub(crate) fn load_sites(
                     (Kind::Snv, Kind::Del) | (Kind::Del, Kind::Snv)
                 );
             if !shared_snv && !snv_and_del && conflicts(&sites[i], &sites[j]) {
+                if keep_multiallelic_snvs {
+                    match (sites[i].af, sites[j].af) {
+                        (Some(ai), Some(aj)) if ai >= 2.0 * aj => {
+                            drop[j] = true;
+                            continue;
+                        }
+                        (Some(ai), Some(aj)) if aj >= 2.0 * ai => {
+                            drop[i] = true;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 drop[i] = true;
                 drop[j] = true;
             }
@@ -850,6 +879,7 @@ mod tests {
                 ieq: None,
                 od_frac: None,
                 hrun: None,
+                af: None,
             },
             Site {
                 contig: "ctg".into(),
@@ -862,6 +892,7 @@ mod tests {
                 ieq: None,
                 od_frac: None,
                 hrun: None,
+                af: None,
             },
         ];
         let primers = crate::reference::Intervals::default();
@@ -933,6 +964,7 @@ mod tests {
             ieq: None,
             od_frac: None,
             hrun: None,
+            af: None,
         }];
         let primers = crate::reference::Intervals::default();
         let long_cfg = HaplotypeConfig {
@@ -993,6 +1025,7 @@ mod tests {
             ieq: None,
             od_frac: None,
             hrun: None,
+            af: None,
         }];
         let primers = crate::reference::Intervals::default();
         let long_cfg = HaplotypeConfig {

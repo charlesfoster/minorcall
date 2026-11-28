@@ -464,6 +464,9 @@ pub(crate) fn snv_linkage(
     let mut examined = 0u64;
     let mut best: Option<SiteLink> = None;
     for d in candidates {
+        if require_two_stranded_partner && (d.0 - site).unsigned_abs() < HAP_MIN_DISTANCE as u64 {
+            continue;
+        }
         let (w_alt, w_over, w_fw, w_rv) = tally(&carriers, d);
         let (o_alt, o_over, o_fw, o_rv) = tally(&others, d);
         let (with, without) = ((w_alt, w_over), (o_alt, o_over));

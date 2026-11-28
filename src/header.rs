@@ -275,6 +275,8 @@ pub(crate) fn write_header(
     }
     if long_reads {
         writeln!(out, "##FILTER=<ID=SPANNING_DEL,Description=\"Long reads: at least {:.0}% of covering molecules delete the site or are skipped beside an alignment indel while the alternate fraction over all molecules is below {}, or the substitution matches the shifted boundary base of a common short indel (<=3 bp, AF>=12%) at <=45% of its fraction\">", crate::snv_caller::LONG_SPANNING_DEL_MIN_SHARE * 100.0, crate::snv_caller::LONG_SPANNING_DEL_MAX_AF)?;
+    } else {
+        writeln!(out, "##FILTER=<ID=SPANNING_DEL,Description=\"Short reads: at least {:.0}% of covering molecules delete the site while the alternate fraction over all molecules is below {}\">", crate::snv_caller::SHORT_SPANNING_DEL_MIN_SHARE * 100.0, crate::snv_caller::SHORT_SPANNING_DEL_MAX_AF)?;
     }
     if long_indels {
         writeln!(out, "##FILTER=<ID=MESSY_LOCUS,Description=\"Long reads: at least {:.0}% of covering molecules fit neither the reference nor this allele (OD/DP) and more than twice as many molecules carry other haplotypes as carry this allele\">", cfg.tuning.messy_other_share * 100.0)?;

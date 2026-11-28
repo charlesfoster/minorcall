@@ -445,6 +445,7 @@ mod tests {
             lr: 100.0,
             dominant: (0.92, 0),
             minor_af: 0.15,
+            identifiable: true,
         });
         assert!(!is_clean_non_hp_small_indel(&has_rl, iso, &tuning));
     }

@@ -351,6 +351,11 @@ pub(crate) struct SnvCaller {
 /// while its alternate fraction over all molecules stays below [`LONG_SPANNING_DEL_MAX_AF`].
 pub(crate) const LONG_SPANNING_DEL_MIN_SHARE: f64 = 0.50;
 pub(crate) const LONG_SPANNING_DEL_MAX_AF: f64 = 0.05;
+/// Short reads: filter a substitution `SPANNING_DEL` when a spanning deletion covers at least this
+/// share of molecules while the alternate fraction over all molecules stays below
+/// [`SHORT_SPANNING_DEL_MAX_AF`] (misaligned remnants inside a fixed deletion).
+pub(crate) const SHORT_SPANNING_DEL_MIN_SHARE: f64 = 0.75;
+pub(crate) const SHORT_SPANNING_DEL_MAX_AF: f64 = 0.05;
 
 /// What every alternate allele at one site is read against.
 struct SiteCounts<'a> {
@@ -659,11 +664,14 @@ impl SnvCaller {
         let strand = strands.test();
         let (strand_p, sor) = (strand.p, strand.sor);
         let other_depth = depth - ref_count - count;
-        // The test above sets the allele against the reference molecules. For long reads, an allele
-        // held by most of the site's molecules leaves too few of them to say what split to expect (a
-        // handful of reference reads is mostly one-strand pore error): the test below, against all
-        // molecules, judges it.
-        let test_p = if cfg.reads == ReadKind::Long && count > depth - count {
+        // The test above sets the allele against the reference molecules. An allele held by most
+        // of a site's molecules leaves too few reference reads to say what split to expect (a
+        // handful of reference errors is often one-stranded): long reads judge it against all
+        // molecules below, and short reads bypass it when the alt split fits the site's overall
+        // strand balance.
+        let test_p = if count > depth - count
+            && (cfg.reads == ReadKind::Long || strand.site_balance >= 0.1)
+        {
             1.0
         } else {
             strand_p
@@ -724,9 +732,9 @@ impl SnvCaller {
         }
         let spanning = s.spanning;
         let excluded = spanning + s.indel_masked;
+        let all = (depth + excluded) as f64;
+        let af_all = count as f64 / all;
         if cfg.reads == ReadKind::Long {
-            let all = (depth + excluded) as f64;
-            let af_all = count as f64 / all;
             let spanning_del = excluded > 0
                 && excluded as f64 / all >= LONG_SPANNING_DEL_MIN_SHARE
                 && af_all < LONG_SPANNING_DEL_MAX_AF;
@@ -741,6 +749,11 @@ impl SnvCaller {
             {
                 filters.push("SPANNING_DEL");
             }
+        } else if spanning > 0
+            && spanning as f64 / all >= SHORT_SPANNING_DEL_MIN_SHARE
+            && af_all < SHORT_SPANNING_DEL_MAX_AF
+        {
+            filters.push("SPANNING_DEL");
         }
         let allele_fraction = format!("{:.8}", count as f64 / depth as f64);
         let span_info = if spanning > 0 {

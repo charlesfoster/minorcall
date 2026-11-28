@@ -42,8 +42,11 @@ const FLOOR: f64 = 1e-5;
 /// A run is left out of the kernel where some length change is shown by this much more of its reads
 /// than the pooled kernel predicts: it may carry a real indel.
 const EXCLUDE_EXCESS: f64 = 0.2;
-/// A class's kernel is pulled towards its parent with the weight of this many runs at its depth.
-const PRIOR_SITES: f64 = 20.0;
+/// A length's pooled kernel is pulled towards length-1 with the weight of this many runs;
+/// shorter runs are systematically cleaner, so keep the cross-length pull light.
+const PRIOR_PARENT_SITES: f64 = 2.0;
+/// A base's kernel is pulled towards its same-length pooled parent with the weight of this many runs.
+const PRIOR_SITES: f64 = 10.0;
 const PRIOR_READS: f64 = 200.0;
 
 /// Reads spanning one run, by the length change they show (index `MAX_SLIP + change`).
@@ -82,13 +85,21 @@ pub(crate) struct RunEvidence {
     pub(crate) dominant: (f64, i32),
     /// The share a minor allele of this length change needs at a run of this length.
     pub(crate) minor_af: f64,
+    /// Whether the reference kernel at this run length emits the reference length more often than
+    /// the candidate's length change; when not, the pore's own modal error matches the allele.
+    pub(crate) identifiable: bool,
 }
 
 impl RunEvidence {
-    /// Whether the reads' run lengths alone carry the allele: the run-length estimate puts most
-    /// molecules at its length, or a share well beyond what runs of the reference length stray to.
+    /// Whether the reads' run lengths alone carry the allele: the pore must read reference runs of
+    /// this length as their own length more often than as the candidate's, and the run-length
+    /// estimate must beat the null tail (`minor_af`) or put a clear majority (at least `MAJOR_AF`
+    /// and twice the runner-up length) at the candidate's length.
     pub(crate) fn carries(&self) -> bool {
-        self.lr >= MIN_LR && (self.af >= MAJOR_AF || self.af >= self.minor_af)
+        self.identifiable
+            && self.lr >= MIN_LR
+            && (self.af >= self.minor_af
+                || (self.af >= MAJOR_AF && self.af >= 2.0 * self.dominant.0))
     }
 }
 
@@ -194,10 +205,16 @@ fn fitted_to(mut k: [f64; BINS], len: usize) -> [f64; BINS] {
     k.map(|v| v / sum)
 }
 
-/// Shrink counts towards a prior kernel, with the weight of [`PRIOR_SITES`] runs at their depth.
-fn shrunk(counts: &[f64; BINS], sites: u64, prior: &[f64; BINS], len: usize) -> [f64; BINS] {
+/// Shrink counts towards a prior kernel, with the weight of `prior_sites` runs at their depth.
+fn shrunk(
+    counts: &[f64; BINS],
+    sites: u64,
+    prior: &[f64; BINS],
+    len: usize,
+    prior_sites: f64,
+) -> [f64; BINS] {
     let reads: f64 = counts.iter().sum();
-    let weight = PRIOR_READS.max(PRIOR_SITES * reads / sites.max(1) as f64);
+    let weight = PRIOR_READS.max(prior_sites * reads / sites.max(1) as f64);
     let mut k = [0.0; BINS];
     for i in 0..BINS {
         k[i] = counts[i] + weight * prior[i];
@@ -220,9 +237,15 @@ fn kernels(counts: &[[[f64; BINS]; MAX_RUN + 1]; 4], sites: &[[u64; MAX_RUN + 1]
             }
             pooled_sites += sites[base][len];
         }
-        let parent = shrunk(&pooled, pooled_sites, &fitted_to(prior, len), len);
+        let parent = shrunk(
+            &pooled,
+            pooled_sites,
+            &fitted_to(prior, len),
+            len,
+            PRIOR_PARENT_SITES,
+        );
         for base in 0..4 {
-            out[base][len] = shrunk(&counts[base][len], sites[base][len], &parent, len);
+            out[base][len] = shrunk(&counts[base][len], sites[base][len], &parent, len, PRIOR_SITES);
         }
         prior = parent;
     }
@@ -525,6 +548,7 @@ impl RunLengthModel {
             } else {
                 MAJOR_AF
             },
+            identifiable: k[run.len][MAX_SLIP] > k[run.len][(MAX_SLIP as i32 + change) as usize],
         }
     }
 }
