@@ -594,6 +594,75 @@ struct Split {
     without_reference: usize,
 }
 
+/// Select a long-read indel rescue from the observed partner splits.
+fn haplotype_linkage_from_splits(
+    splits: &[Split],
+    af: f64,
+    af_clean: f64,
+    context: (usize, usize),
+    tests: f64,
+    alpha: f64,
+) -> Option<HapLink> {
+    let in_context = |p: usize| p >= context.0 && p < context.1;
+    let band = |share: f64| share >= 0.5 * af && share <= (2.0 * af_clean).min(0.95);
+    let meets = |s: &Split, min_carried: f64| {
+        let carried = s.with.0 as f64 / s.with.1 as f64;
+        let outside = s.without.0 as f64 / s.without.1 as f64;
+        let fit = s.without_reference as f64 / s.without.1 as f64;
+        carried >= min_carried * fit && outside <= HAP_MAX_OUTSIDE * carried
+    };
+    // Establish the required support before ranking partners: the strongest p-value
+    // can belong to a partner that fails the stricter context-dependent rule.
+    let linked_context = splits.iter().any(|s| {
+        if !in_context(s.pos) || s.with.1 < HAP_MIN_READS || s.without.1 < HAP_MIN_READS {
+            return false;
+        }
+        let share = s.with.1 as f64 / (s.with.1 + s.without.1) as f64;
+        share >= 0.5 * af
+            && share <= 0.95
+            && enriched(s.with, s.without)
+            && fisher(s.with, s.without) < HAP_CONTEXT_ALPHA
+    });
+    let min_carried = if linked_context {
+        HAP_CONTEXT_MIN_CARRIED
+    } else {
+        HAP_MIN_CARRIED
+    };
+    let mut examined = 0u64;
+    let mut best: Option<(f64, &Split)> = None;
+    for s in splits {
+        let (with, without) = (s.with, s.without);
+        if with.1 < HAP_MIN_READS || without.1 < HAP_MIN_READS {
+            continue;
+        }
+        let share = with.1 as f64 / (with.1 + without.1) as f64;
+        if in_context(s.pos) || !band(share) {
+            continue;
+        }
+        examined += 1;
+        if !enriched(with, without) || !meets(s, min_carried) {
+            continue;
+        }
+        let p_value = fisher(with, without);
+        if best.is_none_or(|x| p_value < x.0) {
+            best = Some((p_value, s));
+        }
+    }
+    let (p, s) = best?;
+    let corrected = (p * examined as f64 * tests).min(1.0);
+    if corrected <= alpha && meets(s, min_carried) {
+        Some(HapLink {
+            partner: format!("{}{}", s.pos + 1, s.allele),
+            with: s.with,
+            without: s.without,
+            without_reference: s.without_reference,
+            corrected,
+        })
+    } else {
+        None
+    }
+}
+
 /// Long reads: batch [`haplotype_linkage`] over all eligible candidates in a chunk using one BAM
 /// fetch per bounded batch instead of fetching once per candidate. Results are identical to
 /// evaluating each candidate independently.
@@ -866,19 +935,12 @@ pub(crate) fn haplotype_linkage_batch(
                 a
             })
         };
-        let meets = |s: &Split, min_carried: f64| {
-            let carried = s.with.0 as f64 / s.with.1 as f64;
-            let outside = s.without.0 as f64 / s.without.1 as f64;
-            let fit = s.without_reference as f64 / s.without.1 as f64;
-            carried >= min_carried * fit && outside <= HAP_MAX_OUTSIDE * carried
-        };
 
         for slot in &slots {
             let c = slot.c;
             let af = c.count as f64 / c.depth as f64;
             let af_clean = c.count as f64 / (c.ref_depth + c.count).max(1) as f64;
             let in_context = |p: usize| p >= slot.context.0 && p < slot.context.1;
-            let band = |share: f64| share >= 0.5 * af && share <= (2.0 * af_clean).min(0.95);
             let mut splits: Vec<Split> = Vec::new();
             for (&p, t) in positions.iter().zip(&slot.snv_tally) {
                 if p < slot.lo
@@ -905,64 +967,14 @@ pub(crate) fn haplotype_linkage_batch(
                 splits.push(split(e.start, format!("{sign}{bases}"), &t[1], &all));
                 splits.push(split(e.start, format!("~{sign}{bases}"), &t[0], &all));
             }
-            let mut examined = 0u64;
-            let mut linked_context = false;
-            let mut best: Option<(f64, &Split)> = None;
-            let mut best_meeting: Option<(f64, &Split)> = None;
-            for s in &splits {
-                let (with, without) = (s.with, s.without);
-                if with.1 < HAP_MIN_READS || without.1 < HAP_MIN_READS {
-                    continue;
-                }
-                let share = with.1 as f64 / (with.1 + without.1) as f64;
-                if in_context(s.pos) {
-                    if share >= 0.5 * af
-                        && share <= 0.95
-                        && enriched(with, without)
-                        && fisher(with, without) < HAP_CONTEXT_ALPHA
-                    {
-                        linked_context = true;
-                    }
-                    continue;
-                }
-                if !band(share) {
-                    continue;
-                }
-                examined += 1;
-                if !enriched(with, without) {
-                    continue;
-                }
-                let p_value = fisher(with, without);
-                if best.is_none_or(|x| p_value < x.0) {
-                    best = Some((p_value, s));
-                }
-                if meets(s, HAP_MIN_CARRIED) && best_meeting.is_none_or(|x| p_value < x.0) {
-                    best_meeting = Some((p_value, s));
-                }
-            }
-            let min_carried = if linked_context {
-                HAP_CONTEXT_MIN_CARRIED
-            } else {
-                HAP_MIN_CARRIED
-            };
-            let Some((p, s)) = best_meeting.or(best) else {
-                continue;
-            };
             let tests = if c.filters.contains(&"ERROR_TEST") || c.event.bases().len() > 2 {
                 model.summary.candidate_alleles.max(1) as f64
             } else {
                 model.small_candidates.max(1) as f64
             };
-            let corrected = (p * examined as f64 * tests).min(1.0);
-            if corrected <= cfg.alpha && meets(s, min_carried) {
-                results[slot.out_idx] = Some(HapLink {
-                    partner: format!("{}{}", s.pos + 1, s.allele),
-                    with: s.with,
-                    without: s.without,
-                    without_reference: s.without_reference,
-                    corrected,
-                });
-            }
+            results[slot.out_idx] = haplotype_linkage_from_splits(
+                &splits, af, af_clean, slot.context, tests, cfg.alpha,
+            );
         }
     }
     Ok(results)
@@ -1247,4 +1259,69 @@ pub(crate) fn snv_haplotype_linkage_batch(
         }
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split(pos: usize, with: (usize, usize), without: (usize, usize), reference: usize) -> Split {
+        Split {
+            pos,
+            allele: "C".into(),
+            with,
+            without,
+            without_reference: reference,
+        }
+    }
+
+    #[test]
+    fn ont_snv_rescue_preserves_af_strand_and_filter_guards() {
+        let long = CallerConfig { reads: ReadKind::Long, ..CallerConfig::default() };
+        let eligible = |cfg: &CallerConfig, filters: &[&str], count, forward| {
+            long_snv_linkage_eligible(cfg, filters, count, forward, 1000, 0.5)
+        };
+        for filters in [&["ERROR_TEST"][..], &["STRAND_BIAS"], &["ERROR_TEST", "STRAND_BIAS"]] {
+            assert!(eligible(&long, filters, 20, 10));
+        }
+        assert!(!eligible(&long, &["ERROR_TEST"], 20, 1));
+        assert!(!eligible(&long, &["ERROR_TEST"], 9, 4));
+        assert!(!eligible(&long, &["ERROR_TEST", "READ_END"], 20, 10));
+        assert!(!eligible(&CallerConfig::default(), &["ERROR_TEST"], 20, 10));
+    }
+
+    #[test]
+    fn ont_indel_rescue_uses_a_partner_that_meets_the_context_rule() {
+        let splits = [
+            split(100, (20, 20), (0, 980), 980), // linked run context: require stronger support
+            split(200, (20, 30), (0, 970), 970), // strongest p, but only 2/3 support
+            split(300, (8, 10), (12, 990), 978), // weaker p, but meets stronger support
+        ];
+        assert!(
+            fisher(splits[1].with, splits[1].without) < fisher(splits[2].with, splits[2].without)
+        );
+        let link = haplotype_linkage_from_splits(&splits, 0.02, 0.02, (95, 110), 10_000.0, 0.05)
+            .expect("a valid 2% haplotype must not be hidden by a stronger invalid partner");
+        assert_eq!(link.partner, "301C");
+    }
+
+    #[test]
+    fn ont_indel_rescue_keeps_context_specificity_and_multiple_test_guards() {
+        let context_only = [
+            split(100, (20, 20), (0, 980), 980),
+            split(200, (20, 30), (0, 970), 970),
+        ];
+        assert!(
+            haplotype_linkage_from_splits(&context_only, 0.02, 0.02, (95, 110), 1.0, 0.05)
+                .is_none()
+        );
+        let weak = [split(200, (1, 20), (19, 980), 961)];
+        assert!(haplotype_linkage_from_splits(&weak, 0.02, 0.02, (95, 110), 1.0, 0.05).is_none());
+        let modest = [split(200, (5, 10), (15, 990), 975)];
+        assert!(haplotype_linkage_from_splits(&modest, 0.02, 0.02, (95, 110), 1.0, 0.05).is_some());
+        assert!(
+            haplotype_linkage_from_splits(&modest, 0.02, 0.02, (95, 110), 1_000_000.0, 0.05)
+                .is_none()
+        );
+    }
 }
