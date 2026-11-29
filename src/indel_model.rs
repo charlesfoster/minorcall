@@ -91,8 +91,7 @@ const CONTAMINATION: f64 = 3e-3;
 
 /// A handful of real low-frequency indels would otherwise drive the fit:
 /// counts above several times the expectation count as "at least this many".
-/// Using 8x mu (matching `error_model::dispersion_censor`) avoids censoring
-/// the normal Gamma-Poisson variance tail at high depth.
+/// Using 8x mu avoids censoring the normal Gamma-Poisson variance tail at high depth.
 fn censor(mu: f64) -> u32 {
     (3.0 + (8.0 * mu).ceil()).min(1e9) as u32
 }
