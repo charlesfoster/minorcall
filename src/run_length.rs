@@ -110,9 +110,10 @@ pub(crate) struct RunLengthModel {
     /// with the log-likelihood.
     runs: Vec<Vec<Run>>,
     shares: Vec<Vec<([f64; COMPONENTS], f64)>>,
-    /// Per length change and run-length class, the [`NULL_QUANTILE`] of its estimated share at runs
-    /// whose molecules mostly have the reference length (1 where too few runs say).
-    tails: [[f64; LENGTH_CLASSES]; COMPONENTS],
+    /// Per held-out fold, length change and run-length class, the [`NULL_QUANTILE`] of its
+    /// estimated share at other-fold runs whose molecules mostly have the reference length
+    /// (1 where too few training runs say).
+    tails: Vec<[[f64; LENGTH_CLASSES]; COMPONENTS]>,
     block_bp: u64,
 }
 
@@ -477,7 +478,7 @@ impl RunLengthModel {
         let kernels: Vec<Kernels> = (0..FOLDS).map(|f| tally(Some(f), &plain)).collect();
         // How far the estimated share of each length change strays at runs whose molecules have
         // the reference length: the site-to-site spread of the kernel, plus sampling noise.
-        let mut strays: [[Vec<f64>; LENGTH_CLASSES]; 2 * SPREAD + 1] = Default::default();
+        let mut strays: [[Vec<(usize, f64)>; LENGTH_CLASSES]; COMPONENTS] = Default::default();
         let mut shares = Vec::with_capacity(runs.len());
         for (tid, list) in runs.iter().enumerate() {
             let mut of_contig = Vec::with_capacity(list.len());
@@ -486,27 +487,40 @@ impl RunLengthModel {
                     of_contig.push(([0.0; COMPONENTS], 0.0));
                     continue;
                 }
-                let k = &kernels[fold_of(tid as u32, run.start as u64, block_bp)][run.base];
+                let fold = fold_of(tid as u32, run.start as u64, block_bp);
+                let k = &kernels[fold][run.base];
                 let (pi, ll) = mixture(k, run.len, &run.reads, None);
                 if pi[SPREAD] >= 0.5 {
                     for j in (0..COMPONENTS).filter(|&j| j != SPREAD) {
-                        strays[j][length_class(run.len)].push(pi[j]);
+                        strays[j][length_class(run.len)].push((fold, pi[j]));
                     }
                 }
                 of_contig.push((pi, ll));
             }
             shares.push(of_contig);
         }
-        let mut tails = [[1.0; LENGTH_CLASSES]; COMPONENTS];
-        for (j, classes) in strays.iter_mut().enumerate() {
-            for (c, values) in classes.iter_mut().enumerate() {
-                if values.len() >= MIN_NULL_RUNS {
-                    values.sort_by(f64::total_cmp);
-                    let at = ((values.len() as f64 * NULL_QUANTILE) as usize).min(values.len() - 1);
-                    tails[j][c] = values[at];
+        // Withhold the tested fold's estimated shares from its null tail. Use the same fold
+        // assignment as the kernels; the minimum null-run count applies to the training folds.
+        let tails = (0..FOLDS)
+            .map(|held_out| {
+                let mut tails = [[1.0; LENGTH_CLASSES]; COMPONENTS];
+                for (j, classes) in strays.iter().enumerate() {
+                    for (c, values) in classes.iter().enumerate() {
+                        let mut training: Vec<f64> = values
+                            .iter()
+                            .filter_map(|&(fold, value)| (fold != held_out).then_some(value))
+                            .collect();
+                        if training.len() >= MIN_NULL_RUNS {
+                            training.sort_by(f64::total_cmp);
+                            let at = ((training.len() as f64 * NULL_QUANTILE) as usize)
+                                .min(training.len() - 1);
+                            tails[j][c] = training[at];
+                        }
+                    }
                 }
-            }
-        }
+                tails
+            })
+            .collect();
         Self {
             kernels,
             runs,
@@ -526,7 +540,8 @@ impl RunLengthModel {
 
     fn assess(&self, tid: u32, i: usize, change: i32) -> RunEvidence {
         let run = &self.runs[tid as usize][i];
-        let k = &self.kernels[fold_of(tid, run.start as u64, self.block_bp)][run.base];
+        let fold = fold_of(tid, run.start as u64, self.block_bp);
+        let k = &self.kernels[fold][run.base];
         let j = (SPREAD as i32 + change) as usize;
         let (pi, ll) = self.shares[tid as usize][i];
         let (_, ll0) = mixture(k, run.len, &run.reads, Some(j));
@@ -544,7 +559,7 @@ impl RunLengthModel {
                 } else {
                     MINOR_AF
                 };
-                floor.max(TAIL_FACTOR * self.tails[j][length_class(run.len)])
+                floor.max(TAIL_FACTOR * self.tails[fold][j][length_class(run.len)])
             } else {
                 MAJOR_AF
             },
@@ -581,7 +596,7 @@ mod tests {
                 make_run(40, 7),
             ]],
             shares: vec![vec![([0.0; COMPONENTS], 0.0); 4]],
-            tails,
+            tails: vec![tails; FOLDS],
             block_bp: 1_000,
         }
     }
@@ -600,5 +615,35 @@ mod tests {
         assert!((noisy.assess(0, 0, -1).minor_af - 0.20).abs() < 1e-12);
         assert!((noisy.assess(0, 1, -1).minor_af - 0.20).abs() < 1e-12);
         assert!((noisy.assess(0, 2, 1).minor_af - 0.20).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_run_does_not_set_its_own_null_tail() {
+        for (background_runs, enough_null) in [(90, true), (60, false)] {
+            let runs: Vec<Run> = (0..=background_runs)
+                .map(|i| {
+                    let mut counts = [0; BINS];
+                    counts[MAX_SLIP] = if i == 0 { 900 } else { 1000 };
+                    counts[MAX_SLIP + 1] = if i == 0 { 100 } else { 0 };
+                    Run {
+                        start: i * 10,
+                        base: 0,
+                        len: 3,
+                        reads: RunReads { counts },
+                        spanning: 1000,
+                    }
+                })
+                .collect();
+            let model = RunLengthModel::fit(vec![runs], 10, 100);
+            let evidence = model.assess(0, 0, 1);
+            assert!(evidence.af > 0.08);
+            if enough_null {
+                assert!((evidence.minor_af - MINOR_AF_RUN3).abs() < 1e-12);
+                assert!(evidence.carries());
+            } else {
+                // Withholding a fold must not weaken the minimum-background guard.
+                assert!(!evidence.carries());
+            }
+        }
     }
 }

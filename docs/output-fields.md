@@ -116,6 +116,12 @@ With `--genotype-min-af F` a `GT` field leads the column: `1` where the alternat
 
 ### Reading the fields
 
+The run-length rejection threshold (`RLMIN`) uses estimated length-change shares
+from reference-length runs outside the tested site's reference-block fold. Each
+training subset needs at least 50 background runs for its run-length class;
+with fewer, the tail provides no minor-allele clearance. The existing AF floors,
+likelihood-ratio requirement and majority-allele escape still apply.
+
 - `PCORR` below `alpha` is what makes an allele pass the error test. `LPERR` is the same tail on a log scale that does not saturate, so use it to rank strong calls that all show `PERR=1e-30`.
 - The error test models **sequencing** error only. Amplification and reverse-transcription errors are not in it, which is why calls at 0.5 to 3% can PASS on amplicon data and still be noise (see the validation notes).
 - `SOR` is a strand effect size that does not grow with depth; `SBP` is a p-value that does. The `STRAND_BIAS` filter needs both to be extreme.
