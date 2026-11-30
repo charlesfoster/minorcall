@@ -14,11 +14,12 @@
 //!   gamma multiplier with variance `phi`, estimated from the sites themselves,
 //!   and the allele test is widened by the matching negative-binomial tail.
 //!
-//! Nothing predicts itself: the genome is cut into contiguous blocks, each
-//! block belongs to one of five folds, and every site is scored with a model
-//! fitted on the other four folds (the calibrated base rates and the dispersion
-//! are cross-fitted the same way). Sites that look like variants are excluded
-//! from fitting exactly as for the calibrated model.
+//! Calibrated base rates and context coefficients are cross-fitted over five
+//! folds of contiguous reference blocks. Context factors are selected from
+//! their combined held-out gains. Dispersion is one pooled fit to residuals
+//! against those cross-fitted means; it does not withhold the tested fold.
+//! This is not fully nested model selection or dispersion fitting. Sites that
+//! look like variants are excluded as for the calibrated model.
 
 use crate::bam_io;
 use crate::chunk::Chunk;
