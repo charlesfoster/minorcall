@@ -194,6 +194,8 @@ With `--fasta PATH`, writes reconstructed haplotype sequences in FASTA format (8
 
 `consensus` uses every read assigned to each haplotype in that block (all assignment rows, not only primary ones), extends while depth is at least five, calls an unlisted difference when at least 80% of reads agree, and uses `N` for weak or missing support. Its header also includes `sites_span`, `assigned_reads`, `median_depth`, `n_ambig`, `uncalled_diffs`, and `conflicts`.
 
+On long reads, uncertain homopolymer runs of 2–6 reference bases can also be resolved with the sample's run-length model. Kernels are fitted outside each run's reference block in an additional BAM pass, and the assigned reads are measured with the same exact-flank and primer/junction rules. A correction changes at most two bases, requires twice the log-likelihood margin over every competing length to be at least 60, and must account for at least 80% of the molecules in the run-length mixture fit. Strong direct agreement (80%), low depth or measurability, nearby phased alleles and supported competing complex events prevent correction. This affects only the exported consensus sequence; haplotype inference, frequencies, read assignments and VCF calls are unchanged. The likelihood margin does not account for all uncertainty in the fitted kernels.
+
 With `--read-assignments PATH`, writes a tab-separated table with one row per molecule and block where the molecule has at least one informative site. Rows are grouped by block, in BAM order within a block. Exactly one row per molecule has `primary` = `1`; the stderr counts of assigned and unassigned reads count molecules by their primary row:
 
 | Column | Meaning |

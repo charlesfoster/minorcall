@@ -2605,6 +2605,11 @@ struct HapPileup {
     insertions: HashMap<i64, Vec<(Vec<u8>, u32)>>,
     /// Raw deleted reference spans `[start, end)` with their read counts.
     raw_deletions: HashMap<(usize, usize), u32>,
+    /// Shared sample kernels; populated only for long-read consensus FASTA export.
+    run_model: Option<(std::sync::Arc<crate::run_length::RunLengthModel>, u32)>,
+    run_reads: Vec<crate::run_length::Run>,
+    run_query: Vec<u32>,
+    runs_initialized: bool,
 }
 
 impl HapPileup {
@@ -2789,6 +2794,30 @@ fn accumulate_read(
             .collect();
         pileup.add_insertion(haplotype::normalize_event(ref_seq, ins_r, bases));
     }
+    if pileup.run_model.is_some() {
+        if !pileup.runs_initialized {
+            pileup.run_reads = crate::run_length::consensus_runs(ref_seq);
+            pileup.runs_initialized = true;
+        }
+        let p = primers.of_contig(contig);
+        let mask = crate::run_length::ReadMask {
+            primers: p,
+            span: if p.is_empty() {
+                (0, 0)
+            } else {
+                crate::bam_io::aligned_span(rec)
+            },
+            junction: crate::bam_io::junction_bounds(rec),
+        };
+        crate::run_length::observe(
+            &mut pileup.run_reads,
+            rec,
+            ref_seq,
+            &mask,
+            crate::indel_model::SPAN_FLANK,
+            &mut pileup.run_query,
+        );
+    }
 }
 
 struct ConsensusSeq {
@@ -2866,6 +2895,56 @@ fn build_consensus_sequence(
                     .push((s.event.1.to_ascii_uppercase(), b == 1));
             }
         }
+    }
+
+    let proposed = pileup.run_model.as_ref().map_or_else(Vec::new, |(m, tid)| {
+        m.consensus_genotypes(*tid, &pileup.run_reads, min_depth, min_frac)
+    });
+    let mut run_fixes = std::collections::BTreeMap::new();
+    let mut run_fixed = vec![false; ext_end - ext_start];
+    for fix in proposed {
+        if fix.start < ext_start || fix.end > ext_end {
+            continue;
+        }
+        let lo = fix.start.saturating_sub(2);
+        let hi = (fix.end + 2).min(ref_seq.len());
+        if block_sites.iter().any(|s| {
+            let s0 = s.pos0.max(0) as usize;
+            let e = s0 + s.reference.len().max(1);
+            s0 < hi && e > lo
+        }) {
+            continue;
+        }
+        let strong_insert = pileup.insertions.iter().any(|(&pos, alleles)| {
+            if pos < fix.start as i64 || pos >= fix.end as i64 {
+                return false;
+            }
+            let pos = pos as usize;
+            let n = if pos > 0 {
+                pileup.at(pos - 1).depth.min(pileup.at(pos).depth)
+            } else {
+                pileup.at(pos).depth
+            };
+            alleles.iter().any(|&(ref bases, count)| {
+                bases.iter().any(|&b| !b.eq_ignore_ascii_case(&fix.base))
+                    && count as usize >= min_depth
+                    && f64::from(count) >= min_frac * f64::from(n.max(1))
+            })
+        });
+        let strong_del = pileup.raw_deletions.iter().any(|(&(s, e), &count)| {
+            if s >= fix.end || e <= fix.start || (s > fix.start && e < fix.end) {
+                return false;
+            }
+            let n = (s..e).map(|p| pileup.at(p).depth).max().unwrap_or(0);
+            count as usize >= min_depth && f64::from(count) >= min_frac * f64::from(n.max(1))
+        });
+        if strong_insert || strong_del {
+            continue;
+        }
+        for flag in &mut run_fixed[fix.start - ext_start..fix.end - ext_start] {
+            *flag = true;
+        }
+        run_fixes.insert(fix.start, fix);
     }
 
     let span_depth_at = |pos: usize| -> usize {
@@ -3035,6 +3114,9 @@ fn build_consensus_sequence(
         } else {
             continue;
         };
+        if (as_..ae).any(|p| p >= ext_start && p < ext_end && run_fixed[p - ext_start]) {
+            continue;
+        }
         if (as_..ae).any(|p| called_snv.contains_key(&p))
             || active_called_dels.iter().any(|&(ds, de)| as_ < de && ae > ds)
         {
@@ -3074,6 +3156,15 @@ fn build_consensus_sequence(
     };
 
     for (pos, &ref_base) in ref_seq.iter().enumerate().take(ext_end).skip(ext_start) {
+        if let Some(fix) = run_fixes.get(&pos) {
+            seq.extend(std::iter::repeat_n(fix.base, fix.length));
+            if fix.length != fix.end - fix.start {
+                uncalled_diffs += 1;
+            }
+        }
+        if run_fixed[pos - ext_start] {
+            continue;
+        }
         let sdepth = span_depth_at(pos);
         if let Some(c_ins_list) = called_ins.get(&pos) {
             for (ins_bases, active) in c_ins_list {
@@ -3669,10 +3760,27 @@ fn assign_reads_and_consensus(
             alike_by_block[row.block_idx].insert(row.read);
         }
     }
+    let run_model = if cfg.reads.long_reads {
+        Some(crate::run_length::train_consensus(
+            bam, reference, primers, &cfg.reads,
+        )?)
+    } else {
+        None
+    };
     let mut pileups: Vec<Vec<HapPileup>> = blocks
         .iter()
         .map(|b| (0..b.rows.len()).map(|_| HapPileup::default()).collect())
         .collect();
+    if let Some(model) = run_model {
+        for (b, block) in blocks.iter().enumerate() {
+            let tid = header
+                .tid(block.contig.as_bytes())
+                .expect("checked while assigning");
+            for pileup in &mut pileups[b] {
+                pileup.run_model = Some((model.clone(), tid));
+            }
+        }
+    }
     for group in &groups {
         let contig = &blocks[group[0]].contig;
         let tid = header

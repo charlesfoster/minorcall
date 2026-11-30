@@ -647,3 +647,222 @@ mod tests {
         }
     }
 }
+
+/// A confidently genotyped run in an already assigned haplotype's consensus.
+#[derive(Debug)]
+pub(crate) struct ConsensusRun {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) length: usize,
+    pub(crate) base: u8,
+}
+/// Only short reference runs have the local stability needed for consensus correction.
+pub(crate) fn consensus_runs(seq: &[u8]) -> Vec<Run> {
+    chunk_runs(seq, 0, seq.len())
+        .into_iter()
+        .filter(|r| (MIN_RUN..=MINOR_MAX_RUN).contains(&r.len))
+        .collect()
+}
+impl RunLengthModel {
+    /// Compare singleton true lengths using kernels fitted outside each run's block.
+    /// Preserve strong direct agreement: a pooled kernel cannot describe every local context.
+    /// These genotypes do not admit haplotypes or alter read assignments or variant calls.
+    pub(crate) fn consensus_genotypes(
+        &self,
+        tid: u32,
+        runs: &[Run],
+        min_depth: usize,
+        min_frac: f64,
+    ) -> Vec<ConsensusRun> {
+        let mut measurable: Vec<_> = runs
+            .iter()
+            .filter(|r| r.spanning as usize >= min_depth)
+            .map(|r| r.reads.total() as f64 / f64::from(r.spanning.max(1)))
+            .collect();
+        measurable.sort_by(f64::total_cmp);
+        let typical = measurable.get(measurable.len() / 2).copied().unwrap_or(0.0);
+        let mut result = Vec::new();
+        for run in runs {
+            let n = run.reads.total();
+            if n < min_depth as u64
+                || n as f64 / f64::from(run.spanning.max(1)) < MIN_READ_SHARE * typical
+            {
+                continue;
+            }
+            // Resolve uncertainty; preserve strong direct agreement under local kernel variation.
+            if f64::from(run.reads.counts.iter().copied().max().unwrap_or(0)) >= min_frac * n as f64
+            {
+                continue;
+            }
+            let Some(background) = self.runs.get(tid as usize) else {
+                continue;
+            };
+            if background
+                .binary_search_by_key(&run.start, |r| r.start)
+                .is_err()
+            {
+                continue;
+            }
+            let fold = fold_of(tid, run.start as u64, self.block_bp);
+            let k = &self.kernels[fold][run.base];
+            let mut scores: Vec<_> = (run.len.saturating_sub(SPREAD).max(1)
+                ..=(run.len + SPREAD).min(MAX_RUN))
+                .map(|truth| {
+                    let ll: f64 = run
+                        .reads
+                        .counts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &n)| n > 0)
+                        .map(|(b, &n)| {
+                            f64::from(n)
+                                * kernel_at(k, truth, run.len as i64 + b as i64 - MAX_SLIP as i64)
+                                    .ln()
+                        })
+                        .sum();
+                    (truth, ll)
+                })
+                .collect();
+            scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+            if scores.len() < 2 {
+                continue;
+            }
+            let (length, ll) = scores[0];
+            let lr = 2.0 * (ll - scores[1].1);
+            if length.abs_diff(run.len) > 2 || lr < MIN_LR {
+                continue;
+            }
+            // Consensus reads may include relatives that share all phased sites. A large
+            // singleton likelihood margin does not make their mixed lengths one genotype.
+            let (shares, _) = mixture(k, run.len, &run.reads, None);
+            if shares[length + SPREAD - run.len] < min_frac {
+                continue;
+            }
+            result.push(ConsensusRun {
+                start: run.start,
+                end: run.start + run.len,
+                length,
+                base: base_letter(run.base),
+            });
+        }
+        result
+    }
+}
+/// Train the existing run-length model once for consensus FASTA export. Training and assigned
+/// reads use the same exact-flank observation and primer/junction masks. No truth or VCF labels
+/// enter the fit. The caller's model is not available to the separate reconstruction command.
+pub(crate) fn train_consensus(
+    bam: &mut rust_htslib::bam::IndexedReader,
+    reference: &crate::reference::Reference,
+    primers: &crate::reference::Intervals,
+    cfg: &crate::haplotype::HaplotypeConfig,
+) -> anyhow::Result<std::sync::Arc<RunLengthModel>> {
+    use rust_htslib::bam::Read;
+    let mut runs: Vec<Vec<Run>> = (0..bam.header().target_count())
+        .map(|_| Vec::new())
+        .collect();
+    let mut query_at = Vec::new();
+    for (name, seq) in reference {
+        let Some(tid) = bam.header().tid(name.as_bytes()) else {
+            continue;
+        };
+        let mut current = chunk_runs(seq, 0, seq.len());
+        bam.fetch((tid, 0, seq.len() as i64))?;
+        for record in bam.records() {
+            let record = record?;
+            if crate::bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates) {
+                continue;
+            }
+            let p = primers.of_contig(name);
+            let mask = ReadMask {
+                primers: p,
+                span: if p.is_empty() {
+                    (0, 0)
+                } else {
+                    crate::bam_io::aligned_span(&record)
+                },
+                junction: crate::bam_io::junction_bounds(&record),
+            };
+            observe(
+                &mut current,
+                &record,
+                seq,
+                &mask,
+                crate::indel_model::SPAN_FLANK,
+                &mut query_at,
+            );
+        }
+        runs[tid as usize] = current;
+    }
+    Ok(std::sync::Arc::new(RunLengthModel::fit(
+        runs,
+        10,
+        crate::error_model::block_size(reference.values().map(|s| s.len() as u64).sum()),
+    )))
+}
+
+#[cfg(test)]
+mod consensus_kernel_tests {
+    use super::*;
+    fn read_run(start: usize, low: u32, same: u32, high: u32, spanning: u32) -> Run {
+        let mut counts = [0; BINS];
+        counts[MAX_SLIP - 1] = low;
+        counts[MAX_SLIP] = same;
+        counts[MAX_SLIP + 1] = high;
+        Run {
+            start,
+            base: 0,
+            len: 3,
+            reads: RunReads { counts },
+            spanning,
+        }
+    }
+    #[test]
+    fn consensus_kernel_corrects_modal_bias_and_keeps_evidence_guards() {
+        // Every true length systematically reads one base short in 70% of reads.
+        let mut k = vec![[[FLOOR; BINS]; MAX_RUN + 1]; 4];
+        for base in &mut k {
+            for row in base {
+                row[MAX_SLIP - 1] = 0.7;
+                row[MAX_SLIP] = 0.3;
+                let sum: f64 = row.iter().sum();
+                for p in row {
+                    *p /= sum;
+                }
+            }
+        }
+        let m = RunLengthModel {
+            kernels: vec![k; FOLDS],
+            runs: vec![vec![read_run(20, 0, 0, 0, 0)]],
+            shares: Vec::new(),
+            tails: Vec::new(),
+            block_bp: 1000,
+        };
+        let reference = m.consensus_genotypes(0, &[read_run(20, 700, 300, 0, 1000)], 5, 0.8);
+        assert_eq!(reference[0].length, 3); // no false deletion from modal2
+        let alternate = m.consensus_genotypes(0, &[read_run(20, 0, 700, 300, 1000)], 5, 0.8);
+        assert_eq!(alternate[0].length, 4); // modal3 conceals a real +1
+        // 25% true3 + 75% true4: a decisive singleton winner is still not a consensus.
+        assert!(m
+            .consensus_genotypes(0, &[read_run(20, 175, 600, 225, 1000)], 5, 0.8)
+            .is_empty());
+        assert!(m
+            .consensus_genotypes(0, &[read_run(20, 0, 1000, 0, 1000)], 5, 0.8)
+            .is_empty()); // clear local evidence wins
+        assert!(m
+            .consensus_genotypes(0, &[read_run(20, 0, 3, 2, 5)], 5, 0.8)
+            .is_empty()); // insufficient likelihood margin
+        assert!(m
+            .consensus_genotypes(0, &[read_run(20, 0, 2, 2, 4)], 5, 0.8)
+            .is_empty()); // insufficient depth
+        let changed_template = [
+            read_run(20, 0, 14, 6, 1000),
+            read_run(30, 700, 300, 0, 1000),
+            read_run(40, 700, 300, 0, 1000),
+            read_run(50, 700, 300, 0, 1000),
+        ];
+        assert!(m
+            .consensus_genotypes(0, &changed_template, 5, 0.8)
+            .is_empty());
+    }
+}
