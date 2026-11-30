@@ -48,7 +48,7 @@ Every field `minorcall` writes, with its meaning. The INFO, FORMAT and FILTER ta
 | `MMQ` | A | Float | Mean alternate mapping Phred quality |
 | `MAQ` | A | Float | Mean alternate alignment-contribution Phred quality |
 | `IEQ` | A | Float | Indels: Phred of the sample's error rate for this class of event (kind, length, and homopolymer or tandem context), fitted on other reference blocks |
-| `INULL` | A | String | Indel error-model source: `CLASSIFIED_CF` withholds the tested reference block from its classifier-matched mean and variance; `CIGAR_CF` retains a block-withheld alignment-gap mean with pooled variance |
+| `INULL` | A | String | Indel error-model source: default `CIGAR_CF` retains a block-withheld alignment-gap mean with pooled variance; with `--experimental-indel-calibration`, `CLASSIFIED_CF` withholds the tested reference block from its classifier-matched mean and variance |
 | `INULL_NSITES` | A | Integer | For `CLASSIFIED_CF`, physical reference coordinates supporting its variance stratum after withholding this fold. Below 100, variance is borrowed and the new clean-context safeguard does not apply |
 | `REALN` | A | Integer | Indels: alternate molecules whose alignment does not show the allele but whose bases fit it and not the reference |
 
@@ -108,7 +108,7 @@ With `--genotype-min-af F` a `GT` field leads the column: `1` where the alternat
 | `IN_CONTROL` | With `--control`: a control sample also shows the allele and may carry it at a comparable fraction |
 | `SHIFTED_ALLELE` | Long reads: an indel within 10 bases of a dominant indel (at least 50% of the reads spanning it) whose share of the reads spanning it is at most a fifth of the dominant's (read alignments over the whole contig), and that is the same event placed a few bases apart (same kind and length, haplotypes at most 2 bases apart) or another length or position of it (its haplotype is fewer edits from the dominant's than from the reference); or a one- or two-base change of a homopolymer run whose molecules mostly have another length, with at most a fifth of that length's `RLAF` |
 | `MESSY_LOCUS` | Long reads: at least 65% of covering molecules fit neither the reference nor this allele (`OD`/`DP`) and more than twice as many molecules carry other haplotypes as carry this allele (`OD > 2 * alt`) |
-| `SMALL_INDEL_NEEDS_CONTROL` | Long reads: an indel of one or two bases below 40% allele fraction, without `--control` or where the control is too shallow to clear it (`CTRL=unclear`), whose reads are not those of one haplotype (no `HLINK`), not in a clean non-homopolymer context (`IEQ` at least 30, `AF` at least 5%, `OD/DP` at most 0.15, and no >=3-base homopolymer within 2 bases), and, in a homopolymer run, whose run-length estimate does not carry it (`RLAF` under 50% and, in runs of up to six bases, not above `RLMIN`, or `RLLR` under 60) With a supported classifier null (at least 100 variance-training coordinates, no common substitution in the event or its 2-base flank), corrected statistical/artefact tests can replace the fixed IEQ cutoff, and the 95% Wilson upper read-sampling bound is compared with the 5% AF floor. The same homopolymer and OD limits remain |
+| `SMALL_INDEL_NEEDS_CONTROL` | Long reads: an indel of one or two bases below 40% allele fraction, without `--control` or where the control is too shallow to clear it (`CTRL=unclear`), whose reads are not those of one haplotype (no `HLINK`), not in a clean non-homopolymer context (`IEQ` at least 30, `AF` at least 5%, `OD/DP` at most 0.15, and no >=3-base homopolymer within 2 bases), and, in a homopolymer run, whose run-length estimate does not carry it (`RLAF` under 50% and, in runs of up to six bases, not above `RLMIN`, or `RLLR` under 60) With `--experimental-indel-calibration` and a supported classifier null (at least 100 variance-training coordinates, no common substitution in the event or its 2-base flank), corrected statistical/artefact tests can replace the fixed IEQ cutoff, and the 95% Wilson upper read-sampling bound is compared with the 5% AF floor. The same homopolymer and OD limits remain |
 
 `PASS` means no filter applied. A record can carry several filters; `AS_FILTER` repeats the decision for each alternate allele of the record.
 
@@ -249,7 +249,14 @@ no calling thresholds.
 
 The audit file written by `call` records the settings, test counts, candidate and PASS counts, excluded observations, the fitted error models (including `summary.snv_context.block_bp`, the cross-fitting block size up to 1,000 bp scaled down on short targets), optional `summary.depth_capping` (`cap`, `peak_raw_depth`, `capped_bins` when local depth exceeds `--max-depth`), and `significant_calls_by_af` (alleles that pass every filter except `LOW_AF`, by allele-fraction band and per 10 kb). It is meant for reading by people and scripts that need to know how a VCF was made; its keys can change between versions. `platform` holds the platform taken (`illumina`, `nanopore`, `hifi`, or `unknown` when only read length or indel rate decided), `reads` (`short` or `long`), the `evidence` that decided, `indels_per_kb` (counting only indel alleles in under half of the spanning reads), `median_aligned_length` and `sampled_reads`, and `provenance`: `chemistry` (`R9.4.1`, `R10.4.1`), `pore_speed` (`260 bps`, `400 bps`), `basecaller` (with version), `model_accuracy` (`fast`, `hac`, `sup`), `model_version` and `aligner` (with version and preset), each as `{value, source}` read from `@RG` `DS`/`PM`, `@PG` (`ID`, `VN`, `CL`) and, when present, `basecall_model_version_id=` in read names. A field is `unknown` without evidence and `conflicting (A vs B)` when sources disagree. It is recorded and printed for long reads only and changes no call. `base_qualities` is `{"kind": "informative"}`, `{"kind": "constant", "value": Q}` (99% of sampled bases share one value; `call` then rebuilt the qualities from the alignment) or `{"kind": "missing"}`. `summary.sensitivity` holds the SNV detection-limit estimate shown in the report: `median_depth`, `error_test_molecules` and `error_test_limit` (alternate molecules the error test needs at the median depth, and that as a fraction), `min_alt_count_limit`, `effective_limit` and `binding` (what sets it: `error test`, `--min-alt-count` or `--min-af`), `detectable_1pct` and `detectable_5pct` (the fraction of callable bases where a true allele at that fraction has at least an 80% chance of enough alternate molecules to pass the error test and the filters), `below_min_depth` and `per_alt_error_rate`. It models sequencing error only and is an optimistic bound.
 
-In `summary.snv_context_model`, `dispersion` is a single pooled estimate from
+In `summary.snv_context_model`, `dispersion_censor_multiplier` records the
+high-depth training-count censor: 8 for identified Nanopore data (R9 and R10),
+2 for Illumina, HiFi, CLR and unknown platforms. This controls the dispersion
+fit's treatment of large residuals; it is not an allele-fraction floor. The
+same value is recorded in settings and the VCF header. Generic long-read
+detection alone does not imply Nanopore; use `--platform ont` when that is known.
+
+In that summary, `dispersion` is a single pooled estimate from
 residuals against cross-fitted base/context means. `dispersion_sites` counts
 site/alternate residual records, not distinct physical positions. The base
 rates and context coefficients withhold the tested block's fold; the pooled
@@ -262,7 +269,11 @@ that variance is used for short reads and long-read CIGAR fallbacks. Thus
 `CIGAR_CF` does not imply a fold-withheld variance. Counts behind these fits
 are site/class records, rather than unique physical coordinates.
 
-For long reads, `summary.indel_model.classified` records the exact-allele null:
+`settings.experimental_indel_calibration` records the explicit opt-in.
+The additional classifier-training pass is skipped by default.
+
+With `--experimental-indel-calibration` on long reads,
+`summary.indel_model.classified` records the exact-allele null:
 its sampler, selected `(BAM contig ID, zero-based interbase coordinate)` pairs,
 hypothesis and excluded-site counts, and each fold/kind/cell's mean, cautious
 upper rate, dispersion, variance-site count and clean-gate coverage. The existing

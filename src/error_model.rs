@@ -663,6 +663,7 @@ pub struct ContextSummary {
     /// Variance of the site-level multiplier of the error rate (0 = none).
     pub dispersion: f64,
     pub dispersion_sites: u64,
+    pub dispersion_censor_multiplier: f64,
 }
 
 impl ContextModel {
@@ -943,8 +944,8 @@ const CONTAMINATION: f64 = 1e-3;
 /// Maximum-likelihood gamma variance for site/alternate counts `(k, mu)`
 /// under negative-binomial counts with mean `mu`, censored at
 /// [`DISPERSION_CENSOR`]. Zero when the counts are not over-dispersed.
-fn estimate_dispersion(stats: &[(u32, f64)]) -> f64 {
-    estimate_dispersion_weighted(stats.iter().map(|&(k, mu)| (k, mu, 1)))
+fn estimate_dispersion(stats: &[(u32, f64)], multiplier: f64) -> f64 {
+    estimate_dispersion_weighted(stats.iter().map(|&(k, mu)| (k, mu, 1)), multiplier)
 }
 
 /// Robustness policy of the dispersion fit: counts at or above `cap(mu)` are
@@ -956,19 +957,22 @@ pub(crate) struct Censoring<F: Fn(f64) -> u32> {
 }
 
 /// Upper censoring threshold for `(k, mu)`: at low depth `DISPERSION_CENSOR` (10) leaves the
-/// error tail up to ~10x `mu` uncensored; at high depth the threshold scales with `2 * mu`.
+/// error tail up to ~10x `mu` uncensored; the platform policy sets the high-depth multiplier.
 /// A higher threshold can absorb genuine low-frequency alleles into the fitted error
 /// dispersion and reduce sensitivity on deep mixtures.
-fn dispersion_censor(mu: f64) -> u32 {
-    DISPERSION_CENSOR.max((3.0 + (2.0 * mu).ceil()).min(1e9) as u32)
+fn dispersion_censor(mu: f64, multiplier: f64) -> u32 {
+    DISPERSION_CENSOR.max((3.0 + (multiplier * mu).ceil()).min(1e9) as u32)
 }
 
 /// [`estimate_dispersion`] for `(count, expected count, multiplicity)` triples.
-fn estimate_dispersion_weighted(stats: impl Iterator<Item = (u32, f64, u64)>) -> f64 {
+fn estimate_dispersion_weighted(
+    stats: impl Iterator<Item = (u32, f64, u64)>,
+    multiplier: f64,
+) -> f64 {
     estimate_dispersion_censored(
         stats,
         &Censoring {
-            cap: dispersion_censor,
+            cap: |mu| dispersion_censor(mu, multiplier),
             contamination: CONTAMINATION,
         },
     )
@@ -1186,7 +1190,10 @@ pub(crate) fn train(
     // site-to-site variation of the error rate.
     let stats = site_statistics(bam_path, chunks, targets, primers, cfg, depth_cap, &model)?;
     let pairs = stats;
-    model.dispersion = estimate_dispersion(&pairs);
+    model.dispersion = estimate_dispersion(
+        &pairs,
+        cfg.tuning.snv_dispersion_censor_multiplier,
+    );
     let summary = ContextSummary {
         folds: FOLDS as u32,
         block_bp: model.block_bp,
@@ -1197,6 +1204,7 @@ pub(crate) fn train(
         factors,
         dispersion: model.dispersion,
         dispersion_sites: pairs.len() as u64,
+        dispersion_censor_multiplier: cfg.tuning.snv_dispersion_censor_multiplier,
     };
     Ok((ErrorModel(model), calibration, summary))
 }
@@ -1403,7 +1411,7 @@ mod tests {
             stats.extend(std::iter::repeat_n((k, mu), count));
             pmf *= (k as f64 + r) / (k as f64 + 1.0) * q;
         }
-        let est = estimate_dispersion(&stats);
+        let est = estimate_dispersion(&stats, 2.0);
         assert!((est - phi).abs() < 0.05, "{est}");
         // Poisson counts give no dispersion.
         let mut pmf = (-mu).exp();
@@ -1412,17 +1420,17 @@ mod tests {
             poisson.extend(std::iter::repeat_n((k, mu), (pmf * n).round() as usize));
             pmf *= mu / (k as f64 + 1.0);
         }
-        assert!(estimate_dispersion(&poisson) < 0.02);
+        assert!(estimate_dispersion(&poisson, 2.0) < 0.02);
         // A few unrecognised variants (30 of 200,000 entries) do not create it.
         poisson.extend(std::iter::repeat_n((40, mu), 30));
-        assert!(estimate_dispersion(&poisson) < 0.05);
+        assert!(estimate_dispersion(&poisson, 2.0) < 0.05);
         // Zero-error or under-dispersed counts return 0 dispersion instead of blowing up phi.
-        assert_eq!(estimate_dispersion(&[(0, 0.2); 500]), 0.0);
-        assert_eq!(estimate_dispersion(&[(0, 2.0); 500]), 0.0);
+        assert_eq!(estimate_dispersion(&[(0, 0.2); 500], 2.0), 0.0);
+        assert_eq!(estimate_dispersion(&[(0, 2.0); 500], 2.0), 0.0);
         let overdispersed: Vec<(u32, f64)> = (0..500)
             .map(|i| if i % 20 == 0 { (5, 0.2) } else { (0, 0.2) })
             .collect();
-        assert!(estimate_dispersion(&overdispersed) > 0.1);
+        assert!(estimate_dispersion(&overdispersed, 2.0) > 0.1);
     }
 
     #[test]
@@ -1475,7 +1483,7 @@ mod tests {
             stats.extend(std::iter::repeat_n((k, mu), count));
             pmf *= (k as f64 + r) / (k as f64 + 1.0) * q;
         }
-        let est = estimate_dispersion(&stats);
+        let est = estimate_dispersion(&stats, 2.0);
         assert!((est - phi).abs() < 0.05, "{est}");
     }
 

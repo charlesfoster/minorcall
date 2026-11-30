@@ -1055,6 +1055,7 @@ mod tests {
             factors: vec![factor("trimer_alt", true), factor("strand_mate_alt", false)],
             dispersion: 0.24,
             dispersion_sites: 47_000,
+            dispersion_censor_multiplier: 2.0,
         });
         let text = render(&report(&s, &PathBuf::from("out.vcf")), &Style::plain());
         assert!(

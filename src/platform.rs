@@ -1,20 +1,16 @@
 //! Platform-dependent settings in one place.
 //!
-//! The error models are learned from the sample, so they follow the platform and chemistry
-//! without being told. What a platform changes besides that are decisions made with constants:
-//! how strongly a long-read allele may lean to one strand, when a one- or two-base indel needs a
-//! control, how near a copy of a haplotype must be to be doubted, the lowest haplotype fraction
-//! reported. They were fitted on a mixture of Nanopore R9, R10 and HiFi data and apply to every
-//! long read alike. Each is a field here, set by [`PlatformTuning::new`] from the read kind, the
-//! platform and the Nanopore chemistry, so a platform can be given its own value, and be tuned and
-//! reported on its own data, by changing one line. Today every long-read platform has the same
-//! values.
+//! Most long-read safeguards are shared by Nanopore R9, R10 and HiFi. Identified
+//! Nanopore data use the original high-depth SNV dispersion censor; other platforms
+//! retain the existing censor. [`PlatformTuning::new`] records these choices explicitly.
 
 use crate::config::ReadKind;
 use crate::preflight::{Chemistry, Platform};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlatformTuning {
+    /// Multiplier of the expected count in the high-depth SNV dispersion censor.
+    pub snv_dispersion_censor_multiplier: f64,
     /// Long reads: two-sided binomial p below which an allele's strand split, against the strand
     /// ratio of all molecules at the site, can be a pore error.
     pub strand_alpha: f64,
@@ -48,10 +44,9 @@ pub struct PlatformTuning {
 impl PlatformTuning {
     /// The settings for reads of this kind, platform and chemistry.
     pub fn new(reads: ReadKind, platform: Platform, chemistry: Chemistry) -> Self {
-        // One set for every long-read platform for now; branch on `platform` and `chemistry`
-        // here when a platform's own data call for a different value.
-        let _ = (platform, chemistry);
-        match reads {
+        // R9 and R10 retain the same policy; chemistry alone is not a fitted error model.
+        let _ = chemistry;
+        let mut tuning = match reads {
             ReadKind::Short => Self {
                 min_haplotype_fraction: 0.01,
                 candidates: 8,
@@ -59,11 +54,16 @@ impl PlatformTuning {
                 ..Self::long()
             },
             ReadKind::Long => Self::long(),
+        };
+        if reads == ReadKind::Long && platform == Platform::Nanopore {
+            tuning.snv_dispersion_censor_multiplier = 8.0;
         }
+        tuning
     }
 
     fn long() -> Self {
         Self {
+            snv_dispersion_censor_multiplier: 2.0,
             strand_alpha: 0.05,
             strand_min_share: 0.5,
             strand_skew_sor: 2.0,
@@ -84,5 +84,28 @@ impl PlatformTuning {
 impl Default for PlatformTuning {
     fn default() -> Self {
         Self::new(ReadKind::Short, Platform::Unknown, Chemistry::Unspecified)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snv_censor_rollback_is_limited_to_identified_nanopore() {
+        for (reads, platform, chemistry, expected) in [
+            (ReadKind::Long, Platform::Nanopore, Chemistry::R9, 8.0),
+            (ReadKind::Long, Platform::Nanopore, Chemistry::R10, 8.0),
+            (ReadKind::Long, Platform::Nanopore, Chemistry::Unspecified, 8.0),
+            (ReadKind::Long, Platform::HiFi, Chemistry::Unspecified, 2.0),
+            (ReadKind::Long, Platform::Clr, Chemistry::Unspecified, 2.0),
+            (ReadKind::Long, Platform::Unknown, Chemistry::Unspecified, 2.0),
+            (ReadKind::Short, Platform::Illumina, Chemistry::Unspecified, 2.0),
+        ] {
+            assert_eq!(
+                PlatformTuning::new(reads, platform, chemistry).snv_dispersion_censor_multiplier,
+                expected
+            );
+        }
     }
 }

@@ -78,6 +78,8 @@ pub struct CallerConfig {
     pub chunk_size: usize,
     /// Call short indels as well as substitutions.
     pub call_indels: bool,
+    /// Opt into the slower, experimental classifier-matched long-read indel calibration.
+    pub experimental_indel_calibration: bool,
     /// Largest called insertion or deletion; longer events are counted and skipped.
     pub max_indel_len: usize,
     /// Candidate records failing filters remain in audit counters but are
@@ -119,6 +121,7 @@ impl Default for CallerConfig {
             threads: 1,
             chunk_size: 2_000,
             call_indels: true,
+            experimental_indel_calibration: false,
             max_indel_len: 50,
             emit_filtered: false,
             output_format: OutputFormat::Vcf,

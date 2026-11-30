@@ -212,9 +212,19 @@ pub(crate) fn write_header(
             ntests / 3 * crate::indel_model::FAMILIES_PER_SITE
         )?;
         writeln!(out, "##minorcall_indel_evidence=read_haplotype_comparison")?;
+        writeln!(
+            out,
+            "##minorcall_experimental_indel_calibration={}",
+            cfg.experimental_indel_calibration
+        )?;
         writeln!(out, "##minorcall_max_indel_len={}", cfg.max_indel_len)?;
     }
     writeln!(out, "##minorcall_min_mapq={}", cfg.min_mapq)?;
+    writeln!(
+        out,
+        "##minorcall_snv_dispersion_censor_multiplier={}",
+        cfg.tuning.snv_dispersion_censor_multiplier
+    )?;
     writeln!(out, "##minorcall_min_baseq={}", cfg.min_baseq)?;
     writeln!(out, "##minorcall_min_depth={}", cfg.min_depth)?;
     writeln!(out, "##minorcall_max_depth={}", cfg.max_depth)?;

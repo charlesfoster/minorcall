@@ -84,6 +84,14 @@ struct Run<'a> {
 }
 
 fn validate_config(sample: &str, cfg: &CallerConfig) -> Result<()> {
+    if cfg.experimental_indel_calibration && (!cfg.call_indels || cfg.reads != ReadKind::Long) {
+        bail!("experimental indel calibration requires long reads and indel calling");
+    }
+    if !cfg.tuning.snv_dispersion_censor_multiplier.is_finite()
+        || cfg.tuning.snv_dispersion_censor_multiplier <= 0.0
+    {
+        bail!("SNV dispersion censor multiplier must be finite and positive");
+    }
     if !(cfg.alpha > 0.0 && cfg.alpha <= 1.0 && cfg.strand_alpha > 0.0 && cfg.strand_alpha <= 1.0)
         || cfg.min_depth == 0
         || cfg.min_alt_count == 0
@@ -567,7 +575,7 @@ pub fn call_to_vcf_with_progress(
     }
     let mut indel_model =
         indel_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg, &call_cap)?;
-    if cfg.call_indels && cfg.reads == ReadKind::Long {
+    if cfg.call_indels && cfg.reads == ReadKind::Long && cfg.experimental_indel_calibration {
         let positions = indel_null::positions(&chunks, targets.as_ref());
         let mut observations = Vec::new();
         for &chunk in &chunks {

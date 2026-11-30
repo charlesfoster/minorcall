@@ -626,6 +626,9 @@ struct CallArgs {
     /// Also needed to keep filtered candidates in the evidence of `minorcall replicates`.
     #[arg(long, help_heading = "Performance and output")]
     no_default_filter: bool,
+    /// Experimental long-read small-indel calibration; adds runtime and may change calls.
+    #[arg(long, conflicts_with = "no_indels", help_heading = "Calling goals")]
+    experimental_indel_calibration: bool,
     /// Suppress terminal output on success (errors still print).
     #[arg(short, long, help_heading = "Performance and output")]
     quiet: bool,
@@ -1006,6 +1009,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         threads: args.threads,
         chunk_size,
         call_indels: !args.no_indels,
+        experimental_indel_calibration: args.experimental_indel_calibration,
         max_indel_len: args.max_indel_len,
         linkage_rescue: !args.disable_linkage_rescue,
         emit_filtered: args.no_default_filter,
@@ -1132,6 +1136,8 @@ fn run_call(args: CallArgs) -> Result<()> {
                 "alpha": cfg.alpha, "strand_alpha": cfg.strand_alpha,
                 "max_depth": cfg.max_depth, "threads": cfg.threads,
                 "chunk_size": cfg.chunk_size, "call_indels": cfg.call_indels,
+                "experimental_indel_calibration": cfg.experimental_indel_calibration,
+                "snv_dispersion_censor_multiplier": cfg.tuning.snv_dispersion_censor_multiplier,
                 "max_indel_len": cfg.max_indel_len,
                 "linkage_rescue": cfg.linkage_rescue,
                 "emit_filtered": cfg.emit_filtered,
