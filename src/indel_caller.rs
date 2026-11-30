@@ -309,7 +309,7 @@ impl<'a> Locus<'a> {
         let from = all.partition_point(|c| c.event.start < reach.0);
         let in_reach: Vec<usize> = (from..all.len())
             .take_while(|&i| all[i].event.start <= reach.1)
-            .filter(|&i| i != index && all[i].event.end() <= reach.1)
+            .filter(|&i| i != index && all[i].raw > 0 && all[i].event.end() <= reach.1)
             .collect();
         let mut near: Vec<usize> = in_reach.clone();
         near.sort_by(|&a, &b| {
@@ -977,7 +977,7 @@ fn judge(
     let phi = if count as f64 >= INDEL_WIDENING_MAX_AF * depth as f64 {
         0.0
     } else {
-        model.phi(candidate)
+        model.phi(chunk.tid, candidate)
     };
     let (p, method, ln_p) = candidate_test(&probs, count);
     // Site-to-site variation of the error rate widens the tail, and the reported score with it.
@@ -1044,6 +1044,7 @@ fn judge(
         method,
         strand_p,
         error_q: -10.0 * rate.log10(),
+        null_sites: model.classified_sites(chunk.tid, candidate),
         mean_mapping_q: support.iter().map(|m| f64::from(m.mapq)).sum::<f64>() / count as f64,
         realigned,
         undecided: locus.undecided + discordant,
@@ -1101,6 +1102,56 @@ fn gather(
     loci: &mut [Locus],
     mut done: impl FnMut(usize, &mut Locus) -> Result<()>,
 ) -> Result<()> {
+    let chunk = ctx.chunk;
+    gather_with(
+        bam,
+        ctx,
+        cap,
+        loci,
+        &mut (),
+        |_, _, locus, key, verdict, record, realigned| {
+            let molecule = Molecule {
+                shows: verdict.shows,
+                reverse: record.is_reverse(),
+                mapq: record.mapq(),
+                doubt: verdict.doubt,
+                realigned,
+                evidence: ReadEvidence::from_record(
+                    record,
+                    verdict.anchor,
+                    ctx.primers.of_contig(chunk.id),
+                ),
+            };
+            match locus.molecules.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(molecule);
+                }
+                Entry::Occupied(mut slot) => {
+                    let old = slot.get_mut();
+                    let realigned = old.realigned && molecule.realigned;
+                    if old.shows != molecule.shows {
+                        old.shows = Shows::Discordant;
+                    } else if (molecule.mapq, old.doubt) > (old.mapq, molecule.doubt) {
+                        // Mates that agree count once, through the better mate.
+                        *old = molecule;
+                    }
+                    old.realigned = realigned;
+                }
+            }
+        },
+        |_, i, locus| done(i, locus),
+    )
+}
+
+fn gather_with<S>(
+    bam: &mut bam::IndexedReader,
+    ctx: &ChunkContext,
+    cap: Option<&DepthCap>,
+    loci: &mut [Locus],
+    state: &mut S,
+    mut observe: impl FnMut(&mut S, usize, &mut Locus, u128, Verdict, &Record, bool),
+    mut done: impl FnMut(&mut S, usize, &mut Locus) -> Result<()>,
+) -> Result<()> {
     let (chunk, cfg) = (ctx.chunk, ctx.cfg);
     let (Some(lo), Some(hi)) = (
         loci.iter().map(|l| l.first).min(),
@@ -1125,7 +1176,7 @@ fn gather(
         while k < active.len() {
             if loci[active[k]].last < pos {
                 let i = active.swap_remove(k);
-                done(i, &mut loci[i])?;
+                done(state, i, &mut loci[i])?;
             } else {
                 k += 1;
             }
@@ -1203,39 +1254,12 @@ fn gather(
                     }
                 }
             }
-            let molecule = Molecule {
-                shows: verdict.shows,
-                reverse: record.is_reverse(),
-                mapq: record.mapq(),
-                doubt: verdict.doubt,
-                realigned,
-                evidence: ReadEvidence::from_record(
-                    &record,
-                    verdict.anchor,
-                    ctx.primers.of_contig(chunk.id),
-                ),
-            };
             let key = *key.get_or_insert_with(|| molecule_key(&mut scratch, &record));
-            match locus.molecules.entry(key) {
-                Entry::Vacant(slot) => {
-                    slot.insert(molecule);
-                }
-                Entry::Occupied(mut slot) => {
-                    let old = slot.get_mut();
-                    let realigned = old.realigned && molecule.realigned;
-                    if old.shows != molecule.shows {
-                        old.shows = Shows::Discordant;
-                    } else if (molecule.mapq, old.doubt) > (old.mapq, molecule.doubt) {
-                        // Mates that agree count once, through the better mate.
-                        *old = molecule;
-                    }
-                    old.realigned = realigned;
-                }
-            }
+            observe(state, i, locus, key, verdict, &record, realigned);
         }
     }
     for i in active {
-        done(i, &mut loci[i])?;
+        done(state, i, &mut loci[i])?;
     }
     Ok(())
 }
@@ -1411,6 +1435,185 @@ pub(crate) fn call_indels(
     Ok(tested)
 }
 
+/// Four bytes per read/locus; identity and uncertainty dictionaries are shared
+/// across loci. Calibration does not need the artifact/strand evidence carried
+/// by the ordinary caller's hash entries.
+#[derive(Default)]
+struct NullMolecules {
+    keys: KeyMap<usize>,
+    last: Option<(u128, usize)>,
+    nuisance: std::collections::BTreeMap<(u8, u32), u32>,
+    qualities: Vec<(u8, f32)>,
+    /// Low three bits are Shows+1 (zero means absent); the remaining bits
+    /// index the shared exact (mapping quality, f32 doubt) dictionary.
+    states: Vec<Vec<u32>>,
+}
+
+impl NullMolecules {
+    fn add(&mut self, locus: usize, key: u128, shows: Shows, mapq: u8, doubt: f32) {
+        let id = match self.last {
+            Some((old, id)) if old == key => id,
+            _ => {
+                let next = self.keys.len();
+                let id = *self.keys.entry(key).or_insert(next);
+                self.last = Some((key, id));
+                id
+            }
+        };
+        let next = self.qualities.len() as u32;
+        let code = *self
+            .nuisance
+            .entry((mapq, doubt.to_bits()))
+            .or_insert_with(|| {
+                self.qualities.push((mapq, doubt));
+                next
+            });
+        assert!(code < (1 << 29), "bounded uncertainty dictionary");
+        let states = &mut self.states[locus];
+        if id >= states.len() {
+            // Geometric growth wastes up to another complete read/locus
+            // matrix. Fixed 16 KiB steps bound slack without per-read reallocs.
+            if id >= states.capacity() {
+                let target = if id < 4096 {
+                    (id + 1).next_power_of_two()
+                } else {
+                    (id / 4096 + 1) * 4096
+                };
+                states.reserve_exact(target - states.len());
+            }
+            states.resize(id + 1, 0);
+        }
+        let old = states[id];
+        let tag = shows as u32 + 1;
+        states[id] = if old == 0 {
+            (code << 3) | tag
+        } else if old & 7 != tag {
+            (old & !7) | (Shows::Discordant as u32 + 1)
+        } else {
+            let (old_mapq, old_doubt) = self.qualities[(old >> 3) as usize];
+            if (mapq, old_doubt) > (old_mapq, doubt) {
+                (code << 3) | tag
+            } else {
+                old
+            }
+        };
+    }
+
+    fn reduce(
+        &mut self,
+        locus: usize,
+        mut r: crate::indel_null::Observation,
+    ) -> (crate::indel_null::Observation, usize) {
+        let mut depth = 0;
+        let mut groups = std::collections::BTreeMap::new();
+        for state in std::mem::take(&mut self.states[locus]) {
+            let tag = state & 7;
+            if tag == 0 || tag == Shows::Discordant as u32 + 1 {
+                continue;
+            }
+            depth += 1;
+            r.count += usize::from(tag == Shows::Allele as u32 + 1);
+            let (mapq, doubt) = self.qualities[(state >> 3) as usize];
+            *groups.entry((mapq, doubt.to_bits())).or_insert(0usize) += 1;
+        }
+        for ((mapq, doubt), n) in groups {
+            let keep = (1.0 - mapping_error(mapq)) * (1.0 - f64::from(f32::from_bits(doubt)));
+            r.offset += (1.0 - keep) * n as f64;
+            r.exposure += keep * n as f64;
+        }
+        (r, depth)
+    }
+}
+
+/// The same classifier on fixed reference-only hypotheses, including zeros.
+/// Synthetic targets never become neighbours/combination evidence. The sample's
+/// original candidate pool and fitted mismatch caps remain unchanged.
+pub(crate) fn null_observations(
+    bam: &mut bam::IndexedReader,
+    ctx: &ChunkContext,
+    positions: &std::collections::BTreeSet<(u32, usize)>,
+) -> Result<Vec<crate::indel_null::Observation>> {
+    let chunk = ctx.chunk;
+    let model = ctx.indel_model;
+    let mut requested = std::collections::BTreeSet::new();
+    let lo = (chunk.tid, chunk.start as usize + 1);
+    let hi = (chunk.tid, chunk.end as usize + 1);
+    for &(_, start) in positions.range(lo..hi) {
+        for len in 1..=2 {
+            if !chunk.seq[start - 1..start + len + 1]
+                .iter()
+                .all(|&b| is_acgt(b))
+            {
+                continue;
+            }
+            let mut events = vec![Event {
+                start,
+                deleted: chunk.seq[start..start + len].to_vec(),
+                inserted: Vec::new(),
+            }];
+            for code in 0..4usize.pow(len as u32) {
+                let inserted = (0..len)
+                    .map(|i| b"ACGT"[(code >> (2 * (len - 1 - i))) & 3])
+                    .collect();
+                events.push(Event {
+                    start,
+                    deleted: Vec::new(),
+                    inserted,
+                });
+            }
+            for event in events {
+                if let Some(e) = left_aligned(&event, chunk.seq) {
+                    if e.start == start {
+                        requested.insert(e);
+                    }
+                }
+            }
+        }
+    }
+    if requested.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut all = model.candidates(chunk.tid).to_vec();
+    for event in &requested {
+        if !all.iter().any(|c| c.event == *event) {
+            all.push(IndelModel::null_candidate(event.clone(), chunk.seq));
+        }
+    }
+    all.sort_by(|a, b| a.event.cmp(&b.event));
+    let caps = |p: &[u32]| model.mismatch_caps(chunk.tid, p, MISMATCH_CAP);
+    let mut loci: Vec<_> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| requested.contains(&c.event))
+        .filter_map(|(i, _)| Locus::new(chunk.seq, i, &all, &caps, &[]))
+        .filter(|l| within_callable(ctx, l.vcf.pos - 1, l.vcf.reference.len()))
+        .collect();
+    observe_combinations(bam, ctx, Some(ctx.depth_cap), &all, &mut loci, &caps, &[])?;
+    let mut observations = Vec::new();
+    let mut state = NullMolecules {
+        states: vec![Vec::new(); loci.len()],
+        ..Default::default()
+    };
+    gather_with(
+        bam,
+        ctx,
+        Some(ctx.depth_cap),
+        &mut loci,
+        &mut state,
+        |state, i, _, key, verdict, record, _| {
+            state.add(i, key, verdict.shows, record.mapq(), verdict.doubt)
+        },
+        |state, i, locus| {
+            let (r, depth) = state.reduce(i, model.null_observation(chunk.tid, locus.candidate));
+            if depth >= ctx.cfg.min_depth {
+                observations.push(r);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(observations)
+}
+
 /// Molecules of a control at each of `events` (sorted, left-aligned candidate
 /// alleles of this contig), and those showing the allele: one entry per event, zeros where the
 /// control has no locus for it.
@@ -1456,6 +1659,42 @@ mod tests {
     use rust_htslib::bam::record::{Cigar, CigarString};
 
     const REFERENCE: &[u8] = b"ACGTTGCATGCCAGTACGGATCCTTTTTGACCGTAGGCTAACGTGCATCGATTGCA";
+
+    #[test]
+    fn compact_null_counts_deduplicate_agreement_and_exclude_discordance() {
+        let mut state = NullMolecules {
+            states: vec![Vec::new(); 2],
+            ..Default::default()
+        };
+        state.add(0, 42, Shows::Reference, 30, 0.01);
+        state.add(0, 42, Shows::Reference, 40, 0.02);
+        let chosen = state.qualities[(state.states[0][0] >> 3) as usize];
+        assert_eq!(chosen, (40, 0.02));
+        state.add(0, 42, Shows::Allele, 60, 0.0);
+        state.add(0, 42, Shows::Allele, 60, 0.0); // disagreement remains sticky
+        state.add(1, 42, Shows::Allele, 30, 0.01);
+        state.add(1, 42, Shows::Allele, 30, 0.02); // poorer duplicate cannot replace it
+        state.add(1, 77, Shows::Reference, 60, 0.0);
+        assert_eq!(std::mem::size_of_val(&state.states[1][0]), 4);
+        assert!(state.states[1].capacity() < 4096); // shallow data stays small
+        let blank = crate::indel_null::Observation {
+            tid: 0,
+            pos: 0,
+            fold: 0,
+            kind: 0,
+            cell: 36,
+            count: 0,
+            offset: 0.0,
+            exposure: 0.0,
+            excluded: false,
+        };
+        assert_eq!(state.reduce(0, blank).1, 0);
+        let (row, depth) = state.reduce(1, blank);
+        assert_eq!((row.count, depth), (1, 2));
+        let expected = 1.0 - (1.0 - 0.001) * (1.0 - f64::from(0.01f32)) + 1e-6;
+        assert!((row.offset - expected).abs() < 1e-12);
+        assert!((row.offset + row.exposure - 2.0).abs() < 1e-12);
+    }
 
     fn read(pos: i64, cigar: Vec<Cigar>, bases: &[u8]) -> ReadView {
         let mut record = Record::new();

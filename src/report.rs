@@ -306,6 +306,12 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             thousands(m.training_sites),
             thousands(m.candidate_alleles)
         ));
+        if let Some(c) = &m.classified {
+            prepare.push(format!(
+                "{} short-indel molecule calibration: {} hypotheses at {} background sites (INULL records the fitted or retained source)",
+                style.ok(), thousands(c.hypotheses as u64), thousands(c.training_sites as u64)
+            ));
+        }
     }
     for (i, line) in prepare.iter().enumerate() {
         let lead = if i == 0 {
