@@ -119,6 +119,37 @@ mod tests {
         let legacy_preset = detection(0.8, "minimap2 preset map-pb in the BAM header");
         assert!(legacy_preset.hifi_legacy_indels());
     }
+
+    #[test]
+    fn provenance_keeps_full_basecall_models_and_detects_distinct_enzyme_configs() {
+        let rg =
+            |model: &str| HashMap::from([("DS".to_owned(), format!("basecall_model={model}"))]);
+        for model in [
+            "dna_r9.4.1_450bps_hac.cfg",
+            "dna_r10.4.1_e8.2_400bps_sup@v5.0.0",
+        ] {
+            let p = provenance(&[rg(model)], &[], &BTreeSet::new());
+            let json = serde_json::to_value(&p).unwrap();
+            assert_eq!(json["basecall_model"]["value"], model);
+            assert_eq!(json["basecall_model"]["source"], "@RG DS");
+        }
+        let a = "dna_r10.4.1_e8.2_400bps_sup@v5.0.0";
+        let b = "dna_r10.4.1_e8.2.1_400bps_sup@v5.0.0";
+        let p = provenance(&[rg(a), rg(b)], &[], &BTreeSet::new());
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(p.model_accuracy.value, "sup");
+        assert_eq!(p.model_version.value, "v5.0.0");
+        assert_eq!(
+            json["basecall_model"]["value"],
+            format!("conflicting ({b} vs {a})")
+        );
+        // A shorthand selects an accuracy tier but does not identify the actual model.
+        let p = provenance(&[rg("sup@v5.0.0")], &[], &BTreeSet::new());
+        assert_eq!(
+            serde_json::to_value(&p).unwrap()["basecall_model"]["value"],
+            "unknown"
+        );
+    }
 }
 
 /// Primary alignments looked at to tell the kind of reads.
@@ -532,6 +563,9 @@ pub struct Provenance {
     pub pore_speed: Attribute,
     /// Basecaller and version (`dorado 0.7.2`).
     pub basecaller: Attribute,
+    /// Full basecalling model identifier when stated, retaining enzyme/configuration details.
+    /// Accuracy-only selectors such as `sup` do not identify a model.
+    pub basecall_model: Attribute,
     /// Model accuracy tier: `fast`, `hac` or `sup`.
     pub model_accuracy: Attribute,
     /// Basecalling model version (`v4.3.0`).
@@ -557,6 +591,7 @@ impl Provenance {
                 field("basecaller", &self.basecaller),
             ]
             .join("; "),
+            field("basecall model", &self.basecall_model),
             [
                 field("model accuracy", &self.model_accuracy),
                 field("model version", &self.model_version),
@@ -609,6 +644,7 @@ fn resolve(found: Vec<(String, String)>) -> Attribute {
 /// `dna_r9.4.1_450bps_hac.cfg`, or a dorado shorthand `sup@v4.3.0` or `hac,5mCG`.
 #[derive(Default, Debug, PartialEq, Eq)]
 struct ModelParts {
+    name: Option<String>,
     chemistry: Option<String>,
     speed: Option<String>,
     accuracy: Option<&'static str>,
@@ -652,6 +688,9 @@ fn parse_model(text: &str) -> ModelParts {
         if parts.accuracy.is_none() {
             parts.accuracy = ["fast", "hac", "sup"].into_iter().find(|a| *a == token);
         }
+    }
+    if parts.chemistry.is_some() && parts.speed.is_some() && parts.accuracy.is_some() {
+        parts.name = Some(file.to_owned());
     }
     parts
 }
@@ -747,9 +786,11 @@ fn provenance(
     let mut accuracy = Vec::new();
     let mut version = Vec::new();
     let mut basecaller = Vec::new();
+    let mut model_name = Vec::new();
     let mut aligner = Vec::new();
     let mut add_model = |parts: ModelParts, source: String| {
         for (list, value) in [
+            (&mut model_name, parts.name),
             (&mut chemistry, parts.chemistry),
             (&mut speed, parts.speed),
             (&mut accuracy, parts.accuracy.map(str::to_owned)),
@@ -812,6 +853,7 @@ fn provenance(
         chemistry: resolve(chemistry),
         pore_speed: resolve(speed),
         basecaller: resolve(basecaller),
+        basecall_model: resolve(model_name),
         model_accuracy: resolve(accuracy),
         model_version: resolve(version),
         aligner: resolve(aligner),
