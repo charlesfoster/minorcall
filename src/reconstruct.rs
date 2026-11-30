@@ -3091,8 +3091,12 @@ fn build_consensus_sequence(
                 }
             }
         }
-        // Check uncalled insertions anchored at `pos` unless strictly inside an applied deletion.
+        // Alternative insertions at one position are mutually exclusive: keep an active model
+        // allele (and its conflict above), rather than concatenating a competing uncalled allele.
         if sdepth >= min_depth
+            && !called_ins
+                .get(&pos)
+                .is_some_and(|list| list.iter().any(|(_, active)| *active))
             && !strictly_inside_any(&active_called_dels, pos)
             && !strictly_inside_any(&selected_uncalled_dels, pos)
         {
@@ -5552,6 +5556,41 @@ mod tests {
             std::str::from_utf8(&cons.seq).unwrap(),
             "ATAAACAAAANAAAAATTAAA"
         );
+    }
+
+    #[test]
+    fn consensus_does_not_concatenate_competing_insertions() {
+        let reference = b"ACGTACGT";
+        let mut pileup = HapPileup::default();
+        pileup.cover(0, reference.len());
+        for (p, &base) in reference.iter().enumerate() {
+            pileup.counts[p].bases[base_slot(base).unwrap()] = 10;
+            pileup.counts[p].depth = 10;
+        }
+        // The model holds +T, but assigned reads support +TT at the same position.
+        pileup.insertions.insert(2, vec![(b"TT".to_vec(), 10)]);
+        let sites = [Site {
+            contig: "c".into(),
+            pos0: 1,
+            reference: b"C".to_vec(),
+            alt: b"CT".to_vec(),
+            kind: haplotype::Kind::Ins,
+            event: (2, b"T".to_vec()),
+            siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
+            af: None,
+        }];
+        let active = build_consensus_sequence(reference, &sites, &[1], &pileup, 5, 0.8);
+        assert_eq!(active.seq, b"ACTGTACGT");
+        assert_eq!(active.conflicts, 1);
+        assert_eq!(active.uncalled_diffs, 0);
+        // A reference model at +T still permits a distinct, uncalled +TT allele.
+        let inactive = build_consensus_sequence(reference, &sites, &[0], &pileup, 5, 0.8);
+        assert_eq!(inactive.seq, b"ACTTGTACGT");
+        assert_eq!(inactive.conflicts, 0);
+        assert_eq!(inactive.uncalled_diffs, 1);
     }
 
     #[test]
