@@ -313,7 +313,7 @@ impl ReadDetection {
             ));
         } else if self.platform == Platform::Nanopore && self.chemistry == Chemistry::Unspecified {
             out.push(
-                "the Nanopore chemistry is not in the header or read names; pass --platform ont-r9 or ont-r10 for settings fitted to it"
+                "the Nanopore chemistry is not in the header or read names; pass --platform ont-r9 or ont-r10 to record known chemistry (decision thresholds are currently shared)"
                     .to_owned(),
             );
         }
