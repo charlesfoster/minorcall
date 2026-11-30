@@ -1004,9 +1004,9 @@ fn prune_pcr_chimeras(model: &mut Model, loglik: &mut f64, data: &Patterns) {
 
 /// Long reads: a haplotype separated from every other by at least this many independent distant
 /// events and carrying at least `ULTRA_RARE_MIN_PRIVATE` independent private alleles (absent from
-/// all other haplotypes) cannot arise from sequencing error or recombination; at deep coverage it
-/// can be admitted below `min_haplotype_fraction` down to `ULTRA_RARE_FLOOR` while still requiring
-/// at least `ULTRA_RARE_MIN_MOLECULES` molecules and full BIC.
+/// all other haplotypes) can use the lower-frequency route below `min_haplotype_fraction`, down
+/// to `ULTRA_RARE_FLOOR`, with at least `ULTRA_RARE_MIN_MOLECULES` molecules and full BIC.
+/// The ordinary support route remains available at the configured frequency floor.
 const ULTRA_RARE_MIN_EVENTS: usize = 4;
 const ULTRA_RARE_MIN_PRIVATE: usize = 3;
 const ULTRA_RARE_MIN_MOLECULES: usize = 10;
@@ -1045,8 +1045,7 @@ fn is_distinct_multi_private(hap: &[u8], others: &[&[u8]], data: &Patterns) -> b
 
 enum AdmitOutcome {
     Accepted(Model, f64),
-    /// Rejected as a duplicate or `no_new`-only variant despite paying its likelihood price: a
-    /// lower-ranked distinct candidate may still be admissible.
+    /// Rejected as a duplicate: a lower-ranked distinct candidate may still be admissible.
     Skip,
     /// Rejected for failing support, near-copy guard, or likelihood price: stop searching.
     Stop,
@@ -1078,36 +1077,45 @@ fn admit(
     if closest_pair(&candidate.haps) == 0 || nearest == 0 {
         return AdmitOutcome::Skip;
     }
-    let min_req_for = |idx: usize| -> (f64, f64) {
-        if cfg.reads.long_reads {
-            let other_refs: Vec<&[u8]> = candidate
+    let ultra_eligible: Vec<bool> = (0..candidate.haps.len())
+        .map(|idx| {
+            if !cfg.reads.long_reads {
+                return false;
+            }
+            let others: Vec<&[u8]> = candidate
                 .haps
                 .iter()
                 .enumerate()
                 .filter(|&(j, _)| j != idx)
                 .map(|(_, h)| h.as_slice())
                 .collect();
-            if is_distinct_multi_private(&candidate.haps[idx], &other_refs, data) {
-                return (
-                    cfg.reads.min_haplotype_molecules.max(ULTRA_RARE_MIN_MOLECULES) as f64,
-                    cfg.reads.min_haplotype_fraction.min(ULTRA_RARE_FLOOR),
-                );
-            }
-        }
-        (
-            cfg.reads.min_haplotype_molecules as f64,
-            cfg.reads.min_haplotype_fraction,
-        )
+            is_distinct_multi_private(&candidate.haps[idx], &others, data)
+        })
+        .collect();
+    // The lower-frequency exception supplements the ordinary route. More private evidence
+    // must not raise its molecule requirement for an otherwise ordinary low-AF haplotype.
+    let meets_support = |idx: usize, p: f64| {
+        let ordinary = p * data.total >= cfg.reads.min_haplotype_molecules as f64
+            && p >= cfg.reads.min_haplotype_fraction;
+        ordinary
+            || (ultra_eligible[idx]
+                && p * data.total
+                    >= cfg
+                        .reads
+                        .min_haplotype_molecules
+                        .max(ULTRA_RARE_MIN_MOLECULES) as f64
+                && p >= cfg.reads.min_haplotype_fraction.min(ULTRA_RARE_FLOOR))
     };
-    let supported = candidate.pi.iter().enumerate().all(|(idx, &p)| {
-        let (min_mol, min_frac) = min_req_for(idx);
-        p * data.total >= min_mol && p >= min_frac
-    });
+    let supported = candidate
+        .pi
+        .iter()
+        .enumerate()
+        .all(|(idx, &p)| meets_support(idx, p));
     // Long reads: measure support over molecules that actually cover at least one site
     // distinguishing `new` from each close relative, so a tiny low-coverage tail overhang cannot
     // extrapolate a small local difference into a high global weight.
     let new_pi = candidate.pi[last_idx];
-    let (new_min_mol, new_min_frac) = min_req_for(last_idx);
+
     let obs_frac_diff = |other: &[u8]| -> f64 {
         let mut diff_mask = vec![0u64; data.words];
         for (s, (&a, &b)) in new.iter().zip(other).enumerate() {
@@ -1136,7 +1144,7 @@ fn admit(
         || others.iter().all(|h| {
             let rel_cov = (obs_frac_diff(h) / data.median_site_obs).min(1.0);
             let eff_pi = new_pi * rel_cov;
-            eff_pi * data.total >= new_min_mol && eff_pi >= new_min_frac
+            meets_support(last_idx, eff_pi)
         });
     let has_private = cfg.reads.long_reads
         && (0..new.len()).any(|s| {
@@ -1528,9 +1536,8 @@ fn reconstruct_with_threads(
             } else {
                 cand_indices.iter().map(|&idx| score_cand(idx)).collect()
             };
-        // Try distinct candidates in descending gain order; stop on the first candidate that fails
-        // support or BIC, but skip inadmissible high-gain duplicates / near-copies / `no_new`-only
-        // variants so they cannot shadow genuine multi-event haplotypes ranked behind them.
+        // Try distinct candidates in descending gain order. Skip duplicates; other admission
+        // failures stop this search (the subsequent allele rescue can try further proposals).
         let mut ranked = ranked;
         ranked.sort_by(|a, b| b.2.partial_cmp(&a.2).expect("finite"));
         const MAX_SKIPS: usize = 8;
@@ -4692,6 +4699,25 @@ pub fn render_summary(s: &ReconstructSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_private_haplotypes_do_not_inherit_ultra_rare_molecule_floor() {
+        let mut cfg = cfg();
+        cfg.reads.long_reads = true;
+        cfg.reads.min_haplotype_molecules = 5;
+        cfg.reads.min_haplotype_fraction = 0.0025;
+        for (major, minor, expected) in [(393., 7., 2), (9993., 7., 1), (9988., 12., 2)] {
+            let mut d = data(&[(&[0, 0, 0, 0], major), (&[1, 1, 1, 1], minor)]);
+            d.pos = vec![100, 150, 200, 250];
+            let model = reconstruct(&d, &cfg, &[]);
+            assert_eq!(
+                model.haps.len(),
+                expected,
+                "major={major} minor={minor}: {:?}",
+                model.pi
+            );
+        }
+    }
 
     fn data(rows: &[(&[u8], f64)]) -> Patterns {
         Patterns::new(
