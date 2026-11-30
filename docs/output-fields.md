@@ -48,7 +48,7 @@ Every field `minorcall` writes, with its meaning. The INFO, FORMAT and FILTER ta
 | `MMQ` | A | Float | Mean alternate mapping Phred quality |
 | `MAQ` | A | Float | Mean alternate alignment-contribution Phred quality |
 | `IEQ` | A | Float | Indels: Phred of the sample's error rate for this class of event (kind, length, and homopolymer or tandem context), fitted on other reference blocks |
-| `INULL` | A | String | Indel error model: `CLASSIFIED_CF` uses exact-allele decisions from the same molecule classifier; `CIGAR_CF` retains alignment-gap calibration. Both withhold the tested reference block |
+| `INULL` | A | String | Indel error-model source: `CLASSIFIED_CF` withholds the tested reference block from its classifier-matched mean and variance; `CIGAR_CF` retains a block-withheld alignment-gap mean with pooled variance |
 | `INULL_NSITES` | A | Integer | For `CLASSIFIED_CF`, physical reference coordinates supporting its variance stratum after withholding this fold. Below 100, variance is borrowed and the new clean-context safeguard does not apply |
 | `REALN` | A | Integer | Indels: alternate molecules whose alignment does not show the allele but whose bases fit it and not the reference |
 
@@ -253,6 +253,12 @@ site/alternate residual records, not distinct physical positions. The base
 rates and context coefficients withhold the tested block's fold; the pooled
 SNV dispersion and the choice of context factors do not form a fully nested
 fit. This differs from the classified indel mean/variance holdouts below.
+
+The CIGAR indel model withholds the tested reference fold from its mean.
+Its insertion/deletion `dispersion` summaries pool residuals over all folds;
+that variance is used for short reads and long-read CIGAR fallbacks. Thus
+`CIGAR_CF` does not imply a fold-withheld variance. Counts behind these fits
+are site/class records, rather than unique physical coordinates.
 
 For long reads, `summary.indel_model.classified` records the exact-allele null:
 its sampler, selected `(BAM contig ID, zero-based interbase coordinate)` pairs,
