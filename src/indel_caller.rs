@@ -26,6 +26,7 @@ use crate::site_test::{self, artifact_info, candidate_test, lperr_from_ln, stati
 use crate::summary::CallSummary;
 use anyhow::{Context, Result};
 use rust_htslib::bam::{self, Read, Record};
+use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
@@ -549,6 +550,16 @@ struct ReadView {
     /// stretch with [`SPAN_FLANK`] bases either side for the read to count there.
     spans: Option<(usize, usize)>,
     events: Option<Vec<Event>>,
+    /// Reference comparisons at the same aligned anchor are shared by many
+    /// alternate hypotheses. Prefix sums preserve their exact costs when the
+    /// available comparison length differs between alleles.
+    reference_scores: Option<ReferenceScoreCache>,
+}
+
+type ReferenceScoreCache = RefCell<HashMap<(bool, usize, usize), ReferenceScores>>;
+
+struct ReferenceScores {
+    prefix: Vec<(u32, u32)>,
 }
 
 impl ReadView {
@@ -600,6 +611,7 @@ impl ReadView {
             usable,
             spans,
             events: None,
+            reference_scores: None,
         }
     }
 
@@ -617,6 +629,51 @@ impl ReadView {
             0
         } else {
             u32::from(self.qualities[query].min(caps[base_index(base)]))
+        }
+    }
+
+    fn reference_cost(
+        &self,
+        anchor: (bool, usize, usize),
+        expected: &[u8],
+        caps: &[[u8; 4]],
+        pre_end: usize,
+    ) -> (u32, u32, u32) {
+        let (forward, _, query) = anchor;
+        let at = |i: usize| {
+            let q = if forward {
+                query + 1 + i
+            } else {
+                query - 1 - i
+            };
+            self.mismatch(q, expected[i], &caps[i])
+        };
+        if let Some(cache) = &self.reference_scores {
+            // Zero-indel hypotheses use the same reference bases and
+            // position-specific mismatch caps at a shared aligned anchor.
+            let mut cache = cache.borrow_mut();
+            let scores = cache.entry(anchor).or_insert_with(|| ReferenceScores {
+                prefix: vec![(0, 0)],
+            });
+            for i in scores.prefix.len() - 1..expected.len() {
+                let (matched, junk) = scores.prefix[i];
+                let matched = matched + at(i);
+                scores
+                    .prefix
+                    .push((matched, matched.min(junk + RANDOM_BASE)));
+            }
+            let (matched, junk) = scores.prefix[expected.len()];
+            (matched, junk, scores.prefix[pre_end].0)
+        } else {
+            let (mut matched, mut junk, mut before) = (0, 0, 0);
+            for i in 0..expected.len() {
+                matched += at(i);
+                junk = matched.min(junk + RANDOM_BASE);
+                if i + 1 == pre_end {
+                    before = matched;
+                }
+            }
+            (matched, junk, before)
         }
     }
 }
@@ -721,16 +778,10 @@ fn classify(read: &ReadView, locus: &Locus, undecided: &mut u64) -> Option<Verdi
                 // match the candidate's own inserted bases, so do not charge junk for those
                 // extra inserted bases; the bases past the insertion must prove the read
                 // returns to the reference.
-                let (mut matched, mut junk) = (0, RANDOM_BASE * n as u32);
-                if extra_ins > 0 && pre_end == 0 {
-                    junk = junk.min(RANDOM_BASE * post_len as u32);
-                }
-                for i in 0..n {
-                    matched += at(i);
-                    junk = junk.min(matched + RANDOM_BASE * (n - 1 - i) as u32);
-                    if extra_ins > 0 && i + 1 == pre_end {
-                        junk = junk.min(matched + RANDOM_BASE * post_len as u32);
-                    }
+                let (matched, mut junk, before) =
+                    read.reference_cost((forward, p, anchor_q), expected, caps, pre_end);
+                if extra_ins > 0 {
+                    junk = junk.min(before + RANDOM_BASE * post_len as u32);
                 }
                 without_prior = without_prior.min(JUNK_PRIOR + junk);
                 matched
@@ -1169,6 +1220,7 @@ fn gather_with<S>(
     let mut cap_scratch = Vec::new();
     let long_reads = cfg.reads == crate::config::ReadKind::Long;
     let contig_primers = ctx.primers.of_contig(chunk.id);
+    let memoize_reference = loci.iter().any(|l| l.candidate.raw == 0);
     while let Some(result) = bam.read(&mut record) {
         result?;
         let pos = record.pos();
@@ -1209,7 +1261,13 @@ fn gather_with<S>(
             {
                 continue;
             }
-            let read = view.get_or_insert_with(|| ReadView::new(&record, long_reads));
+            let read = view.get_or_insert_with(|| {
+                let mut read = ReadView::new(&record, long_reads);
+                if memoize_reference {
+                    read.reference_scores = Some(RefCell::new(HashMap::new()));
+                }
+                read
+            });
             let mut undecided = 0;
             let verdict = classify(read, locus, &mut undecided);
             locus.undecided += undecided;
@@ -1659,6 +1717,30 @@ mod tests {
     use rust_htslib::bam::record::{Cigar, CigarString};
 
     const REFERENCE: &[u8] = b"ACGTTGCATGCCAGTACGGATCCTTTTTGACCGTAGGCTAACGTGCATCGATTGCA";
+
+    #[test]
+    fn shared_reference_scores_preserve_truncation_direction_and_junk_costs() {
+        let mut cached = read(0, vec![Cigar::Match(REFERENCE.len() as u32)], REFERENCE);
+        let direct = read(0, vec![Cigar::Match(REFERENCE.len() as u32)], REFERENCE);
+        cached.reference_scores = Some(RefCell::new(HashMap::new()));
+        let expected = b"AGGTACGAACGT";
+        let caps: Vec<_> = (0..expected.len()).map(|i| [10 + i as u8; 4]).collect();
+        for forward in [false, true] {
+            for ref_anchor in [100, 101] {
+                // Extend, truncate and extend again at the same anchor. The
+                // allele-specific adapter break may move within that prefix.
+                for n in [3, 9, 5, 12, 1] {
+                    for pre in [0, n / 2, n] {
+                        let anchor = (forward, ref_anchor, 20);
+                        assert_eq!(
+                            cached.reference_cost(anchor, &expected[..n], &caps[..n], pre),
+                            direct.reference_cost(anchor, &expected[..n], &caps[..n], pre),
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn compact_null_counts_deduplicate_agreement_and_exclude_discordance() {

@@ -502,6 +502,53 @@ fn run_workers(
     })
 }
 
+// Indel calibration depends on CIGAR evidence, independently of the SNV fit.
+// Alignment indels are needed even without indel calling: they identify
+// stretches where reads may be misaligned.
+fn train_indel_errors(
+    bam_path: &Path,
+    chunks: &[Chunk<'_>],
+    targets: Option<&Intervals>,
+    primers: &Intervals,
+    cfg: &CallerConfig,
+    call_cap: &DepthCap,
+) -> Result<IndelModel> {
+    let mut indel_model = indel_model::train(bam_path, chunks, targets, primers, cfg, call_cap)?;
+    if cfg.call_indels && cfg.reads == ReadKind::Long && cfg.experimental_indel_calibration {
+        let positions = indel_null::positions(chunks, targets);
+        let mut bam = bam::IndexedReader::from_path(bam_path)?;
+        let mut observations = Vec::new();
+        for &chunk in chunks {
+            let ctx = ChunkContext {
+                chunk,
+                targets,
+                primers,
+                cfg,
+                ntests: indel_model.tested_bases * 3,
+                indel_tests: indel_model.tested_bases * INDEL_TESTS_PER_SITE,
+                indel_model: &indel_model,
+                depth_cap: call_cap,
+            };
+            observations.extend(indel_caller::null_observations(&mut bam, &ctx, &positions)?);
+        }
+        observations.sort_by_key(|r| {
+            (
+                r.tid,
+                r.pos,
+                r.kind,
+                r.cell,
+                r.count,
+                r.offset.to_bits(),
+                r.exposure.to_bits(),
+            )
+        });
+        let mut classified = indel_null::fit(&observations, positions.len());
+        classified.summary.sampled_coordinates = positions.iter().copied().collect();
+        indel_model.set_classified(classified);
+    }
+    Ok(indel_model)
+}
+
 /// Call SNVs and optional short indels and write VCFv4.5 or BCF. `targets_path`
 /// and `primers_path` are BED3 files with zero-based half-open coordinates;
 /// in a primer interval, the bases of reads that start or end there are not
@@ -539,7 +586,7 @@ pub fn call_to_vcf_with_progress(
         callable_reference_bases: callable,
         ..Default::default()
     };
-    let mut bam = bam::IndexedReader::from_path(bam_path)
+    let bam = bam::IndexedReader::from_path(bam_path)
         .with_context(|| format!("opening indexed BAM {}", bam_path.display()))?;
     let header = checked_bam_header(&bam, &reference)?;
     for control in &cfg.controls {
@@ -564,38 +611,68 @@ pub fn call_to_vcf_with_progress(
     if let Some(report) = progress {
         report(ProgressEvent::stage(Stage::CalibratingBaseQualities));
     }
-    let (snv_model, calibration, context) =
-        error_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg, &train_cap)?;
+    let concurrent = cfg.call_indels
+        && cfg.reads == ReadKind::Long
+        && cfg.experimental_indel_calibration
+        && cfg.threads > 1;
+    let (snv_model, calibration, context, indel_model) = if concurrent {
+        // Independent stages share the user's thread budget; exact-allele
+        // calibration does not need to wait for the SNV model.
+        std::thread::scope(|scope| -> Result<_> {
+            let mut indel_cfg = cfg.clone();
+            indel_cfg.threads = 1;
+            let (indel_chunks, indel_targets, indel_primers, indel_cap) =
+                (&chunks[..], targets.as_ref(), &primers, &call_cap);
+            let indels = scope.spawn(move || {
+                train_indel_errors(
+                    bam_path,
+                    indel_chunks,
+                    indel_targets,
+                    indel_primers,
+                    &indel_cfg,
+                    indel_cap,
+                )
+            });
+            let mut snv_cfg = cfg.clone();
+            snv_cfg.threads -= 1;
+            let (model, calibration, context) = error_model::train(
+                bam_path,
+                &chunks,
+                targets.as_ref(),
+                &primers,
+                &snv_cfg,
+                &train_cap,
+            )?;
+            if let Some(report) = progress {
+                report(ProgressEvent::stage(Stage::LearningIndelErrors));
+            }
+            let indels = indels.join().expect("indel calibration worker")?;
+            Ok((model, calibration, context, indels))
+        })?
+    } else {
+        let (model, calibration, context) = error_model::train(
+            bam_path,
+            &chunks,
+            targets.as_ref(),
+            &primers,
+            cfg,
+            &train_cap,
+        )?;
+        if let Some(report) = progress {
+            report(ProgressEvent::stage(Stage::LearningIndelErrors));
+        }
+        let indels = train_indel_errors(
+            bam_path,
+            &chunks,
+            targets.as_ref(),
+            &primers,
+            cfg,
+            &call_cap,
+        )?;
+        (model, calibration, context, indels)
+    };
     summary.snv_calibration = Some(calibration);
     summary.snv_context_model = Some(context);
-    // The indels the alignments show are needed even when none is called: they
-    // say where reads may be misaligned.
-    if let Some(report) = progress {
-        report(ProgressEvent::stage(Stage::LearningIndelErrors));
-    }
-    let mut indel_model =
-        indel_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg, &call_cap)?;
-    if cfg.call_indels && cfg.reads == ReadKind::Long && cfg.experimental_indel_calibration {
-        let positions = indel_null::positions(&chunks, targets.as_ref());
-        let mut observations = Vec::new();
-        for &chunk in &chunks {
-            let ctx = ChunkContext {
-                chunk,
-                targets: targets.as_ref(),
-                primers: &primers,
-                cfg,
-                ntests: indel_model.tested_bases * 3,
-                indel_tests: indel_model.tested_bases * INDEL_TESTS_PER_SITE,
-                indel_model: &indel_model,
-                depth_cap: &call_cap,
-            };
-            observations.extend(indel_caller::null_observations(&mut bam, &ctx, &positions)?);
-        }
-        observations.sort_by_key(|r| (r.tid, r.pos, r.kind, r.cell, r.count, r.offset.to_bits(), r.exposure.to_bits()));
-        let mut classified = indel_null::fit(&observations, positions.len());
-        classified.summary.sampled_coordinates = positions.iter().copied().collect();
-        indel_model.set_classified(classified);
-    }
     // Only the bases deep enough to be called are tested, so only they are corrected for: a panel
     // that covers a tenth of the genome has a tenth of the tests.
     summary.tested_reference_bases = indel_model.tested_bases.clamp(1, callable);
