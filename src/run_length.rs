@@ -88,6 +88,8 @@ pub(crate) struct RunEvidence {
     /// Whether the reference kernel at this run length emits the reference length more often than
     /// the candidate's length change; when not, the pore's own modal error matches the allele.
     pub(crate) identifiable: bool,
+    /// The reference length of the run.
+    pub(crate) run_len: usize,
 }
 
 impl RunEvidence {
@@ -95,6 +97,13 @@ impl RunEvidence {
     /// this length as their own length more often than as the candidate's, and the run-length
     /// estimate must beat the null tail (`minor_af`) or put a clear majority (at least `MAJOR_AF`
     /// and twice the runner-up length) at the candidate's length.
+    /// Runs longer than `MINOR_MAX_RUN` (up to the kernels' `MAX_RUN`): reads show a true indel
+    /// at a fraction of its share there, so a platform can let the run-length estimate decide at a
+    /// lower share and likelihood ratio than [`RunEvidence::carries`] (`PlatformTuning::long_run_*`).
+    pub(crate) fn carries_long_run(&self, min_af: f64, min_lr: f64) -> bool {
+        self.run_len > MINOR_MAX_RUN && self.identifiable && self.lr >= min_lr && self.af >= min_af
+    }
+
     pub(crate) fn carries(&self) -> bool {
         self.identifiable
             && self.lr >= MIN_LR
@@ -564,6 +573,7 @@ impl RunLengthModel {
                 MAJOR_AF
             },
             identifiable: k[run.len][MAX_SLIP] > k[run.len][(MAX_SLIP as i32 + change) as usize],
+            run_len: run.len,
         }
     }
 }

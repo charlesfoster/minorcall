@@ -3,7 +3,9 @@
 //! The error models are learned from the sample; the decisions below are constants. Most
 //! long-read constants are shared by Nanopore R9, R10 and PacBio. On R10 chemistry (named by
 //! `--platform ont-r10` or the basecall model in the header) a one- or two-base indel outside
-//! homopolymers needs 30% of the molecules to pass without a control, not 40%. The high-depth SNV dispersion
+//! homopolymers needs 30% of the molecules to pass without a control, not 40%, and one in a run of
+//! seven to twelve bases is judged by the run-length estimate (at least 40% of the molecules at
+//! its length, likelihood ratio at least 10) instead of the read counts, which see only part of it. The high-depth SNV dispersion
 //! censor is 8x the expected count for Nanopore reads (named by `--platform` or the header, or
 //! unnamed long reads with a Nanopore-like indel rate) and 2x elsewhere: Nanopore error hotspots
 //! reach several times the expected count, while on accurate reads a wider censor lets real
@@ -32,6 +34,11 @@ pub struct PlatformTuning {
     /// The same for a one- or two-base indel with no homopolymer of three or more bases within
     /// two bases.
     pub small_indel_free_af_non_hp: f64,
+    /// Long reads: a one- or two-base indel in a homopolymer run of more than six bases passes the
+    /// error test and the small-indel floor when the run-length estimate puts at least this share
+    /// of the molecules at its length with at least this likelihood ratio (infinite: never).
+    pub long_run_min_af: f64,
+    pub long_run_min_lr: f64,
     /// Long reads: the clean-context gate for a small indel: lowest allele fraction, lowest
     /// `IEQ`, and highest share of other molecules (`OD/DP`).
     pub clean_min_af: f64,
@@ -66,6 +73,8 @@ impl PlatformTuning {
         }
         if reads == ReadKind::Long && chemistry == Chemistry::R10 {
             tuning.small_indel_free_af_non_hp = 0.3;
+            tuning.long_run_min_af = 0.4;
+            tuning.long_run_min_lr = 10.0;
         }
         tuning
     }
@@ -79,6 +88,8 @@ impl PlatformTuning {
             messy_other_share: 0.65,
             small_indel_free_af: 0.4,
             small_indel_free_af_non_hp: 0.4,
+            long_run_min_af: f64::INFINITY,
+            long_run_min_lr: f64::INFINITY,
             clean_min_af: 0.05,
             clean_min_ieq: 30.0,
             clean_max_od_frac: 0.15,

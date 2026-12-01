@@ -181,6 +181,14 @@ pub(crate) fn finish_indels(
     // One- and two-base indels recur at the same sites on long reads, at up to about 20%: below
     // `small_indel_free_af` only a control, linkage to a haplotype, a homopolymer run-length
     // estimate above RLMIN (crate::run_length), or a clean non-homopolymer signal passes.
+    // Long reads in long runs: reads show a true indel at a fraction of its share, so where the
+    // platform allows it the run-length estimate decides instead of the counts' error test.
+    let long_run = |c: &IndelCandidate| {
+        long_reads
+            && c.run.is_some_and(|r| {
+                r.carries_long_run(cfg.tuning.long_run_min_af, cfg.tuning.long_run_min_lr)
+            })
+    };
     let held = |c: &IndelCandidate| {
         let free_af = if c.run.is_none() && !in_homopolymer_context(c, chunk.seq) {
             cfg.tuning.small_indel_free_af_non_hp
@@ -191,9 +199,13 @@ pub(crate) fn finish_indels(
             && (c.event.bases().len() <= 2 || c.run.is_some())
             && (c.count as f64) < free_af * c.depth as f64
             && !c.run.is_some_and(|r| r.carries())
+            && !long_run(c)
             && !is_clean_non_hp_small_indel(c, chunk.seq, &cfg.tuning)
     };
     for (c, _, _) in candidates.iter_mut() {
+        if long_run(c) {
+            c.filters.retain(|f| !matches!(*f, "ERROR_TEST" | "STAT_UNRESOLVED"));
+        }
         if long_reads && c.shifted {
             c.filters.push("SHIFTED_ALLELE");
         }
@@ -456,6 +468,7 @@ mod tests {
             dominant: (0.92, 0),
             minor_af: 0.15,
             identifiable: true,
+            run_len: 3,
         });
         assert!(!is_clean_non_hp_small_indel(&has_rl, iso, &tuning));
     }
