@@ -41,10 +41,32 @@ const MASK_DELETED: f64 = 0.25;
 /// Shortest PASS deletion kept despite the mask, when no other indel allele is within the window.
 const MASK_KEEP_DEL: usize = 3;
 /// A long-read haplotype set apart from another by fewer than this many independent events (differing sites within `EVENT_GAP` bp
-/// count as one: a misalignment or read end writes several mismatches at once) must reach `near_copy_floor` of the molecules; below
+/// of each other count as one, up to `EVENT_SPAN` bp: a misalignment or read end writes several mismatches at once) must reach `near_copy_floor` of the molecules; below
 /// the systematic error of the platform it cannot be told from an error recurring at those sites
 /// (`PlatformTuning::near_copy_events`, `near_copy_floor`).
 const EVENT_GAP: i64 = 10;
+/// An event that has grown past this span from its first differing site ends; the next site starts another. A
+/// misalignment smears mismatches over tens of bases, not over hundreds.
+const EVENT_SPAN: i64 = 50;
+
+/// Counts independent events over differing sites given in increasing position: single-linkage runs (gaps of at most
+/// `EVENT_GAP` bp), each at most `EVENT_SPAN` bp long.
+#[derive(Default)]
+struct EventCounter {
+    n: usize,
+    start: i64,
+    last: Option<i64>,
+}
+
+impl EventCounter {
+    fn add(&mut self, p: i64) {
+        if self.last.is_none_or(|l| p - l > EVENT_GAP || p - self.start > EVENT_SPAN) {
+            self.n += 1;
+            self.start = p;
+        }
+        self.last = Some(p);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FastaMode {
@@ -497,7 +519,7 @@ fn hamming(a: &[u8], b: &[u8]) -> usize {
 }
 
 /// Smallest pairwise difference among the haplotypes (0 if two are identical).
-/// Independent events by which two haplotypes differ: runs of differing sites within `EVENT_GAP` bp count once.
+/// Independent events by which two haplotypes differ, as counted by [`EventCounter`].
 fn events(a: &[u8], b: &[u8], pos: &[i64]) -> usize {
     let differing = || {
         a.iter()
@@ -509,15 +531,11 @@ fn events(a: &[u8], b: &[u8], pos: &[i64]) -> usize {
     if pos.len() != a.len() {
         return differing().count();
     }
-    let mut last: Option<i64> = None;
-    let mut n = 0;
+    let mut event = EventCounter::default();
     for s in differing() {
-        if last.is_none_or(|l| pos[s] - l > EVENT_GAP) {
-            n += 1;
-        }
-        last = Some(pos[s]);
+        event.add(pos[s]);
     }
-    n
+    event.n
 }
 
 /// Independent events by which `a` and `b` differ on sites not marked `no_new`.
@@ -525,19 +543,14 @@ fn events_clean(a: &[u8], b: &[u8], pos: &[i64], no_new: &[bool]) -> usize {
     if no_new.len() != a.len() {
         return events(a, b, pos);
     }
-    let mut last: Option<i64> = None;
-    let mut n = 0;
+    let mut event = EventCounter::default();
     for (s, (&x, &y)) in a.iter().zip(b).enumerate() {
         if x == y || no_new[s] {
             continue;
         }
-        let p = pos.get(s).copied().unwrap_or(s as i64 * (EVENT_GAP + 1));
-        if last.is_none_or(|l| p - l > EVENT_GAP) {
-            n += 1;
-        }
-        last = Some(p);
+        event.add(pos.get(s).copied().unwrap_or(s as i64 * (EVENT_GAP + 1)));
     }
-    n
+    event.n
 }
 
 /// Whether `a` and `b` differ, and every event by which they do (differing sites within
@@ -1013,21 +1026,16 @@ const ULTRA_RARE_MIN_MOLECULES: usize = 10;
 const ULTRA_RARE_FLOOR: f64 = 0.0002;
 
 fn count_private_events(hap: &[u8], others: &[&[u8]], data: &Patterns) -> usize {
-    let mut private_events = 0usize;
-    let mut last_priv: Option<i64> = None;
+    let mut event = EventCounter::default();
     for (s, &bit) in hap.iter().enumerate() {
         if data.no_new.get(s).copied().unwrap_or(false) {
             continue;
         }
         if others.iter().all(|h| h[s] != bit) {
-            let p = data.pos.get(s).copied().unwrap_or(s as i64 * (EVENT_GAP + 1));
-            if last_priv.is_none_or(|l| p - l > EVENT_GAP) {
-                private_events += 1;
-            }
-            last_priv = Some(p);
+            event.add(data.pos.get(s).copied().unwrap_or(s as i64 * (EVENT_GAP + 1)));
         }
     }
-    private_events
+    event.n
 }
 
 fn is_distinct_multi_private(hap: &[u8], others: &[&[u8]], data: &Patterns) -> bool {
@@ -1963,18 +1971,14 @@ fn told_from(hap: &ChainHap, all: &[ChainHap]) -> usize {
 /// Independent events (as `events`) by which two chain haplotypes differ where both were followed;
 /// `pos` holds the reference position of each chain site.
 fn track_events(a: &ChainHap, b: &ChainHap, pos: &[i64]) -> usize {
-    let mut last: Option<i64> = None;
-    let mut n = 0;
+    let mut event = EventCounter::default();
     let (from, end) = (a.from.max(b.from), a.end().min(b.end()));
     for (ci, &p) in pos.iter().enumerate().take(end).skip(from) {
         if a.bit(ci) != b.bit(ci) {
-            if last.is_none_or(|l| p - l > EVENT_GAP) {
-                n += 1;
-            }
-            last = Some(p);
+            event.add(p);
         }
     }
-    n
+    event.n
 }
 
 /// Which of the chain's haplotypes a window can carry forward: each must be `distinct` from every
@@ -3230,14 +3234,21 @@ fn build_consensus_sequence(
         let del_supported = depth >= min_depth && (c.del as f64 / depth as f64) >= min_frac;
 
         if let Some(&model_base) = called_snv.get(&pos) {
+            let mut base = model_base;
             if depth >= min_depth {
                 let (best_b, best_cnt) = c.best_base();
                 let base_supported = (best_cnt as f64 / depth as f64) >= min_frac;
                 if del_supported || (base_supported && best_b != model_base) {
                     conflicts += 1;
                 }
+                // The haplotype's state at a called site can be inferred (an allele its reads show was
+                // not called, so the state came from a relative); reads that agree on another base win.
+                if base_supported && best_b != model_base {
+                    base = best_b;
+                    uncalled_diffs += 1;
+                }
             }
-            seq.push(model_base);
+            seq.push(base);
             continue;
         }
 
@@ -4701,6 +4712,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dense_differences_count_as_several_events_and_a_smear_as_one() {
+        let count = |positions: &[i64]| {
+            let mut event = EventCounter::default();
+            positions.iter().for_each(|&p| event.add(p));
+            event.n
+        };
+        // Mismatches smeared over 40 bp by one misalignment: one event.
+        assert_eq!(count(&[100, 104, 109, 115, 122, 131, 140]), 1);
+        // 72 differences 3 bp apart over 213 bp (a distinct plasmid insert): several events.
+        let dense: Vec<i64> = (0..72).map(|i| 2556 + 3 * i).collect();
+        assert!(count(&dense) >= 3, "{}", count(&dense));
+        // Sites more than EVENT_GAP apart are separate events.
+        assert_eq!(count(&[10, 30, 50]), 3);
+    }
+
+    #[test]
     fn ordinary_private_haplotypes_do_not_inherit_ultra_rare_molecule_floor() {
         let mut cfg = cfg();
         cfg.reads.long_reads = true;
@@ -5619,7 +5646,7 @@ mod tests {
             del: 0,
             depth: 10,
         };
-        // Called SNV at pos0=20 is A (bit=0), but reads show G 9/10 -> conflict=1, model base kept.
+        // Called SNV at pos0=20 is A (bit=0), but reads show G 9/10 -> conflict=1, the reads' G is written.
         pileup.counts[20] = PosCounts {
             bases: [1, 0, 9, 0],
             del: 0,
@@ -5682,13 +5709,13 @@ mod tests {
         assert_eq!(cons.ext_end, 25);
         assert_eq!(cons.median_depth, 10);
         assert_eq!(cons.n_ambig, 1);
-        assert_eq!(cons.uncalled_diffs, 3);
+        assert_eq!(cons.uncalled_diffs, 4);
         assert_eq!(cons.conflicts, 1);
         // Expected bases over 5..25 (20 ref positions, -1 del at 18, +2 ins at 22 = 21 bases):
-        // 5:A, 6:T, 7..9:AAA, 10:C, 11..14:AAAA, 15:N, 16..17:AA, (18 deleted), 19..21:AAA, (ins TT), 22..24:AAA
+        // 5:A, 6:T, 7..9:AAA, 10:C, 11..14:AAAA, 15:N, 16..17:AA, (18 deleted), 19:A, 20:G, 21:A, (ins TT), 22..24:AAA
         assert_eq!(
             std::str::from_utf8(&cons.seq).unwrap(),
-            "ATAAACAAAANAAAAATTAAA"
+            "ATAAACAAAANAAAGATTAAA"
         );
     }
 
