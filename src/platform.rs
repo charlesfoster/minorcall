@@ -1,8 +1,11 @@
 //! Platform-dependent settings in one place.
 //!
-//! Most long-read safeguards are shared by Nanopore R9, R10 and HiFi. Identified
-//! Nanopore data use the original high-depth SNV dispersion censor; other platforms
-//! retain the existing censor. [`PlatformTuning::new`] records these choices explicitly.
+//! The error models are learned from the sample; the decisions below are constants. Most
+//! long-read constants are shared by Nanopore R9, R10 and PacBio. The high-depth SNV dispersion
+//! censor is 8x the expected count for Nanopore reads (named by `--platform` or the header, or
+//! unnamed long reads with a Nanopore-like indel rate) and 2x elsewhere: Nanopore error hotspots
+//! reach several times the expected count, while on accurate reads a wider censor lets real
+//! low-frequency alleles inflate the fitted dispersion.
 
 use crate::config::ReadKind;
 use crate::preflight::{Chemistry, Platform};
@@ -44,7 +47,7 @@ pub struct PlatformTuning {
 impl PlatformTuning {
     /// The settings for reads of this kind, platform and chemistry.
     pub fn new(reads: ReadKind, platform: Platform, chemistry: Chemistry) -> Self {
-        // R9 and R10 retain the same policy; chemistry alone is not a fitted error model.
+        // R9 and R10 share every constant.
         let _ = chemistry;
         let mut tuning = match reads {
             ReadKind::Short => Self {
@@ -92,7 +95,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snv_censor_rollback_is_limited_to_identified_nanopore() {
+    fn snv_censor_is_wide_only_for_nanopore() {
         for (reads, platform, chemistry, expected) in [
             (ReadKind::Long, Platform::Nanopore, Chemistry::R9, 8.0),
             (ReadKind::Long, Platform::Nanopore, Chemistry::R10, 8.0),
