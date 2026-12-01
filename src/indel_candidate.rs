@@ -41,9 +41,6 @@ pub(crate) struct IndelCandidate {
     pub(crate) strand_p: f64,
     /// Phred of the sample's error rate for this class of event.
     pub(crate) error_q: f64,
-    /// Physical background coordinates behind this classifier-null variance;
-    /// None means the original CIGAR null was retained.
-    pub(crate) null_sites: Option<usize>,
     pub(crate) mean_mapping_q: f64,
     /// Supporting molecules whose alignment does not show the allele.
     pub(crate) realigned: usize,
@@ -101,10 +98,6 @@ impl IndelCandidate {
         let info = match &self.link {
             Some(link) => format!("{info};LINK={link}"),
             None => info,
-        };
-        let info = match self.null_sites {
-            Some(n) => format!("{info};INULL=CLASSIFIED_CF;INULL_NSITES={n}"),
-            None => format!("{info};INULL=CIGAR_CF"),
         };
         let info = match &self.run {
             Some(r) => format!(
@@ -193,13 +186,7 @@ pub(crate) fn finish_indels(
             && (c.event.bases().len() <= 2 || c.run.is_some())
             && (c.count as f64) < cfg.tuning.small_indel_free_af * c.depth as f64
             && !c.run.is_some_and(|r| r.carries())
-            && !clean_with_calibrated_null(
-                c,
-                chunk.seq,
-                &cfg.tuning,
-                ctx.indel_model
-                    .matched_null_supported(chunk.tid, &c.event, chunk.seq),
-            )
+            && !is_clean_non_hp_small_indel(c, chunk.seq, &cfg.tuning)
     };
     for (c, _, _) in candidates.iter_mut() {
         if long_reads && c.shifted {
@@ -295,26 +282,6 @@ pub(crate) fn finish_indels(
 const CLEAN_SMALL_INDEL_HP_FLANK: usize = 2;
 const CLEAN_SMALL_INDEL_HP_MIN_RUN: usize = 3;
 
-/// A supported exact-allele null replaces the old absolute gap-class IEQ
-/// cutoff. The AF floor allows read-sampling uncertainty, not a biological LoD
-/// claim. All existing context/other-allele guards and statistical tests remain.
-fn clean_with_calibrated_null(
-    c: &IndelCandidate,
-    seq: &[u8],
-    tuning: &PlatformTuning,
-    supported: bool,
-) -> bool {
-    if !supported || !c.filters.is_empty() {
-        return is_clean_non_hp_small_indel(c, seq, tuning);
-    }
-    let mut calibrated = tuning.clone();
-    calibrated.clean_min_ieq = 0.0;
-    if crate::stats::wilson(c.count, c.depth).1 >= calibrated.clean_min_af {
-        calibrated.clean_min_af = 0.0;
-    }
-    is_clean_non_hp_small_indel(c, seq, &calibrated)
-}
-
 /// Whether any base within `flank` of `[start, start + span)` belongs to a homopolymer run of at
 /// least `min_run` identical bases in `seq`.
 fn near_homopolymer(
@@ -407,7 +374,6 @@ mod tests {
             method: "EXACT",
             strand_p: 1.0,
             error_q: ieq,
-            null_sites: None,
             mean_mapping_q: 60.0,
             realigned: 0,
             undecided: 0,
@@ -482,34 +448,5 @@ mod tests {
             identifiable: true,
         });
         assert!(!is_clean_non_hp_small_indel(&has_rl, iso, &tuning));
-    }
-
-    #[test]
-    fn calibrated_clean_gate_keeps_support_error_context_and_sampling_limits() {
-        let seq = b"ACGTACGTACGATGATCGATCGACGTACGT";
-        let tuning = PlatformTuning::new(
-            ReadKind::Long,
-            crate::preflight::Platform::Nanopore,
-            crate::preflight::Chemistry::Unspecified,
-        );
-        let mut c = dummy_candidate(16, b"GA", b"", 26.0, 4, 4);
-        c.depth = 1000;
-        c.count = 44;
-        c.other_depth = 40;
-        c.ref_depth = 916;
-        assert!(clean_with_calibrated_null(&c, seq, &tuning, true));
-        assert!(!clean_with_calibrated_null(&c, seq, &tuning, false));
-        c.filters.push("ERROR_TEST");
-        assert!(!clean_with_calibrated_null(&c, seq, &tuning, true));
-        c.filters.clear();
-        c.count = 10;
-        assert!(!clean_with_calibrated_null(&c, seq, &tuning, true));
-        c.count = 44;
-        c.other_depth = 160;
-        assert!(!clean_with_calibrated_null(&c, seq, &tuning, true));
-        c.other_depth = 40;
-        c.event.start = 12;
-        let near = b"ACGTACGTTTTACGATCGATCGACGTACGT";
-        assert!(!clean_with_calibrated_null(&c, near, &tuning, true));
     }
 }

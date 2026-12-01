@@ -41,7 +41,7 @@ pub(crate) const CELLS: usize = MULTI + 6;
 /// Classes whose site-to-site variation is fitted separately: one base of runs
 /// of 1, 2, 3 and 4 or more bases, new-base insertions, several bases of a
 /// run of 4 or more bases, and other longer events.
-pub(crate) const DISPERSION_CLASSES: usize = 7;
+const DISPERSION_CLASSES: usize = 7;
 /// Error tests one reference position can give rise to: a class of event is
 /// tested against the rate of any event of that class at the site, and a site
 /// has ten classes of insertion and nine of deletion.
@@ -165,7 +165,7 @@ pub(crate) fn classify(event: &Event, reference: &[u8]) -> (usize, usize) {
     (kind, MULTI + length_bin(len) * 2 + usize::from(tandem))
 }
 
-pub(crate) fn dispersion_class(cell: usize) -> usize {
+fn dispersion_class(cell: usize) -> usize {
     match cell {
         c if c < SLIP_CELLS => match c % RUN_BINS {
             0 => 0,
@@ -263,7 +263,6 @@ impl Counts {
 type Table<T> = [[T; CELLS]; 2];
 
 /// An indel allele to test.
-#[derive(Clone)]
 pub(crate) struct Candidate {
     /// Left-aligned.
     pub(crate) event: Event,
@@ -321,9 +320,6 @@ pub struct IndelModelSummary {
     pub excluded_variant_sites: u64,
     pub insertion: KindSummary,
     pub deletion: KindSummary,
-    /// Exact-allele classifier null; absent for short reads or no usable background.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub classified: Option<crate::indel_null::Summary>,
 }
 
 pub(crate) struct IndelModel {
@@ -335,9 +331,6 @@ pub(crate) struct IndelModel {
     /// Cautious upper rate per fold, fitted on the other folds.
     upper: Vec<Table<f64>>,
     phi: [[f64; DISPERSION_CLASSES]; 2],
-    classified: Option<crate::indel_null::Model>,
-    /// CIGAR variant-site exclusion retained for the matched classifier fit.
-    variant_sites: Vec<Vec<usize>>,
     /// Common substitutions of each contig, sorted: position, base index, and
     /// the Phred of the base's share of the reads there.
     common: Vec<Vec<(u32, u8, u8)>>,
@@ -454,97 +447,12 @@ impl IndelModel {
 
     /// Probability that a molecule without the allele shows an event of its class at its site.
     pub(crate) fn rate(&self, tid: u32, candidate: &Candidate) -> f64 {
-        let fold = fold_of(tid, candidate.event.start as u64, self.block_bp);
-        if candidate.event.bases().len() <= 2 {
-            if let Some(rate) = self
-                .classified
-                .as_ref()
-                .and_then(|m| m.rate(fold, candidate.kind, candidate.cell))
-            {
-                return rate;
-            }
-        }
-        self.upper[fold][candidate.kind][candidate.cell]
-    }
-
-    pub(crate) fn null_observation(
-        &self,
-        tid: u32,
-        c: &Candidate,
-    ) -> crate::indel_null::Observation {
-        crate::indel_null::Observation {
-            tid,
-            pos: c.event.start,
-            fold: fold_of(tid, c.event.start as u64, self.block_bp),
-            kind: c.kind,
-            cell: c.cell,
-            count: 0,
-            offset: 0.0,
-            exposure: 0.0,
-            excluded: self.variant_sites[tid as usize]
-                .binary_search(&c.event.start)
-                .is_ok(),
-        }
-    }
-
-    pub(crate) fn null_candidate(event: Event, reference: &[u8]) -> Candidate {
-        let (kind, cell) = classify(&event, reference);
-        Candidate {
-            span_end: event.span_end(reference),
-            event,
-            raw: 0,
-            spanning: 0,
-            raw_spanning: 0,
-            shifted: false,
-            run: None,
-            kind,
-            cell,
-        }
-    }
-
-    pub(crate) fn set_classified(&mut self, model: crate::indel_null::Model) {
-        self.summary.classified = Some(model.summary.clone());
-        self.classified = Some(model);
-    }
-
-    pub(crate) fn classified_sites(&self, tid: u32, candidate: &Candidate) -> Option<usize> {
-        if candidate.event.bases().len() > 2 {
-            return None;
-        }
-        let fold = fold_of(tid, candidate.event.start as u64, self.block_bp);
-        self.classified
-            .as_ref()
-            .and_then(|m| m.sites(fold, candidate.kind, candidate.cell))
-    }
-
-    pub(crate) fn matched_null_supported(&self, tid: u32, event: &Event, reference: &[u8]) -> bool {
-        let lo = event.start.saturating_sub(2) as u32;
-        let hi = event
-            .span_end(reference)
-            .max(event.start + 1)
-            .saturating_add(2) as u32;
-        if !self.common_between(tid, lo, hi).is_empty() {
-            return false;
-        }
-        let (kind, cell) = classify(event, reference);
-        let fold = fold_of(tid, event.start as u64, self.block_bp);
-        self.classified
-            .as_ref()
-            .is_some_and(|m| m.supported(fold, kind, cell))
+        self.upper[fold_of(tid, candidate.event.start as u64, self.block_bp)][candidate.kind]
+            [candidate.cell]
     }
 
     /// Gamma variance of that rate from site to site.
-    pub(crate) fn phi(&self, tid: u32, candidate: &Candidate) -> f64 {
-        if candidate.event.bases().len() <= 2 {
-            let fold = fold_of(tid, candidate.event.start as u64, self.block_bp);
-            if let Some(phi) = self
-                .classified
-                .as_ref()
-                .and_then(|m| m.phi(fold, candidate.kind, candidate.cell))
-            {
-                return phi;
-            }
-        }
+    pub(crate) fn phi(&self, candidate: &Candidate) -> f64 {
         self.phi[candidate.kind][dispersion_class(candidate.cell)]
     }
 }
@@ -1014,7 +922,6 @@ pub(crate) fn train(
     let mut summary = IndelModelSummary::default();
     let mut tested_bases = 0u64;
     let mut small_candidates = 0u64;
-    let mut variant_sites = vec![Vec::new(); contigs];
     for (chunk, scan) in chunks.iter().zip(scans) {
         let tid = chunk.tid as usize;
         sequences[tid] = chunk.seq;
@@ -1171,7 +1078,6 @@ pub(crate) fn train(
                 && f64::from(largest) >= VARIANT_MIN_FRACTION * f64::from(n)
             {
                 summary.excluded_variant_sites += 1;
-                variant_sites[tid].push(p);
                 continue;
             }
             summary.training_sites += 1;
@@ -1278,8 +1184,6 @@ pub(crate) fn train(
         max_short_span,
         upper: fitted.into_iter().map(|(_, upper)| upper).collect(),
         phi,
-        classified: None,
-        variant_sites,
         common,
         beside,
         summary,

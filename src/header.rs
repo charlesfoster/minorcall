@@ -95,8 +95,6 @@ const INFOS: &[(&str, &str, &str, &str)] = &[
         "Mean alternate alignment-contribution Phred quality",
     ),
     ("IEQ", "A", "Float", "Indels: Phred of the sample's error rate for this class of event (kind, length, and homopolymer or tandem context), fitted on other reference blocks"),
-    ("INULL", "A", "String", "Indel null source: CLASSIFIED_CF for exact-allele molecule decisions or CIGAR_CF for retained alignment-gap calibration; fitted on other reference blocks"),
-    ("INULL_NSITES", "A", "Integer", "CLASSIFIED_CF: distinct training reference coordinates for its variance stratum after withholding this fold; below 100 the variance is borrowed"),
     ("REALN", "A", "Integer", "Indels: alternate molecules whose alignment does not show the allele but whose bases fit it and not the reference"),
     ("UNDECIDED", "1", "Integer", "Indels: molecules at the site left out of DP because they fit the allele and its absence about equally or their mates disagree"),
     ("LINK", "1", "String", "Linkage rescue: nearby SNV position, indel reads with its alternate allele / indel reads, other reads with it / other reads, corrected p"),
@@ -212,11 +210,6 @@ pub(crate) fn write_header(
             ntests / 3 * crate::indel_model::FAMILIES_PER_SITE
         )?;
         writeln!(out, "##minorcall_indel_evidence=read_haplotype_comparison")?;
-        writeln!(
-            out,
-            "##minorcall_experimental_indel_calibration={}",
-            cfg.experimental_indel_calibration
-        )?;
         writeln!(out, "##minorcall_max_indel_len={}", cfg.max_indel_len)?;
     }
     writeln!(out, "##minorcall_min_mapq={}", cfg.min_mapq)?;
@@ -292,7 +285,7 @@ pub(crate) fn write_header(
     }
     if long_indels {
         writeln!(out, "##FILTER=<ID=MESSY_LOCUS,Description=\"Long reads: at least {:.0}% of covering molecules fit neither the reference nor this allele (OD/DP) and more than twice as many molecules carry other haplotypes as carry this allele\">", cfg.tuning.messy_other_share * 100.0)?;
-        writeln!(out, "##FILTER=<ID=SMALL_INDEL_NEEDS_CONTROL,Description=\"Long reads: an indel of one or two bases below 40% recurs at the same sites; it passes only where a control (--control) is deep enough to clear it (CTRL=absent), where its reads are those of one haplotype (HLINK), in a homopolymer run where RLAF puts at least {} of the molecules at its length or more than RLMIN (with RLLR at least {}), or outside homopolymers with IEQ at least {}, AF at least {:.0}%, OD/DP at most {}, and no >=3-base homopolymer within 2 bases; a classifier-matched null with at least 100 training sites and no common substitution in that local context may instead clear the corrected statistical tests and the 95% Wilson upper read-sampling bound against the AF floor, retaining the OD/DP and homopolymer guards\">", crate::run_length::MAJOR_AF, crate::run_length::MIN_LR, cfg.tuning.clean_min_ieq, cfg.tuning.clean_min_af * 100.0, cfg.tuning.clean_max_od_frac)?;
+        writeln!(out, "##FILTER=<ID=SMALL_INDEL_NEEDS_CONTROL,Description=\"Long reads: an indel of one or two bases below 40% recurs at the same sites; it passes only where a control (--control) is deep enough to clear it (CTRL=absent), where its reads are those of one haplotype (HLINK), in a homopolymer run where RLAF puts at least {} of the molecules at its length or more than RLMIN (with RLLR at least {}), or outside homopolymers with IEQ at least {}, AF at least {:.0}%, OD/DP at most {}, and no >=3-base homopolymer within 2 bases\">", crate::run_length::MAJOR_AF, crate::run_length::MIN_LR, cfg.tuning.clean_min_ieq, cfg.tuning.clean_min_af * 100.0, cfg.tuning.clean_max_od_frac)?;
         writeln!(out, "##INFO=<ID=RLAF,Number=1,Type=Float,Description=\"Long reads, an indel of one or two bases of a homopolymer run: estimated share of molecules whose run has the allele's length, from the run length every read spanning the run shows and the sample's own distribution of the lengths reads show at runs of that base and length\">")?;
         writeln!(out, "##INFO=<ID=RLLR,Number=1,Type=Float,Description=\"Long reads: twice the log-likelihood gain of the run-length estimate from allowing molecules with the allele's length\">")?;
         writeln!(out, "##INFO=<ID=RLMIN,Number=1,Type=Float,Description=\"Long reads: the RLAF a minor allele needs to pass without a control: in runs of up to {} bases, {} (2-base runs) or {} (3 to 6-base runs) or {} times the {} quantile of the estimated share of that length change at runs of that length (2, 3, 4 or more) whose molecules mostly have the reference length, whichever is larger; in longer runs {}\">", crate::run_length::MINOR_MAX_RUN, crate::run_length::MINOR_AF, crate::run_length::MINOR_AF_RUN3, crate::run_length::TAIL_FACTOR, crate::run_length::NULL_QUANTILE, crate::run_length::MAJOR_AF)?;
