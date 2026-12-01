@@ -438,7 +438,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
         note(
             style.info(),
             if report.small_indels_held {
-                "Long reads: indels of one or two bases below 40% need --control or haplotype linkage to PASS".to_owned()
+                "Long reads: indels of one or two bases below 40% (30% on R10 outside homopolymers) need --control or haplotype linkage to PASS".to_owned()
             } else {
                 "Long reads".to_owned()
             },
@@ -446,8 +446,9 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
                 "Bases beside the join of a split read are not used, no alignment-quality model is applied,".to_owned(),
                 "and the default --min-baseq is 20. --platform illumina overrides the detection.".to_owned(),
                 "Indels of one or two bases recur at the same sites at 5-20% (homopolymer slippage), too often to".to_owned(),
-                "call from one sample; below 40% they are filtered SMALL_INDEL_NEEDS_CONTROL unless a --control".to_owned(),
-                "is deep enough at the site to have shown the allele at half its fraction (CTRL=absent), or the".to_owned(),
+                "call from one sample; below 40% (30% on R10 outside homopolymers) they are filtered".to_owned(),
+                "SMALL_INDEL_NEEDS_CONTROL unless a --control is deep enough at the site to have shown the".to_owned(),
+                "allele at half its fraction (CTRL=absent), or the".to_owned(),
                 "reads carrying the indel are those of one haplotype, marked by a variant elsewhere on them (HLINK),".to_owned(),
                 "or, in a homopolymer run, the run lengths of all reads there carry it (RLAF).".to_owned(),
             ],

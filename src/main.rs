@@ -539,7 +539,8 @@ struct CallArgs {
     /// negative or pre-treatment sample), aligned to the same reference. Alleles that pass in the
     /// sample and that a control also carries at a comparable fraction are filtered IN_CONTROL.
     /// Repeat for several controls. Never use a related sample: variants it shares with the sample
-    /// would be removed. On long reads, indels of one or two bases below 40% PASS only where a
+    /// would be removed. On long reads, indels of one or two bases below 40% (30% on R10 outside
+    /// homopolymers) PASS only where a
     /// control is deep enough to clear them (CTRL=absent), their reads are those of one
     /// haplotype (HLINK), or in a homopolymer run the run lengths all reads show carry them
     /// (RLAF); otherwise they are filtered SMALL_INDEL_NEEDS_CONTROL.

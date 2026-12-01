@@ -182,9 +182,14 @@ pub(crate) fn finish_indels(
     // `small_indel_free_af` only a control, linkage to a haplotype, a homopolymer run-length
     // estimate above RLMIN (crate::run_length), or a clean non-homopolymer signal passes.
     let held = |c: &IndelCandidate| {
+        let free_af = if c.run.is_none() && !in_homopolymer_context(c, chunk.seq) {
+            cfg.tuning.small_indel_free_af_non_hp
+        } else {
+            cfg.tuning.small_indel_free_af
+        };
         long_reads
             && (c.event.bases().len() <= 2 || c.run.is_some())
-            && (c.count as f64) < cfg.tuning.small_indel_free_af * c.depth as f64
+            && (c.count as f64) < free_af * c.depth as f64
             && !c.run.is_some_and(|r| r.carries())
             && !is_clean_non_hp_small_indel(c, chunk.seq, &cfg.tuning)
     };
@@ -336,12 +341,17 @@ pub(crate) fn is_clean_non_hp_small_indel(
     {
         return false;
     }
+    !in_homopolymer_context(c, seq)
+}
+
+/// Whether a homopolymer of at least three bases lies within two bases of the event.
+fn in_homopolymer_context(c: &IndelCandidate, seq: &[u8]) -> bool {
     let span = if c.event.is_insertion() {
         1
     } else {
         c.event.bases().len().max(1)
     };
-    !near_homopolymer(
+    near_homopolymer(
         seq,
         c.event.start,
         span,

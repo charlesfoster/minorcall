@@ -1,7 +1,9 @@
 //! Platform-dependent settings in one place.
 //!
 //! The error models are learned from the sample; the decisions below are constants. Most
-//! long-read constants are shared by Nanopore R9, R10 and PacBio. The high-depth SNV dispersion
+//! long-read constants are shared by Nanopore R9, R10 and PacBio. On R10 chemistry (named by
+//! `--platform ont-r10` or the basecall model in the header) a one- or two-base indel outside
+//! homopolymers needs 30% of the molecules to pass without a control, not 40%. The high-depth SNV dispersion
 //! censor is 8x the expected count for Nanopore reads (named by `--platform` or the header, or
 //! unnamed long reads with a Nanopore-like indel rate) and 2x elsewhere: Nanopore error hotspots
 //! reach several times the expected count, while on accurate reads a wider censor lets real
@@ -27,6 +29,9 @@ pub struct PlatformTuning {
     /// Long reads: a one- or two-base indel below this allele fraction needs a control, a
     /// linked haplotype, a run-length estimate or a clean context to pass.
     pub small_indel_free_af: f64,
+    /// The same for a one- or two-base indel with no homopolymer of three or more bases within
+    /// two bases.
+    pub small_indel_free_af_non_hp: f64,
     /// Long reads: the clean-context gate for a small indel: lowest allele fraction, lowest
     /// `IEQ`, and highest share of other molecules (`OD/DP`).
     pub clean_min_af: f64,
@@ -47,8 +52,6 @@ pub struct PlatformTuning {
 impl PlatformTuning {
     /// The settings for reads of this kind, platform and chemistry.
     pub fn new(reads: ReadKind, platform: Platform, chemistry: Chemistry) -> Self {
-        // R9 and R10 share every constant.
-        let _ = chemistry;
         let mut tuning = match reads {
             ReadKind::Short => Self {
                 min_haplotype_fraction: 0.01,
@@ -61,6 +64,9 @@ impl PlatformTuning {
         if reads == ReadKind::Long && platform == Platform::Nanopore {
             tuning.snv_dispersion_censor_multiplier = 8.0;
         }
+        if reads == ReadKind::Long && chemistry == Chemistry::R10 {
+            tuning.small_indel_free_af_non_hp = 0.3;
+        }
         tuning
     }
 
@@ -72,6 +78,7 @@ impl PlatformTuning {
             strand_skew_sor: 2.0,
             messy_other_share: 0.65,
             small_indel_free_af: 0.4,
+            small_indel_free_af_non_hp: 0.4,
             clean_min_af: 0.05,
             clean_min_ieq: 30.0,
             clean_max_od_frac: 0.15,
@@ -93,6 +100,17 @@ impl Default for PlatformTuning {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r10_lowers_only_the_non_homopolymer_small_indel_floor() {
+        let r10 = PlatformTuning::new(ReadKind::Long, Platform::Nanopore, Chemistry::R10);
+        let r9 = PlatformTuning::new(ReadKind::Long, Platform::Nanopore, Chemistry::R9);
+        let unknown = PlatformTuning::new(ReadKind::Long, Platform::Nanopore, Chemistry::Unspecified);
+        assert_eq!((r10.small_indel_free_af, r10.small_indel_free_af_non_hp), (0.4, 0.3));
+        for t in [r9, unknown] {
+            assert_eq!((t.small_indel_free_af, t.small_indel_free_af_non_hp), (0.4, 0.4));
+        }
+    }
 
     #[test]
     fn snv_censor_is_wide_only_for_nanopore() {
