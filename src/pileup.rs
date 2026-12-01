@@ -2,6 +2,7 @@
 
 use crate::bam_io;
 use crate::depth_cap::DepthCap;
+use crate::read_identity::molecule_key;
 use anyhow::{Context, Result};
 use rust_htslib::{bam, bam::Read};
 
@@ -43,6 +44,8 @@ struct PendingRead {
 /// Active alignment record paired with a monotonic CIGAR cursor over reference coordinates.
 struct ActiveRead {
     uid: u64,
+    /// [`molecule_key`] of the record, computed once when the read enters the pileup.
+    molecule: u128,
     rec: bam::Record,
     end_pos: i64,
     lead_hard_clip: u32,
@@ -62,6 +65,7 @@ struct ActiveRead {
 impl ActiveRead {
     fn new(
         uid: u64,
+        molecule: u128,
         rec: bam::Record,
         end_pos: i64,
         lead_hard_clip: u32,
@@ -82,6 +86,7 @@ impl ActiveRead {
         };
         Self {
             uid,
+            molecule,
             rec,
             end_pos,
             lead_hard_clip,
@@ -178,6 +183,8 @@ impl ActiveRead {
 /// One alignment's observation at the current reference column.
 pub(crate) struct PileupEntry<'a> {
     pub(crate) uid: u64,
+    /// [`molecule_key`] of `record`.
+    pub(crate) molecule: u128,
     pub(crate) record: &'a bam::Record,
     pub(crate) qpos: Option<usize>,
     pub(crate) is_del: bool,
@@ -309,8 +316,10 @@ impl<'r, 'c> ColumnPileup<'r, 'c> {
                 let p = self.pending.take().expect("checked");
                 let uid = self.next_uid;
                 self.next_uid += 1;
+                let molecule = molecule_key(&mut self.cap_scratch, &p.rec);
                 self.active.push(ActiveRead::new(
                     uid,
+                    molecule,
                     p.rec,
                     p.end_pos,
                     p.lead_hard_clip,
@@ -351,6 +360,7 @@ impl<'r, 'c> ColumnPileup<'r, 'c> {
                 let r = &self.active[idx];
                 PileupEntry {
                     uid: r.uid,
+                    molecule: r.molecule,
                     record: &r.rec,
                     qpos,
                     is_del,

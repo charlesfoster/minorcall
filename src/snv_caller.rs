@@ -342,7 +342,6 @@ pub(crate) struct SnvCaller {
     spanning_del: Vec<u128>,
     /// Long reads: molecules skipped at this base because it lies beside an alignment indel.
     indel_masked: Vec<u128>,
-    del_scratch: Vec<u8>,
     pending_long_link: Vec<PendingLongSnv>,
 }
 
@@ -505,8 +504,7 @@ impl SnvCaller {
                     && !bam_io::is_unusable(rec, cfg.min_mapq, cfg.exclude_duplicates)
                     && !from_primer(rec, aln.end_pos)
                 {
-                    self.spanning_del
-                        .push(molecule_key(&mut self.del_scratch, rec));
+                    self.spanning_del.push(aln.molecule);
                 }
                 continue;
             };
@@ -556,8 +554,7 @@ impl SnvCaller {
                 continue;
             }
             if aln.indel_masked {
-                self.indel_masked
-                    .push(molecule_key(&mut self.del_scratch, rec));
+                self.indel_masked.push(aln.molecule);
                 continue;
             }
             let beside = (cfg.reads == ReadKind::Short).then_some(|end| {

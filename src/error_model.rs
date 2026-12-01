@@ -26,7 +26,7 @@ use crate::chunk::Chunk;
 use crate::config::{CallerConfig, ReadKind};
 use crate::depth_cap::DepthCap;
 use crate::pileup::ColumnPileup;
-use crate::read_identity::{molecule_key, KeyMap};
+use crate::read_identity::KeyMap;
 use crate::reference::{base_index, is_acgt, Intervals};
 use crate::snv_caller::Observation;
 use crate::snv_model::{
@@ -240,7 +240,6 @@ fn scan_chunk(
     // Calling counts one observation per molecule (mates that agree keep the better base, mates
     // that disagree are dropped); training counts the same, so the rates it learns are those of
     // the population it tests.
-    let mut scratch: Vec<u8> = Vec::new();
     let mut by_molecule: KeyMap<usize> = KeyMap::default();
     let mut dead: Vec<bool> = Vec::new();
     while let Some(pos) = pileups.next_column()? {
@@ -281,7 +280,7 @@ fn scan_chunk(
                 second: rec.is_last_in_template(),
                 cycle: cycle.min(u16::MAX as usize) as u16,
             };
-            match by_molecule.get(&molecule_key(&mut scratch, rec)) {
+            match by_molecule.get(&aln.molecule) {
                 Some(&i) if observed[i].base != read_base.base => dead[i] = true,
                 Some(&i) => {
                     if read_base.quality > observed[i].quality {
@@ -289,7 +288,7 @@ fn scan_chunk(
                     }
                 }
                 None => {
-                    by_molecule.insert(molecule_key(&mut scratch, rec), observed.len());
+                    by_molecule.insert(aln.molecule, observed.len());
                     observed.push(read_base);
                     dead.push(false);
                 }
