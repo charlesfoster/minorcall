@@ -65,7 +65,7 @@ class EndToEnd(unittest.TestCase):
             directory = pathlib.Path(name)
             make(directory)
             vcf = self.call(directory, "--targets", str(directory / "targets.bed"),
-                            "--primers", str(directory / "primer-mask.bed"), "--no-default-filter")
+                            "--primers", str(directory / "primer-mask.bed"), "--keep-filtered")
             self.assertEqual(validate(vcf, directory / "ref.fa"), 2)
             self.assertIn("##minorcall_min_af=0", vcf.read_text())
             first, other = records(vcf)
@@ -96,8 +96,8 @@ class EndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)
             make(directory, alt_reads=20, second_alt_reads=12, alt_one_strand=True, include_edges=False)
-            self.assertNotIn("\tGT:", self.call(directory, "--no-default-filter").read_text())
-            vcf = self.call(directory, "--no-default-filter", "--genotype-min-af", "0.08")
+            self.assertNotIn("\tGT:", self.call(directory, "--keep-filtered").read_text())
+            vcf = self.call(directory, "--keep-filtered", "--genotype-min-af", "0.08")
             self.assertEqual(validate(vcf, directory / "ref.fa"), 2)
             self.assertIn("##FORMAT=<ID=GT,", vcf.read_text())
             for row in records(vcf):
@@ -108,7 +108,7 @@ class EndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)
             make(directory, alt_reads=20, second_alt_reads=12, alt_one_strand=True, include_edges=False)
-            vcf = self.call(directory, "--no-default-filter")
+            vcf = self.call(directory, "--keep-filtered")
             self.assertEqual(validate(vcf, directory / "ref.fa"), 2)
             rows = records(vcf)
             self.assertEqual({r[4] for r in rows}, {"A", "T"})
@@ -131,7 +131,7 @@ class EndToEnd(unittest.TestCase):
             make(directory, alt_reads=20, alt_one_strand=True, include_edges=False)
             outcomes = {}
             for mode, extra in [("fisher", []), ("sor", []), ("both", []), ("both", ["--sor-max", "50"])]:
-                vcf = self.call(directory, "--no-default-filter", "--strand-test", mode, *extra)
+                vcf = self.call(directory, "--keep-filtered", "--strand-test", mode, *extra)
                 validate(vcf, directory / "ref.fa")
                 outcomes[(mode, tuple(extra))] = records(vcf)[0][6]
             self.assertEqual(outcomes[("fisher", ())], "STRAND_BIAS")
@@ -143,7 +143,7 @@ class EndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)
             fasta, _, reference = make_indels(directory)
-            vcf = self.call(directory, "--min-alt-count", "3", "--no-default-filter", indels=True)
+            vcf = self.call(directory, "--min-alt-count", "3", "--keep-filtered", indels=True)
             rows = records(vcf)
             self.assertEqual(validate(vcf, fasta), len(rows))
             raw = vcf.read_text()
@@ -210,7 +210,7 @@ class EndToEnd(unittest.TestCase):
             proc = subprocess.run([
                 str(self.binary), "call", "-r", str(fasta), "-b", str(sample_bam),
                 "--control", str(control_bam), "--primers", str(primers),
-                "-o", str(vcf), "--min-alt-count", "3", "--no-default-filter", "--no-indels", "-q",
+                "-o", str(vcf), "--min-alt-count", "3", "--keep-filtered", "--no-indels", "-q",
             ], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             audit_doc = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())

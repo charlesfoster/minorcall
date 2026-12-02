@@ -14,7 +14,7 @@ More forms:
 
 ```sh
 minorcall call -r ref.fa -b sorted.bam -o - --output-format bcf --audit calls.audit.json   # BCF to stdout
-minorcall call -r ref.fa -b sorted.bam -o candidates.vcf --no-default-filter                # keep filtered candidates
+minorcall call -r ref.fa -b sorted.bam -o candidates.vcf --keep-filtered                # keep filtered candidates
 minorcall call -r ref.fa -b sorted.bam -o calls.vcf --min-af 0.01                          # 1% allele-fraction floor
 ```
 
@@ -41,7 +41,7 @@ A bioconda recipe is in `packaging/bioconda/` for when a release is tagged.
 | Indels | on by default; `--no-indels` for substitutions only, `--max-indel-len` 50. On Nanopore reads, indels of one or two bases below 40% (30% on R10 outside homopolymers) need `--control`, haplotype linkage or a run-length or clean-context estimate to PASS (see below) |
 | Control samples | `--control BAM` (repeatable): a control prepared like the sample that cannot contain its variants; alleles it also carries are filtered `IN_CONTROL` |
 | Genotype (advanced) | `--genotype-min-af F`: also write a haploid `GT` (1 where the alternate fraction is at least F, else 0), for external tools such as `bcftools consensus` (`minorcall consensus` works directly without `GT`) |
-| Performance and output | `--max-depth` 100000 (deterministic molecule subsampling above the cap), `-t/--threads` 1 (output order is deterministic), `--no-default-filter` (also write filtered candidates), `-q/--quiet`, `-v/--verbose`, `--no-color`. The terminal shows one line per note; the full report, with the explanation under each, is written to `OUTPUT.log` (and to the terminal with `--verbose`) |
+| Performance and output | `--max-depth` 100000 (deterministic molecule subsampling above the cap), `-t/--threads` 1 (output order is deterministic), `--keep-filtered` (also write filtered candidates), `-q/--quiet`, `-v/--verbose`, `--no-color`. The terminal shows one line per note; the full report, with the explanation under each, is written to `OUTPUT.log` (and to the terminal with `--verbose`) |
 
 Short indels are called by default, because a substitutions-only default would silently miss events such as the spike furin-site deletion in cell-culture passages. They are the less validated half of the tool and a main source of low-fraction noise: one-base insertions and deletions beside homopolymer runs (polymerase or reverse-transcriptase slippage) recur at the same sites at 1 to 3% in amplicon and RT-PCR data. Indel records carry `HRUN`/`HRUNB`, the report counts the PASS indels that look like slippage, and you can drop them with `bcftools view -e 'INFO/HRUN>=3 && INFO/AF<0.03'`, or skip indels with `--no-indels`.
 
@@ -108,7 +108,7 @@ A typical workflow runs the commands in order:
 3. **`minorcall reconstruct`** for viral quasispecies reconstruction across windows, consensus FASTA sequences (`--fasta`), and per-read assignments (`--read-assignments`) — or **`minorcall haplotype`** when you want direct, model-free physical counts of alleles spanned end-to-end by single molecules.
 4. **`minorcall annotate`** to add amino-acid consequences per allele, with `--bam` for observed codons, or with `--haplotypes` and `--haplotype-effects` using the haplotype table from `reconstruct` or `haplotype`.
 
-`replicates` keeps alleles that PASS in several **technical replicates** of one sample (the same sample prepared or sequenced more than once). Do not use it on biological replicates, whose real variants differ. Call with `--no-default-filter` so filtered candidates count as evidence; `--min-replicates N` relaxes "all".
+`replicates` keeps alleles that PASS in several **technical replicates** of one sample (the same sample prepared or sequenced more than once). Do not use it on biological replicates, whose real variants differ. Call with `--keep-filtered` so filtered candidates count as evidence; `--min-replicates N` relaxes "all".
 
 ```sh
 minorcall replicates rep1.vcf rep2.vcf -o concordant.vcf

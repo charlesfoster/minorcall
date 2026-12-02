@@ -498,7 +498,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             vec![if report.emit_filtered {
                 "See SOR, SBP, SAF, SAR, ENDD, ENDB and ENDP in INFO.".to_owned()
             } else {
-                "Not in the VCF unless --no-default-filter; see SOR, SBP, SAF, SAR, ENDD, ENDB and ENDP in INFO."
+                "Not in the VCF unless --keep-filtered; see SOR, SBP, SAF, SAR, ENDD, ENDB and ENDP in INFO."
                     .to_owned()
             }],
         );
@@ -971,7 +971,7 @@ mod tests {
             text.contains("1 aligned indel longer than --max-indel-len"),
             "{text}"
         );
-        assert!(!text.contains("--no-default-filter"), "{text}");
+        assert!(!text.contains("--keep-filtered"), "{text}");
         assert!(!text.contains("skipped"), "{text}");
         assert!(text.contains("35,092 candidate records"), "{text}");
 

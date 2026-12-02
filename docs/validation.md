@@ -330,7 +330,7 @@ Public data: Zenodo 10.5281/zenodo.7786559 (the wastewater comparison of Nanopor
 
 ## Clair3 and ClairS-TO on the Nanopore truth sets
 
-The Nanopore truth sets above scored with two long-read callers that are not built for viral allele fractions. minorcall's figures here are from build `0.2.0-dev.1` (`91dd531`, uncommitted changes), run with each set's own flags (defaults plus `--no-default-filter`; ARTIC BA.2 set A also `--no-indels`). Every caller was scored with the sets' own unmodified scorers on PASS records, after converting the VCFs only so the scorers can read them (INFO `AF` and `DP` copied from `FORMAT`, multi-allelic records split, `RefCall` dropped).
+The Nanopore truth sets above scored with two long-read callers that are not built for viral allele fractions. minorcall's figures here are from build `0.2.0-dev.1` (`91dd531`, uncommitted changes), run with each set's own flags (defaults plus `--keep-filtered`; ARTIC BA.2 set A also `--no-indels`). Every caller was scored with the sets' own unmodified scorers on PASS records, after converting the VCFs only so the scorers can read them (INFO `AF` and `DP` copied from `FORMAT`, multi-allelic records split, `RefCall` dropped).
 
 - **Clair3 v2.0.5**, `run_clair3.sh -p ont --include_all_ctgs --no_phasing_for_fa`: defaults (shipped ONT minimum allele fractions 0.08 SNV, 0.15 indel), and a sensitive run (`--snp_min_af 0.01 --indel_min_af 0.01 --haploid_sensitive`). Models: R10.4.1 sets `r1041_e82_400bps_sup_v410`, the nearest shipped (the plasmids are dorado v4.2.0 data and the Twist amplicons a 260 bps kit, so both are mismatched); R9.4.1 sets `r941_prom_sup_g5014`.
 - **ClairS-TO 0.5.1**, `run_clairs_to --include_all_ctgs --disable_verdict`: defaults (SNV minimum allele fraction 5%, indel 10%), and `--snv_min_af 0.01 --indel_min_af 0.01`. Platforms `ont_r10_dorado_sup_4khz` (plasmids) and `ont_r10_guppy_sup_4khz` (the other R10.4.1 sets). ClairS-TO ships no R9.4.1 model, so every R9.4.1 row uses the R10.4.1 guppy model as a stand-in.
@@ -389,7 +389,7 @@ Consensus FASTA (`--fasta`, long-read default), each record aligned (edlib) to t
 
 ## Replicate concordance (`minorcall replicates`)
 
-Applied to the CleanPlex mixtures above, two replicates per level, defaults (an allele must PASS in both), inputs called with `--no-default-filter` and no allele-fraction floor. True variants kept (of 11) and errors, with one replicate alone in parentheses:
+Applied to the CleanPlex mixtures above, two replicates per level, defaults (an allele must PASS in both), inputs called with `--keep-filtered` and no allele-fraction floor. True variants kept (of 11) and errors, with one replicate alone in parentheses:
 
 | Nominal level | True variants kept | Errors kept |
 |---|---|---|
@@ -467,7 +467,7 @@ On the public influenza mixtures the reference is CDS-only, so reads starting at
 
 `--min-af` / `--min-af-indel` add `LOW_AF`. The floors default to zero, so with no flag no record is labelled `LOW_AF`.
 
-**Data.** 14 injected-error simulator datasets (7 presets x 2 seeds, 10 kb; 140 truth SNVs, 126 truth indels; the oracle names the cause of each false positive) and 9 influenza mixtures with truth (copy number 10^3/10^5/10^7 x expected 0.39/3.1/50%; 387 truth SNVs). Floors were applied post hoc to PASS calls of a `--no-default-filter` run; LoFreq is its default PASS output with `lofreq indelqual`. Cells are true positives / false positives per dataset / precision / F1. Counts are small (simulator SNVs: 140), so differences of a few calls are not significant.
+**Data.** 14 injected-error simulator datasets (7 presets x 2 seeds, 10 kb; 140 truth SNVs, 126 truth indels; the oracle names the cause of each false positive) and 9 influenza mixtures with truth (copy number 10^3/10^5/10^7 x expected 0.39/3.1/50%; 387 truth SNVs). Floors were applied post hoc to PASS calls of a `--keep-filtered` run; LoFreq is its default PASS output with `lofreq indelqual`. Cells are true positives / false positives per dataset / precision / F1. Counts are small (simulator SNVs: 140), so differences of a few calls are not significant.
 
 SNV, simulator pooled, and influenza subset:
 
@@ -486,7 +486,7 @@ On the `mixed` simulator preset, SNV false positives per dataset at none / 1% / 
 
 **Noise-floor estimator (negative result).** A truth-free estimator was tested: the upper edge of the highest allele-fraction octave whose count of PASS SNVs exceeds tau per 10 kb (tau 1, 2, 4), compared with the empirical floor (lowest floor with at most one false positive per 10 kb, or precision >= 0.9) on the 14 simulator datasets and 9 influenza runs. Log-correlation with the empirical floor was 0.26-0.44 (context model) and 0.54-0.60 (calibrated); for tau 1-2 it over-estimated by 1.4-2.5 octaves because genuine low-frequency variants (every mixture) are counted as noise. Applied as an automatic floor (capped at 1.6%) it lowered F1: influenza 0.965 to 0.875, simulator 0.551 to 0.519. A depth- or dispersion-based floor only restates the model's own significance threshold. No estimator is shipped; the audit reports `noise_floor_estimate: null` and the counts of significant calls by allele fraction instead. Recurrence across passages was not used as evidence: recurring SNVs and indels in a passage series can be reproducible artefacts of sequencing, alignment or indel-quality preparation, so persistence (83-97% of PASS SNVs in passages 12 and 27 seen in sibling passages at every floor) is at most weak concordance and justifies no setting.
 
-**Noise-floor estimator, second test.** A second estimator fits a power-law tail to the PASS-SNV allele-fraction spectrum between its mode and 4% and extrapolates it to one expected false call per genome (plus a version that trims the high-AF cluster). It and the octave estimator were run on 24 influenza runs (`ill_mccrone_flu`, truth 0.16-5%) and 13 NimaGen runs (3 pure, 10 mixtures with truth at 5% and above), scored with the frozen scorer on a `--no-default-filter` call with every candidate kept. The result agrees with the negative result above. Micro-averaged TP / FP / F1:
+**Noise-floor estimator, second test.** A second estimator fits a power-law tail to the PASS-SNV allele-fraction spectrum between its mode and 4% and extrapolates it to one expected false call per genome (plus a version that trims the high-AF cluster). It and the octave estimator were run on 24 influenza runs (`ill_mccrone_flu`, truth 0.16-5%) and 13 NimaGen runs (3 pure, 10 mixtures with truth at 5% and above), scored with the frozen scorer on a `--keep-filtered` call with every candidate kept. The result agrees with the negative result above. Micro-averaged TP / FP / F1:
 
 | set | no floor | best fixed floor | octave estimator (tau 1) | power-law tail fit |
 |---|---|---|---|---|

@@ -127,7 +127,7 @@ def call_one(man, i, caller, binary, label, out, threads):
         return
     folder.mkdir(parents=True, exist_ok=True)
     cmd = [str(binary), "call", "-r", str(root / r["ref"]), "-b", str(root / r["bam"]), "-o", str(vcf), "-t", str(threads),
-           "--no-default-filter", "--no-color", "-q"]
+           "--keep-filtered", "--no-color", "-q"]
     if r["primer_use"] == "mask":
         cmd += ["--primers", str(ONT / r["primers_bed"])]
     if caller == "minorcall_control":

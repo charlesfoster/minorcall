@@ -472,7 +472,7 @@ fn write_header(
     }
     for (id, number, typ, description) in [
         ("NREP", "1", "Integer", "Replicates in which the allele PASSes"),
-        ("NSEEN", "1", "Integer", "Replicates with any record for the allele; counts filtered candidates only for inputs made with --no-default-filter"),
+        ("NSEEN", "1", "Integer", "Replicates with any record for the allele; counts filtered candidates only for inputs made with --keep-filtered"),
         ("DP", "1", "Integer", "Usable molecule depth summed over replicates with a record"),
         ("AD", "R", "Integer", "Reference then alternate molecule depths summed over replicates with a record"),
         ("AF", "A", "Float", "Pooled alternate fraction over replicates with a record"),
@@ -557,7 +557,7 @@ pub fn render_summary(s: &ReplicateSummary) -> String {
     }
     if !s.pass_only_inputs.is_empty() {
         out.push_str(&format!(
-            "  i {} written without --no-default-filter: filtered candidates are absent, so NSEEN counts PASS records only.\n",
+            "  i {} written without --keep-filtered: filtered candidates are absent, so NSEEN counts PASS records only.\n",
             s.pass_only_inputs.join(", ")
         ));
     }

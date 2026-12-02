@@ -56,9 +56,9 @@ def row(chrom, pos, ref, alt, score, default, af, dp):
 
 def minorcall(job, control=False):
     cmds, vcf = [], job.out / "minorcall.vcf"
-    # --no-default-filter keeps every candidate; the default call set is the PASS records.
+    # --keep-filtered keeps every candidate; the default call set is the PASS records.
     # Only AF, DP, PERR and FILTER are read, so any build that writes them can be scored.
-    timing = sh(f"{job.minorcall} call --reference {job.ref} --bam {job.bam} --no-default-filter "
+    timing = sh(f"{job.minorcall} call --reference {job.ref} --bam {job.bam} --keep-filtered "
                 f"--threads {job.threads} -q {f'--control {job.control}' if control else ''} --output {vcf}",
                 cmds, timed=True)
     rows = []
@@ -103,7 +103,7 @@ def _lofreq(job, name, orphan=False, viterbi=False, no_baq=False):
 
     default_vcf, all_vcf = out / f"{name}.default.vcf", out / f"{name}.all.vcf"
     timing, fell_back = call("", default_vcf, timed=True)
-    call("--no-default-filter ", all_vcf)
+    call("--keep-filtered ", all_vcf)
     default = {(c, p, r, a) for c, p, r, alts, flt, _, _ in vcf_records(default_vcf)
                if flt == "PASS" for a in alts}
     rows = []

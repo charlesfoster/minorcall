@@ -139,7 +139,7 @@ All run with `default` = the tool's own default output; all candidates are kept 
 
 | name | configuration |
 |---|---|
-| `minorcall` | `call --no-default-filter`; default = FILTER PASS |
+| `minorcall` | `call --keep-filtered`; default = FILTER PASS |
 | `minorcall_control` | as `minorcall` plus `--control BAM`, for samples that have a negative control (`control` column of `samples.tsv`: CleanPlex mixtures use `vf0_1`, `vf0_1` uses `vf0_2`; HCMV mixtures use the pure dominant strain of the pair); not in any default set, so ask for it with `--callers minorcall_control`. Folders are `minorcall_control-<label>` |
 | `lofreq` | `indelqual --dindel`, `call-parallel --call-indels`, default filters |
 | `lofreq_orphan` | as `lofreq` plus `--use-orphan` (the default drops reads not flagged as proper pairs, which loses whole amplicons on CleanPlex) |

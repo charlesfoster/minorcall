@@ -36,10 +36,16 @@ enum PlatformArg {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum StrandTestArg {
+    /// Fisher test significant at --strand-alpha
     Fisher,
+    /// Strand odds ratio above --sor-max
     Sor,
+    /// Both of these
     Both,
 }
+
+/// Help heading of the options whose defaults come from the validation work.
+const ADVANCED: &str = "Advanced (defaults from validation)";
 
 #[derive(Clone, Copy, ValueEnum)]
 enum PhaseModeArg {
@@ -176,13 +182,13 @@ struct AnnotateArgs {
     #[arg(long)]
     include_duplicates: bool,
     /// Radius (bp) for counting nearby PASS alleles in INFO/MCDENS.
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = 50, hide = true)]
     cluster_window: i64,
     /// Set INFO/MCCLUSTER when INFO/MCDENS reaches this count (0 = off).
     ///
     /// Off by default: density did not separate real variants from errors on the data tested, so
     /// no threshold is recommended.
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, hide = true)]
     cluster_min: usize,
     /// Suppress terminal summary output.
     #[arg(short, long)]
@@ -419,7 +425,7 @@ struct ConsensusArgs {
     /// Minimum mapping quality when reading --bam.
     #[arg(long, default_value_t = 20, help_heading = "Read filters (--bam)")]
     min_mapq: u8,
-    /// Minimum base quality when reading --bam [default: 20 short reads; 10 long reads].
+    /// Minimum base quality when reading --bam [default: 10 short reads; 20 long reads].
     #[arg(long, help_heading = "Read filters (--bam)")]
     min_baseq: Option<u8>,
     /// Include reads marked as duplicates when reading --bam.
@@ -450,7 +456,7 @@ struct ConsensusArgs {
 struct ReplicatesArgs {
     /// Two or more VCF, VCF.GZ or BCF files from `minorcall call` (one per technical replicate).
     ///
-    /// Call with `--no-default-filter` to keep filtered candidates in the evidence (NSEEN).
+    /// Call with `--keep-filtered` to keep filtered candidates in the evidence (NSEEN).
     #[arg(required = true, num_args = 2..)]
     inputs: Vec<PathBuf>,
     /// Output VCF/VCF.GZ/BCF path; '-' writes VCF to stdout.
@@ -464,7 +470,7 @@ struct ReplicatesArgs {
     names: Vec<String>,
     /// Write alleles failing replicate concordance (filtered REPLICATE_SUPPORT).
     #[arg(long)]
-    no_default_filter: bool,
+    keep_filtered: bool,
     /// Suppress terminal summary output.
     #[arg(short, long)]
     quiet: bool,
@@ -487,14 +493,9 @@ struct CallArgs {
     /// Audit JSON path [default: OUTPUT.audit.json].
     #[arg(long, help_heading = "Input and output")]
     audit: Option<PathBuf>,
-    /// Sample name in the VCF.
-    #[arg(
-        short,
-        long,
-        default_value = "SAMPLE",
-        help_heading = "Input and output"
-    )]
-    sample: String,
+    /// Sample name in the VCF [default: the BAM's read-group SM, else the BAM file name].
+    #[arg(short, long, help_heading = "Input and output")]
+    sample: Option<String>,
     /// BED of target intervals to call.
     ///
     /// Other positions are not examined.
@@ -587,7 +588,7 @@ struct CallArgs {
     ///
     /// Needed for `minorcall replicates` to count filtered evidence (NSEEN).
     #[arg(long, help_heading = "Performance and output")]
-    no_default_filter: bool,
+    keep_filtered: bool,
     /// Suppress terminal output on success (errors still print).
     #[arg(short, long, help_heading = "Performance and output")]
     quiet: bool,
@@ -601,16 +602,23 @@ struct CallArgs {
     #[arg(long, help_heading = "Performance and output")]
     no_color: bool,
 
-    // Settings with defaults chosen from the validation work; hidden from --help.
-    #[arg(long, default_value_t = 0.001, hide = true)]
+    // Settings whose defaults come from the validation work: listed by --help, not by -h.
+    /// Significance level of the strand-bias test.
+    #[arg(long, default_value_t = 0.001, hide_short_help = true, help_heading = ADVANCED)]
     strand_alpha: f64,
-    #[arg(long, value_enum, default_value = "both", hide = true)]
+    /// How STRAND_BIAS is decided.
+    #[arg(long, value_enum, default_value = "both", hide_short_help = true, help_heading = ADVANCED)]
     strand_test: StrandTestArg,
-    #[arg(long, default_value_t = 3.0, hide = true)]
+    /// Strand odds ratio above which the imbalance counts as large.
+    #[arg(long, default_value_t = 3.0, hide_short_help = true, help_heading = ADVANCED)]
     sor_max: f64,
-    #[arg(long, hide = true)]
+    /// Reference positions per work chunk [default: 2000 short reads; median read length,
+    /// 2000-4000, long reads].
+    #[arg(long, hide_short_help = true, help_heading = ADVANCED)]
     chunk_size: Option<usize>,
-    #[arg(long, hide = true)]
+    /// Do not rescue indels that fail the error test when their reads also carry nearby
+    /// confident SNVs.
+    #[arg(long, hide_short_help = true, help_heading = ADVANCED)]
     disable_linkage_rescue: bool,
 }
 
@@ -779,11 +787,14 @@ fn run_consensus(args: ConsensusArgs) -> Result<()> {
             );
         }
         let lr = detection.reads == ReadKind::Long;
-        let base_bq = args.min_baseq.unwrap_or(if lr { 10 } else { 20 });
+        let base_bq = args.min_baseq.unwrap_or(detection.tuning().min_baseq);
         (lr, detection.qualities.effective_min_baseq(base_bq))
     } else {
-        let lr = matches!(args.platform, PlatformArg::Ont | PlatformArg::Hifi);
-        (lr, args.min_baseq.unwrap_or(if lr { 10 } else { 20 }))
+        let lr = matches!(
+            args.platform,
+            PlatformArg::Ont | PlatformArg::OntR9 | PlatformArg::OntR10 | PlatformArg::Hifi | PlatformArg::Clr
+        );
+        (lr, args.min_baseq.unwrap_or(if lr { 20 } else { 10 }))
     };
     let cfg = minorcall::consensus::ConsensusConfig {
         bam: args.bam,
@@ -825,13 +836,37 @@ fn run_replicates(args: ReplicatesArgs) -> Result<()> {
     let cfg = minorcall::replicates::ReplicateConfig {
         min_replicates: args.min_replicates,
         names: args.names,
-        emit_unsupported: args.no_default_filter,
+        emit_unsupported: args.keep_filtered,
     };
     let summary = minorcall::replicates::combine(&args.inputs, &args.output, &cfg)?;
     if !args.quiet {
         eprint!("{}", minorcall::replicates::render_summary(&summary));
     }
     Ok(())
+}
+
+/// The sample name the BAM gives: its read groups' one SM, else the file name without `.bam`.
+fn sample_name(bam: &std::path::Path) -> String {
+    use rust_htslib::bam::Read;
+    let from_header = rust_htslib::bam::Reader::from_path(bam).ok().and_then(|reader| {
+        let header = rust_htslib::bam::Header::from_template(reader.header()).to_hashmap();
+        let mut names: Vec<String> = header
+            .get("RG")
+            .into_iter()
+            .flatten()
+            .filter_map(|rg| rg.get("SM").cloned())
+            .filter(|sm| !sm.trim().is_empty())
+            .collect();
+        names.sort();
+        names.dedup();
+        (names.len() == 1).then(|| names.remove(0))
+    });
+    from_header
+        .or_else(|| {
+            let stem = bam.file_name()?.to_string_lossy().trim_end_matches(".bam").to_owned();
+            (!stem.is_empty()).then_some(stem)
+        })
+        .unwrap_or_else(|| "SAMPLE".to_owned())
 }
 
 /// Strand test settings.
@@ -950,7 +985,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         call_indels: !args.no_indels,
         max_indel_len: args.max_indel_len,
         linkage_rescue: !args.disable_linkage_rescue,
-        emit_filtered: args.no_default_filter,
+        emit_filtered: args.keep_filtered,
         output_format,
         min_af,
         min_af_indel,
@@ -1010,13 +1045,14 @@ fn run_call(args: CallArgs) -> Result<()> {
         );
         let _ = stderr.flush();
     };
+    let sample = args.sample.clone().unwrap_or_else(|| sample_name(&bam));
     let summary = match call_to_vcf_with_progress(
         &reference,
         &call_bam,
         &output,
         args.targets.as_deref(),
         args.primers.as_deref(),
-        &args.sample,
+        &sample,
         &cfg,
         Some(&progress),
     ) {
@@ -1053,7 +1089,7 @@ fn run_call(args: CallArgs) -> Result<()> {
             "primers": args.primers,
             "alignment_ends": primer_signs.map(|s| serde_json::json!({"piled": s.piled, "primer_length_clip": s.clipped})),
             "controls": args.control,
-            "sample": args.sample,
+            "sample": sample,
             "platform": {
                 "platform": format!("{:?}", detection.platform).to_lowercase(),
                 "reads": format!("{:?}", detection.reads).to_lowercase(),
