@@ -71,6 +71,9 @@ const COMMON_MIN_FRACTION: f64 = 0.01;
 const BESIDE_MIN_READS: u32 = 3;
 const BESIDE_MIN_FRACTION: f64 = 0.02;
 const BESIDE_REACH: usize = 5;
+/// Short reads: a substitution inside a deletion is taken to be the deletion's misaligned remnant
+/// when the deletion's reads outnumber it this many times or more.
+const REMNANT_RATIO: u32 = 4;
 /// Site counts up to this are kept exactly when grouping sites for the
 /// dispersion fit; larger ones are rounded on a 5% geometric grid.
 const SITE_COUNT_EXACT: u32 = 40;
@@ -334,6 +337,9 @@ pub(crate) struct IndelModel {
     /// Common substitutions of each contig, sorted: position, base index, and
     /// the Phred of the base's share of the reads there.
     common: Vec<Vec<(u32, u8, u8)>>,
+    /// The same without the misaligned remnants of a deletion: the substitutions that lower the
+    /// mismatch cap in indel readings.
+    cap_common: Vec<Vec<(u32, u8, u8)>>,
     /// Sorted, merged stretches of each contig beside an indel of some frequency.
     beside: Vec<Vec<(u32, u32)>>,
     pub(crate) summary: IndelModelSummary,
@@ -351,7 +357,7 @@ impl IndelModel {
     /// What a mismatch costs at most, for each read base (A, C, G, T), at each
     /// of `positions` (`u32::MAX` where a base has no reference position).
     pub(crate) fn mismatch_caps(&self, tid: u32, positions: &[u32], default: u8) -> Vec<[u8; 4]> {
-        let common = self.common.get(tid as usize).map_or(&[][..], Vec::as_slice);
+        let common = self.cap_common.get(tid as usize).map_or(&[][..], Vec::as_slice);
         positions
             .iter()
             .map(|&p| {
@@ -916,6 +922,7 @@ pub(crate) fn train(
     let mut span_depth: Vec<Vec<u32>> = vec![Vec::new(); contigs];
     let mut ends: Vec<Vec<u32>> = vec![Vec::new(); contigs];
     let mut common: Vec<Vec<(u32, u8, u8)>> = vec![Vec::new(); contigs];
+    let mut cap_common: Vec<Vec<(u32, u8, u8)>> = vec![Vec::new(); contigs];
     let mut events: Vec<HashMap<Event, (u32, u32)>> = vec![HashMap::new(); contigs];
     let mut sequences: Vec<&[u8]> = vec![&[]; contigs];
     let mut runs: Vec<Vec<Run>> = (0..contigs).map(|_| Vec::new()).collect();
@@ -953,7 +960,17 @@ pub(crate) fn train(
                 let share = f64::from(count) / f64::from(n.max(1));
                 if count >= COMMON_MIN_READS && share >= COMMON_MIN_FRACTION {
                     let phred = (-10.0 * share.log10()).ceil() as u8;
-                    common[tid].push((chunk.start as u32 + i as u32, base as u8, phred));
+                    let entry = (chunk.start as u32 + i as u32, base as u8, phred);
+                    common[tid].push(entry);
+                    // On short reads, under a smaller deletion, a substitution carried by only a
+                    // small share of the deletion's reads is the same kind of remnant (reads that
+                    // start or end in the gap): it stays a linkage partner but does not lower the
+                    // cap. Long reads keep it: on R9.4.1 reads the lowered cap also holds back
+                    // systematic indel errors (HBV mixtures, absent from the Illumina reads of the
+                    // same samples), and on R10.4.1 (GIAB) the change was neutral.
+                    if cfg.reads == ReadKind::Long || count * REMNANT_RATIO > del_n {
+                        cap_common[tid].push(entry);
+                    }
                 }
             }
         }
@@ -1185,6 +1202,7 @@ pub(crate) fn train(
         upper: fitted.into_iter().map(|(_, upper)| upper).collect(),
         phi,
         common,
+        cap_common,
         beside,
         summary,
         tested_bases,
