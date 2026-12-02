@@ -5,6 +5,7 @@ use crate::bam_io;
 use crate::chunk::ChunkContext;
 use crate::config::ReadKind;
 use crate::error_model::{ErrorModel, SiteContext};
+use crate::indel;
 use crate::linkage;
 use crate::pileup::ColumnPileup;
 use crate::read_identity::{molecule_key, KeyMap, SiteMolecules};
@@ -137,7 +138,8 @@ impl AlignmentCache {
         }
     }
     /// The cached alignment of `r`, estimated on first sight. `misaligned` says
-    /// whether the read may be misaligned (see [`alignment_errors`]).
+    /// whether the read may be misaligned and needs the base-alignment model (see
+    /// [`alignment_errors`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn get(
         &mut self,
@@ -149,19 +151,14 @@ impl AlignmentCache {
         primers: &[(u64, u64)],
         reference: &CString,
         reference_len: usize,
-        misaligned: Option<impl FnOnce(u64) -> bool>,
+        misaligned: Option<impl FnOnce(&Record, u64) -> bool>,
     ) -> Result<&CachedAlignment> {
         let key = u128::from(uid);
         match self.by_read.entry(key) {
             hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             hash_map::Entry::Vacant(slot) => {
-                let errors = if let Some(beside) = misaligned {
-                    let has_indel = r.raw_cigar().iter().any(|op| matches!(op & 0xf, 1 | 2));
-                    if has_indel || beside(end_pos) {
-                        AlignmentErrors::Baq(alignment_errors(r, reference, reference_len)?)
-                    } else {
-                        AlignmentErrors::None
-                    }
+                let errors = if misaligned.is_some_and(|needs| needs(r, end_pos)) {
+                    AlignmentErrors::Baq(alignment_errors(r, reference, reference_len)?)
                 } else {
                     AlignmentErrors::None
                 };
@@ -557,9 +554,26 @@ impl SnvCaller {
                 self.indel_masked.push(aln.molecule);
                 continue;
             }
-            let beside = (cfg.reads == ReadKind::Short).then_some(|end| {
-                ctx.indel_model
-                    .beside_indel(chunk.tid, rec.pos().max(0) as u64, end)
+            // Short reads: a read with an indel, or beside an indel other reads show, may be
+            // misaligned. A read whose every indel is its site's dominant one is aligned as the
+            // sample's majority is; realigned against the reference, the real differences beside
+            // that indel would look doubtful (fixed SNVs next to a fixed indel of a divergent
+            // strain), so it is left alone unless it also lies beside a minor indel.
+            let beside = (cfg.reads == ReadKind::Short).then_some(|r: &Record, end: u64| {
+                let start = r.pos().max(0) as u64;
+                let indels = r.raw_cigar().iter().filter(|op| matches!(*op & 0xf, 1 | 2)).count();
+                if indels == 0 {
+                    return ctx.indel_model.beside_indel(chunk.tid, start, end);
+                }
+                let mut dominant = 0;
+                indel::cigar_events(r, chunk.seq, usize::MAX, &mut 0, |e| {
+                    if indel::left_aligned(&e, chunk.seq)
+                        .is_some_and(|e| ctx.indel_model.dominant_indel(chunk.tid, &e))
+                    {
+                        dominant += 1;
+                    }
+                });
+                dominant < indels || ctx.indel_model.beside_minor_indel(chunk.tid, start, end)
             });
             let alignment = self.cache.get(
                 aln.uid,

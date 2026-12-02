@@ -342,6 +342,11 @@ pub(crate) struct IndelModel {
     cap_common: Vec<Vec<(u32, u8, u8)>>,
     /// Sorted, merged stretches of each contig beside an indel of some frequency.
     beside: Vec<Vec<(u32, u32)>>,
+    /// The same, beside indels that are not the dominant allele at their site.
+    beside_minor: Vec<Vec<(u32, u32)>>,
+    /// Short reads: the indels (left-aligned, sorted) shown by at least half the reads that span
+    /// them, which say how the sample's majority is aligned there.
+    dominant: Vec<Vec<Event>>,
     pub(crate) summary: IndelModelSummary,
     /// Callable reference bases with at least `--min-depth` reads: the sites that are tested.
     pub(crate) tested_bases: u64,
@@ -384,6 +389,20 @@ impl IndelModel {
         let stretches = self.beside.get(tid as usize).map_or(&[][..], Vec::as_slice);
         let i = stretches.partition_point(|s| u64::from(s.1) <= lo);
         stretches.get(i).is_some_and(|s| u64::from(s.0) < hi)
+    }
+
+    /// Whether reference `[lo, hi)` touches a stretch beside an indel that is not dominant.
+    pub(crate) fn beside_minor_indel(&self, tid: u32, lo: u64, hi: u64) -> bool {
+        let stretches = self.beside_minor.get(tid as usize).map_or(&[][..], Vec::as_slice);
+        let i = stretches.partition_point(|s| u64::from(s.1) <= lo);
+        stretches.get(i).is_some_and(|s| u64::from(s.0) < hi)
+    }
+
+    /// Whether `event` (left-aligned) is shown by at least half the reads that span it.
+    pub(crate) fn dominant_indel(&self, tid: u32, event: &Event) -> bool {
+        self.dominant
+            .get(tid as usize)
+            .is_some_and(|d| d.binary_search(event).is_ok())
     }
 
     pub(crate) fn candidates(&self, tid: u32) -> &[Candidate] {
@@ -1001,6 +1020,8 @@ pub(crate) fn train(
     let long_reads = cfg.reads == ReadKind::Long;
     let mut candidates: Vec<Vec<Candidate>> = Vec::with_capacity(contigs);
     let mut beside: Vec<Vec<(u32, u32)>> = Vec::with_capacity(contigs);
+    let mut beside_minor: Vec<Vec<(u32, u32)>> = Vec::with_capacity(contigs);
+    let mut dominant: Vec<Vec<Event>> = Vec::with_capacity(contigs);
     let total_bp: u64 = chunks.iter().map(|c| c.end - c.start).sum();
     let block_bp = block_size(total_bp);
     let run_model =
@@ -1063,6 +1084,12 @@ pub(crate) fn train(
             flag_shifted(&mut list, seq, depth);
         }
         let mut stretches: Vec<(u32, u32)> = Vec::new();
+        let mut minor_stretches: Vec<(u32, u32)> = Vec::new();
+        let mut dominant_here: Vec<Event> = Vec::new();
+        let add = |stretches: &mut Vec<(u32, u32)>, lo: u32, hi: u32| match stretches.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => stretches.push((lo, hi)),
+        };
         for c in &list {
             let reads = depth.get(c.event.start).copied().unwrap_or(0).max(1);
             if c.raw < BESIDE_MIN_READS || f64::from(c.raw) < BESIDE_MIN_FRACTION * f64::from(reads)
@@ -1071,12 +1098,16 @@ pub(crate) fn train(
             }
             let lo = c.event.start.saturating_sub(BESIDE_REACH) as u32;
             let hi = (c.span_end + BESIDE_REACH) as u32;
-            match stretches.last_mut() {
-                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
-                _ => stretches.push((lo, hi)),
+            add(&mut stretches, lo, hi);
+            if !long_reads && c.raw_spanning * 2 >= c.spanning.max(1) {
+                dominant_here.push(c.event.clone());
+            } else {
+                add(&mut minor_stretches, lo, hi);
             }
         }
         beside.push(stretches);
+        beside_minor.push(minor_stretches);
+        dominant.push(dominant_here);
         summary.candidate_alleles += list.len() as u64;
         small_candidates += list.iter().filter(|c| c.event.bases().len() <= 2).count() as u64;
         candidates.push(list);
@@ -1204,6 +1235,8 @@ pub(crate) fn train(
         common,
         cap_common,
         beside,
+        beside_minor,
+        dominant,
         summary,
         tested_bases,
         small_candidates,
