@@ -234,9 +234,6 @@ pub(crate) fn write_header(
     if cfg.call_indels && (cfg.min_af > 0.0 || cfg.min_af_indel > 0.0) {
         writeln!(out, "##minorcall_min_af_indel={}", cfg.min_af_indel)?;
     }
-    if let Some(profile) = cfg.profile {
-        writeln!(out, "##minorcall_profile={profile}")?;
-    }
     writeln!(out, "##minorcall_alpha={}", cfg.alpha)?;
     writeln!(out, "##minorcall_strand_alpha={}", cfg.strand_alpha)?;
     writeln!(

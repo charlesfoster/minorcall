@@ -94,8 +94,6 @@ pub struct CallerConfig {
     /// When set, each record also carries a haploid `GT`: 1 if the alternate fraction reaches this,
     /// else 0. For `bcftools consensus`; not what the caller is designed to report.
     pub genotype_min_af: Option<f64>,
-    /// Name of the `--profile` that supplied the floors, for the header and audit.
-    pub profile: Option<&'static str>,
     /// Strand test settings.
     pub artifact: artifact::ArtifactConfig,
     /// Control BAMs (same reference): alleles a control also carries are filtered `IN_CONTROL`.
@@ -126,7 +124,6 @@ impl Default for CallerConfig {
             min_af: 0.0,
             min_af_indel: 0.0,
             genotype_min_af: None,
-            profile: None,
             artifact: artifact::ArtifactConfig::default(),
             controls: Vec::new(),
             tuning: crate::platform::PlatformTuning::default(),

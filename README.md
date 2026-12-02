@@ -15,7 +15,7 @@ More forms:
 ```sh
 minorcall call -r ref.fa -b sorted.bam -o - --output-format bcf --audit calls.audit.json   # BCF to stdout
 minorcall call -r ref.fa -b sorted.bam -o candidates.vcf --no-default-filter                # keep filtered candidates
-minorcall call -r ref.fa -b sorted.bam -o calls.vcf --profile within-host                   # 1% allele-fraction floor
+minorcall call -r ref.fa -b sorted.bam -o calls.vcf --min-af 0.01                          # 1% allele-fraction floor
 ```
 
 The BAM needs a `.bai` or `.csi` index and a `SO:coordinate` header; contig names and lengths must match the FASTA. File output writes `calls.vcf.gz.audit.json` next to the VCF; `--output -` streams VCF to standard output with no audit unless `--audit` is given. The report on stderr states the preparation steps, candidate and PASS counts, and notices about what was excluded; `--quiet` silences it.
@@ -37,7 +37,7 @@ A bioconda recipe is in `packaging/bioconda/` for when a release is tagged.
 | Input and output | `-r/--reference`, `-b/--bam`, `-o/--output` (format from the extension, or `--output-format vcf\|vcf-gz\|bcf`), `--audit`, `-s/--sample`, `--platform auto\|illumina\|ont\|ont-r9\|ont-r10\|hifi\|clr` (default: told from the BAM; `hifi` runs the long-read models) |
 | Targeting | `--targets` (BED of regions to call), `--primers` (BED of primer positions); both zero-based half-open. Rows for contigs absent from the reference FASTA are skipped (allowing multi-species BED files), erroring only when a non-empty BED matches zero reference contigs. In a primer, the bases of reads that start or end there are the primer and are not used, while reads that run through from a neighbouring amplicon are; indels are not called at primer positions. Primers are not inferred, but when the reads look like amplicons (most alignment ends pile up at a few positions) and no `--primers` is given, the report says so |
 | Read and call filters | `--min-mapq` 20, `--min-baseq` 10 (20 for Nanopore reads), `--min-depth` 10, `--min-alt-count` 2, `--alpha` 0.05 (family-wise), `--include-duplicates` |
-| Calling goals | `--min-af`, `--min-af-indel`, `--profile surveillance\|within-host\|ultra-low` |
+| Allele-fraction floor | `--min-af`, `--min-af-indel` |
 | Indels | on by default; `--no-indels` for substitutions only, `--max-indel-len` 50. On Nanopore reads, indels of one or two bases below 40% (30% on R10 outside homopolymers) need `--control`, haplotype linkage or a run-length or clean-context estimate to PASS (see below) |
 | Control samples | `--control BAM` (repeatable): a control prepared like the sample that cannot contain its variants; alleles it also carries are filtered `IN_CONTROL` |
 | Genotype (advanced) | `--genotype-min-af F`: also write a haploid `GT` (1 where the alternate fraction is at least F, else 0), for external tools such as `bcftools consensus` (`minorcall consensus` works directly without `GT`) |
@@ -85,7 +85,7 @@ Nanopore errors recur at particular sites, mostly on one strand and mostly as tr
 
 ## Allele-fraction goals and the single-sample limit
 
-`--min-af F` (default 0, off) labels alleles with `AD/DP` below `F` as `LOW_AF`; nothing else about the call changes, and `--min-af-indel` sets a separate floor for indels. `--profile` bundles floors for a goal: `surveillance` 5%, `within-host` 1%, `ultra-low` 0.25% for SNVs and 0.5% for indels; explicit flags override a profile. The default floor is zero on purpose, so the output states only what the tests found (`##minorcall_min_af=0` records it). When many significant calls sit below 1%, the first notice of the terminal report says how many and how many a 1% floor would leave.
+`--min-af F` (default 0, off) labels alleles with `AD/DP` below `F` as `LOW_AF`; nothing else about the call changes, and `--min-af-indel` sets a separate floor for indels. Typical floors are 5% for consensus and transmission work and 1% for within-host minor variants; below 0.5%, single-sample calls include recurrent site-specific artefacts for every caller, so confirm them with replicates or a control (the report says so when the floor is that low). The default floor is zero on purpose, so the output states only what the tests found (`##minorcall_min_af=0` records it). When many significant calls sit below 1%, the first notice of the terminal report says how many and how many a 1% floor would leave.
 
 The report also states the SNV detection limit, from the sample's own error rate and your filters (`--min-alt-count` or `--min-af` can raise it, and the report names whichever binds): the allele fraction with an 80% chance of enough alternate molecules to pass the error test at a typical site, and at the harder tenth of sites (worked out at one site in eight, with each site's own expected errors and the sample's site-to-site variation), and the share of callable bases where a true 1%, 2% or 5% allele can pass; it warns when depth or a filter leaves 5% alleles out of reach; it counts sequencing error only, so a call above it can still be a library error. It also lists stretches inside covered sequence where the depth collapses to under 1% of the median (20 bases or more, with both flanks at 10% of the median or more): an amplicon that dropped out, a primer that failed to bind, or a deletion. An allele there cannot be assessed, and a missing alternate allele is not evidence that it is absent; the audit file lists them all.
 
@@ -161,7 +161,7 @@ LoFreq is the mature, widely used caller; minorcall is newer and has been valida
 minorcall consensus --reference ref.fa --vcf calls.vcf --bam sorted.bam -o consensus.fa
 ```
 
-Pass `--bam` so sites below `--min-depth` (default `10`, respecting `--primers`, MAPQ/BQ, and long-read junction/indel filters) are masked to `N` (`--mask-char N|-|lower`), rather than silently falling back to the reference; high-depth true deletions count toward depth so they are applied instead of masked. Optional flags include `--min-af 0.5`, `--indel-min-af`, `--no-indels`, `--iupac-min-af F` (opt-in frequency-driven IUPAC ambiguity codes), `--ambiguous-indel skip|mask`, `--mask BED`, `--trim-ns`, `--prefix` / `--name`, `--chain out.chain`, and `-t/--threads`.
+Pass `--bam` so sites below `--min-depth` (default `10`, respecting `--primers`, MAPQ/BQ, and long-read junction/indel filters) are masked to `N` (`--mask-char N|-|lower`), rather than silently falling back to the reference; high-depth true deletions count toward depth so they are applied instead of masked. Optional flags include `--min-af 0.5`, `--min-af-indel`, `--no-indels`, `--iupac-min-af F` (opt-in frequency-driven IUPAC ambiguity codes), `--ambiguous-indel skip|mask`, `--mask BED`, `--trim-ns`, `--prefix` / `--name`, `--chain out.chain`, and `-t/--threads`.
 
 For external `bcftools consensus` compatibility, `call --genotype-min-af 0.5` also writes a haploid `GT` (1 where the alternate fraction is at least 0.5, else 0):
 

@@ -207,7 +207,7 @@ fn validate_config(cfg: &ConsensusConfig, order: &[String], output: &Path) -> Re
     }
     if let Some(af) = cfg.indel_min_af {
         if !af.is_finite() || af <= 0.0 || af > 1.0 {
-            bail!("--indel-min-af must be in (0, 1]");
+            bail!("--min-af-indel must be in (0, 1]");
         }
     }
     if let Some(af) = cfg.iupac_min_af {
@@ -1373,7 +1373,7 @@ mod tests {
         assert_eq!(s_no_ind.indels_applied, 0);
         assert_eq!(s_no_ind.mnvs_applied, 1);
 
-        // --indel-min-af 0.75 drops AF=0.6/0.7 indels; --include-filtered brings in pos 18 C>T.
+        // --min-af-indel 0.75 drops AF=0.6/0.7 indels; --include-filtered brings in pos 18 C>T.
         let hi_ind_fa = dir.join("hi_ind.fa");
         let cfg_hi = ConsensusConfig {
             indel_min_af: Some(0.75),

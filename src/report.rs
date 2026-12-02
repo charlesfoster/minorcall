@@ -88,6 +88,8 @@ impl Style {
 
 /// Observed/nominal base-error ratio beyond which the report comments (either way).
 const QUALITY_RATIO_WARN: f64 = 2.0;
+/// Allele-fraction floors below this get the single-sample confirmation warning.
+const ULTRA_LOW_FLOOR: f64 = 0.005;
 
 /// Thousands-separated integer, e.g. `282,760`.
 pub fn thousands(value: u64) -> String {
@@ -202,7 +204,6 @@ pub struct Report<'a> {
     pub call_indels: bool,
     pub emit_filtered: bool,
     pub max_indel_len: usize,
-    pub profile: Option<crate::profile::Profile>,
     /// Allele-fraction floors in force (0 = off).
     pub min_af: f64,
     pub min_af_indel: f64,
@@ -545,28 +546,21 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             Vec::new(),
         );
     }
-    if let Some(profile) = report.profile {
+    let floor = report.min_af.min(report.min_af_indel);
+    if floor > 0.0 && floor < ULTRA_LOW_FLOOR {
         notices.push((
             format!(
-                "{} Profile {}: {}",
-                style.info(),
-                profile.name(),
-                profile.description()
+                "{} Ultra-low-frequency calls from one sample need confirming",
+                style.warn()
             ),
             vec![
-                "Same statistical model; the profile only sets the allele-fraction floor (LOW_AF)."
+                "Single-sample calls below 0.5% include recurrent site-specific artefacts (RT-PCR, \
+                 polymerase and sequencing hotspots at a constant 0.2-0.9%). They look like real minor \
+                 variants in any one sample, for every variant caller. Confirm them with replicate \
+                 libraries or a negative-control sample before relying on them."
                     .to_owned(),
             ],
         ));
-        if let Some(caution) = profile.caution() {
-            notices.push((
-                format!(
-                    "{} Ultra-low-frequency calls from one sample need confirming",
-                    style.warn()
-                ),
-                vec![caution.to_owned()],
-            ));
-        }
     }
     let floored = s.af_bands.removed_by_floor_snv + s.af_bands.removed_by_floor_indel;
     if (report.min_af > 0.0 || report.min_af_indel > 0.0) && floored > 0 {
@@ -619,7 +613,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
                 ),
                 vec![
                     format!(
-                        "A 1% floor (--min-af 0.01, or --profile within-host) would leave {} of them.",
+                        "A 1% floor (--min-af 0.01) would leave {} of them.",
                         thousands(total - n)
                     ),
                     "Calls this rare are mostly amplification, polymerase and sequencing errors; a single sample cannot separate them from real minor variants, for any caller.".to_owned(),
@@ -861,7 +855,6 @@ mod tests {
             call_indels: true,
             emit_filtered: false,
             max_indel_len: 50,
-            profile: None,
             min_af: 0.0,
             min_af_indel: 0.0,
             output: Some(output),
@@ -902,29 +895,27 @@ mod tests {
     }
 
     #[test]
-    fn default_report_has_no_floor_or_profile_notice() {
+    fn default_report_has_no_floor_notice() {
         let s = summary();
         let output = PathBuf::from("out.vcf");
         let text = render(&report(&s, &output), &Style::plain());
-        for absent in ["floor", "Profile", "below 1%"] {
+        for absent in ["floor", "need confirming", "below 1%"] {
             assert!(!text.contains(absent), "{absent:?} in:\n{text}");
         }
     }
 
     #[test]
-    fn floor_profile_and_low_af_crowding_are_reported_plainly() {
+    fn floor_and_low_af_crowding_are_reported_plainly() {
         let mut s = summary();
         s.callable_reference_bases = 10_000;
         s.af_bands.snv[1] = 4;
         s.af_bands.removed_by_floor_snv = 7;
         let output = PathBuf::from("out.vcf");
         let mut r = report(&s, &output);
-        r.profile = Some(crate::profile::Profile::UltraLow);
         r.min_af = 0.0025;
         r.min_af_indel = 0.005;
         let text = render(&r, &Style::plain());
         for expected in [
-            "Profile ultra-low",
             "7 otherwise passing alleles below the SNV 0.25%, indel 0.5% allele-fraction floor (LOW_AF)",
             "need confirming",
             "every variant caller",
@@ -934,11 +925,9 @@ mod tests {
             assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
         }
         let mut within = report(&s, &output);
-        within.profile = Some(crate::profile::Profile::WithinHost);
         within.min_af = 0.01;
         within.min_af_indel = 0.01;
         let text = render(&within, &Style::plain());
-        assert!(text.contains("Profile within-host"), "{text}");
         assert!(!text.contains("need confirming"), "{text}");
         assert!(!text.contains("lie below 1%"), "{text}");
     }

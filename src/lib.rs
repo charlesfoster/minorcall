@@ -31,7 +31,6 @@ mod linkage;
 pub mod noise_floor;
 mod pileup;
 pub mod preflight;
-pub mod profile;
 mod read_identity;
 pub mod reconstruct;
 mod reference;

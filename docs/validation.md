@@ -465,7 +465,7 @@ On the public influenza mixtures the reference is CDS-only, so reads starting at
 
 ## Allele-fraction floors, profiles and the noise-floor question
 
-`--min-af` / `--min-af-indel` add `LOW_AF`, and `--profile surveillance|within-host|ultra-low` sets the floors (5%; 1%; SNV 0.25% and indel 0.5%). The floors default to zero, so with no flag no record is labelled `LOW_AF`.
+`--min-af` / `--min-af-indel` add `LOW_AF`. The floors default to zero, so with no flag no record is labelled `LOW_AF`.
 
 **Data.** 14 injected-error simulator datasets (7 presets x 2 seeds, 10 kb; 140 truth SNVs, 126 truth indels; the oracle names the cause of each false positive) and 9 influenza mixtures with truth (copy number 10^3/10^5/10^7 x expected 0.39/3.1/50%; 387 truth SNVs). Floors were applied post hoc to PASS calls of a `--no-default-filter` run; LoFreq is its default PASS output with `lofreq indelqual`. Cells are true positives / false positives per dataset / precision / F1. Counts are small (simulator SNVs: 140), so differences of a few calls are not significant.
 

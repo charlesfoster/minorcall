@@ -3,7 +3,6 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use minorcall::artifact::StrandTest;
 use minorcall::noise_floor;
 use minorcall::preflight::{BaseQualities, Platform, ReadDetection};
-use minorcall::profile::{self, Profile};
 use minorcall::report::{self, Report, Style};
 use minorcall::ReadKind;
 use minorcall::{call_to_vcf_with_progress, CallerConfig, OutputFormat, ProgressEvent, Stage};
@@ -13,51 +12,25 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, ValueEnum)]
-enum ProfileArg {
-    /// >= 5% allele fraction (consensus and transmission)
-    Surveillance,
-    /// >= 1% allele fraction (within-host minor variants)
-    WithinHost,
-    /// >= 0.25% SNV / 0.5% indel (confirm with replicates or a control)
-    ///
-    /// Single-sample calls here include recurrent site-specific artefacts that look like real
-    /// minor variants for every caller; confirm with replicates or a negative control.
-    UltraLow,
-}
-
-impl From<ProfileArg> for Profile {
-    fn from(arg: ProfileArg) -> Self {
-        match arg {
-            ProfileArg::Surveillance => Profile::Surveillance,
-            ProfileArg::WithinHost => Profile::WithinHost,
-            ProfileArg::UltraLow => Profile::UltraLow,
-        }
-    }
-}
-
 /// `--platform`: the kind of reads, which picks the error models.
 #[derive(Clone, Copy, ValueEnum)]
 enum PlatformArg {
-    /// First rule that applies: paired reads are Illumina; read-group PL (ONT, PACBIO, ILLUMINA);
-    /// minimap2 preset in @PG (map-ont, lr:hq = ONT; map-hifi, map-pb = HiFi); median aligned
-    /// length over 1 kb = long; else long at 2 or more indels per aligned kb, counting only indel
-    /// alleles in under half of the reads spanning them, when the 20 most frequent indel positions
-    /// hold under half of those
+    /// Detect from the BAM: read groups, aligner preset, read pairing, read length and indel
+    /// rate. The report says what was chosen and why
     Auto,
-    /// Short accurate reads: Illumina models
+    /// Illumina and other short, accurate reads
     Illumina,
-    /// Oxford Nanopore reads, chemistry not given: long-read models
+    /// Oxford Nanopore; chemistry from the basecall model in the read groups, else R9 settings
     Ont,
-    /// Oxford Nanopore R9.4.1 (or earlier) reads: long-read models, settings for R9
+    /// Oxford Nanopore R9.4.1 or earlier
     #[value(name = "ont-r9")]
     OntR9,
-    /// Oxford Nanopore R10.4.1 (or later) reads: long-read models, settings for R10
+    /// Oxford Nanopore R10.4.1 or later
     #[value(name = "ont-r10")]
     OntR10,
-    /// PacBio HiFi reads: long-read models
+    /// PacBio HiFi
     Hifi,
-    /// PacBio continuous long reads (CLR) and other PacBio reads with frequent indel errors
+    /// PacBio CLR and other PacBio reads with frequent indel errors
     Clr,
 }
 
@@ -96,7 +69,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Call SNVs and optional indels from one indexed BAM.
+    /// Call low-frequency SNVs and indels from one indexed BAM.
     Call(Box<CallArgs>),
     /// Keep alleles that PASS across technical replicates of one sample.
     ///
@@ -127,12 +100,11 @@ enum Command {
     /// `--bam` adds the residues molecules actually show at each codon, and `--haplotypes`
     /// applies the alleles of each `minorcall haplotype` or `minorcall reconstruct` result together.
     Annotate(AnnotateArgs),
-    /// Build a consensus FASTA genome from called variants (and optional BAM depth masking).
+    /// Build a consensus FASTA from called variants.
     ///
-    /// Applies VCF variants reaching --min-af (respecting AFALL on SNVs with spanning deletions),
-    /// optionally emits frequency-driven IUPAC ambiguity codes (--iupac-min-af), masks low-depth
-    /// positions when --bam is given (and any --mask BED intervals), and optionally writes a UCSC
-    /// liftover --chain file.
+    /// Applies the variants at or above --min-af (on SNVs inside a spanning deletion, AFALL), and
+    /// optionally writes IUPAC codes where two alleles reach --iupac-min-af, masks sites below
+    /// --min-depth in --bam and any --mask intervals, and writes a UCSC --chain liftover file.
     Consensus(ConsensusArgs),
 }
 
@@ -187,7 +159,8 @@ struct AnnotateArgs {
     /// Phasing method used with `--phase`.
     #[arg(long, value_enum, default_value = "haplotype")]
     phase_mode: PhaseModeArg,
-    /// Sequencing platform for `--bam` (short vs long reads, window span, split-read and near-indel filtering).
+    /// Sequencing platform of --bam. Long reads change the phasing window and
+    /// skip bases beside a split-read join or an indel of the same read.
     #[arg(long, value_enum, default_value = "auto")]
     platform: PlatformArg,
     /// BED of primer intervals to mask at read ends when reading `--bam`.
@@ -247,7 +220,7 @@ struct HaplotypeArgs {
     /// long reads the default is four times the median aligned read length, clamped to 2000-5000.
     #[arg(long)]
     max_span: Option<i64>,
-    /// Sequencing platform. Long reads (ont, hifi) skip bases beside the join of a split read and
+    /// Sequencing platform. Long reads skip bases beside a split-read join and
     /// substitutions within two bases of an indel of the same read, and widen the default
     /// --max-span.
     #[arg(long, value_enum, default_value = "auto")]
@@ -303,7 +276,7 @@ struct ReconstructArgs {
     /// times the median aligned read length, clamped to 2000-5000.
     #[arg(long)]
     max_span: Option<i64>,
-    /// Sequencing platform. Long reads (ont, hifi) skip bases beside the join of a split read and
+    /// Sequencing platform. Long reads skip bases beside a split-read join and
     /// substitutions within two bases of an indel of the same read, and change the defaults of
     /// --max-span, --min-haplotype-fraction and --fasta-mode.
     #[arg(long, value_enum, default_value = "auto")]
@@ -390,9 +363,9 @@ enum MaskCharArg {
 
 #[derive(Copy, Clone, ValueEnum)]
 enum AmbiguousIndelArg {
-    /// Keep reference when an indel falls between --iupac-min-af and --indel-min-af
+    /// Keep reference when an indel falls between --iupac-min-af and --min-af-indel
     Skip,
-    /// Mask the affected bases with --mask-char when an indel falls between --iupac-min-af and --indel-min-af
+    /// Mask the affected bases with --mask-char when an indel falls between --iupac-min-af and --min-af-indel
     Mask,
 }
 
@@ -404,24 +377,24 @@ struct ConsensusArgs {
     /// Input VCF, VCF.GZ or BCF (PASS alleles are used by default).
     #[arg(long, required = true, help_heading = "Input and output")]
     vcf: PathBuf,
-    /// Optional coordinate-sorted, indexed BAM for low-depth masking and coverage metrics.
+    /// Coordinate-sorted, indexed BAM, for low-depth masking and coverage metrics.
     #[arg(short, long, help_heading = "Input and output")]
     bam: Option<PathBuf>,
-    /// Optional BED of intervals to mask (0-based half-open).
+    /// BED of intervals to mask.
     #[arg(long, help_heading = "Masking and ambiguity")]
     mask: Option<PathBuf>,
     /// Output consensus FASTA path; '-' writes FASTA to stdout.
     #[arg(short, long, required = true, help_heading = "Input and output")]
     output: PathBuf,
-    /// Optional path to write a UCSC chain liftover file mapping reference to consensus ('-' for stdout).
+    /// Write a UCSC chain file lifting reference coordinates over to the consensus ('-' for stdout).
     #[arg(short, long, help_heading = "Input and output")]
     chain: Option<PathBuf>,
-    /// Minimum allele fraction to apply a variant [default: 0.5].
+    /// Minimum allele fraction to apply a variant.
     #[arg(long, default_value_t = 0.5, help_heading = "Variant selection")]
     min_af: f64,
-    /// Minimum allele fraction for indels [default: same as --min-af].
+    /// Minimum allele fraction to apply an indel [default: --min-af].
     #[arg(long, help_heading = "Variant selection")]
-    indel_min_af: Option<f64>,
+    min_af_indel: Option<f64>,
     /// Apply SNVs (and length-preserving MNVs) only; skip insertions and deletions.
     #[arg(long, help_heading = "Variant selection")]
     no_indels: bool,
@@ -434,7 +407,7 @@ struct ConsensusArgs {
     /// Emit IUPAC ambiguity codes at unmasked SNVs where at least two alleles reach this fraction.
     #[arg(long, value_name = "F", help_heading = "Masking and ambiguity")]
     iupac_min_af: Option<f64>,
-    /// Handling of indels between --iupac-min-af and --indel-min-af.
+    /// What to do with an indel between --iupac-min-af and --min-af-indel.
     #[arg(long, value_enum, default_value = "skip", help_heading = "Masking and ambiguity")]
     ambiguous_indel: AmbiguousIndelArg,
     /// Character used at masked sites ('N', '-', or 'lower' for lowercase reference).
@@ -452,7 +425,8 @@ struct ConsensusArgs {
     /// Include reads marked as duplicates when reading --bam.
     #[arg(long, help_heading = "Read filters (--bam)")]
     include_duplicates: bool,
-    /// Sequencing platform when reading --bam (affects default --min-baseq and junction/indel masking).
+    /// Sequencing platform of --bam; sets the default --min-baseq and the
+    /// long-read masking beside split-read joins and indels.
     #[arg(long, value_enum, default_value = "auto", help_heading = "Read filters (--bam)")]
     platform: PlatformArg,
     /// BED of primer intervals to mask at read ends when reading --bam.
@@ -533,17 +507,13 @@ struct CallArgs {
     /// positions.
     #[arg(long, help_heading = "Targeting")]
     primers: Option<PathBuf>,
-    /// Negative/reference control BAM (repeatable); related samples can remove real shared alleles.
+    /// Control BAM that cannot carry the sample's variants (repeatable).
     ///
-    /// A control prepared like the sample that cannot contain its variants (a reference stock, a
-    /// negative or pre-treatment sample), aligned to the same reference. Alleles that pass in the
-    /// sample and that a control also carries at a comparable fraction are filtered IN_CONTROL.
-    /// Repeat for several controls. Never use a related sample: variants it shares with the sample
-    /// would be removed. On long reads, indels of one or two bases below 40% (30% on R10 outside
-    /// homopolymers) PASS only where a
-    /// control is deep enough to clear them (CTRL=absent), their reads are those of one
-    /// haplotype (HLINK), or in a homopolymer run the run lengths all reads show carry them
-    /// (RLAF); otherwise they are filtered SMALL_INDEL_NEEDS_CONTROL.
+    /// A reference stock, a negative or a pre-treatment sample, prepared like the sample and
+    /// aligned to the same reference. Alleles a control also carries at a comparable fraction are
+    /// filtered IN_CONTROL. Never use a related sample: the variants it shares would be removed. On
+    /// long reads a control also lets 1-2 base indels below 40% (30% on R10 outside homopolymers)
+    /// pass; see SMALL_INDEL_NEEDS_CONTROL in docs/output-fields.md.
     #[arg(long, value_name = "BAM", help_heading = "Control samples")]
     control: Vec<PathBuf>,
     /// Minimum mapping quality.
@@ -564,27 +534,18 @@ struct CallArgs {
     /// Include reads marked as duplicates.
     #[arg(long, help_heading = "Read and call filters")]
     include_duplicates: bool,
-    /// Minimum PASS allele fraction, e.g. 0.01 for 1% (overrides --profile).
+    /// Minimum allele fraction to PASS, e.g. 0.01 for 1% [default: off].
     ///
-    /// Alleles below it are labelled LOW_AF and do not PASS; nothing else about the call changes.
-    /// Default 0 (off).
-    #[arg(long, help_heading = "Calling goals")]
+    /// Alleles below it are filtered LOW_AF; nothing else about the call changes. Below 0.5%,
+    /// single-sample calls include recurrent site-specific artefacts that look like real minor
+    /// variants for every caller: confirm them with replicates or a control.
+    #[arg(long, help_heading = "Allele-fraction floor")]
     min_af: Option<f64>,
-    /// Minimum PASS allele fraction for indels (overrides --min-af for indels).
-    ///
-    /// For when the indel floor should differ from the SNV floor (--profile ultra-low uses 0.5%
-    /// for indels and 0.25% for SNVs).
-    #[arg(long, help_heading = "Calling goals")]
+    /// Minimum allele fraction for an indel to PASS [default: --min-af].
+    #[arg(long, help_heading = "Allele-fraction floor")]
     min_af_indel: Option<f64>,
-    /// Preset allele-fraction floor bundle (explicit flags override).
-    ///
-    /// Documented bundle of allele-fraction floors for a goal (surveillance 5%, within-host 1%,
-    /// ultra-low 0.25% SNV / 0.5% indel); the statistical model is the same.
-    #[arg(long, value_enum, help_heading = "Calling goals")]
-    profile: Option<ProfileArg>,
-    /// Sequencing platform. Long reads (ont, hifi): no BAQ, bases beside the join of a split read
-    /// skipped, default --min-baseq 20, and the long-read indel filters. The report states the
-    /// platform taken, why, and the measured indel rate.
+    /// Sequencing platform: picks short- or long-read models. The report says which, why, and the
+    /// measured indel rate.
     #[arg(
         long,
         value_enum,
@@ -622,18 +583,18 @@ struct CallArgs {
     /// in a mixed population.
     #[arg(long, value_name = "F", help_heading = "Genotype (advanced)")]
     genotype_min_af: Option<f64>,
-    /// Write filtered candidates alongside PASS records.
+    /// Also write filtered candidates, with their FILTER reasons.
     ///
-    /// Also needed to keep filtered candidates in the evidence of `minorcall replicates`.
+    /// Needed for `minorcall replicates` to count filtered evidence (NSEEN).
     #[arg(long, help_heading = "Performance and output")]
     no_default_filter: bool,
     /// Suppress terminal output on success (errors still print).
     #[arg(short, long, help_heading = "Performance and output")]
     quiet: bool,
-    /// Print full report explanations to the terminal (always saved to OUTPUT.log).
+    /// Print the full report, with explanations, to the terminal.
     ///
-    /// By default the terminal shows the headlines and the full report, with the explanation under
-    /// each note, is written to OUTPUT.log.
+    /// By default the terminal shows the headlines; the full report is always written to
+    /// OUTPUT.log.
     #[arg(short, long, help_heading = "Performance and output")]
     verbose: bool,
     /// Disable coloured terminal output (also respects NO_COLOR).
@@ -654,7 +615,7 @@ struct CallArgs {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse_from(normalize_legacy_args(std::env::args_os()));
+    let cli = Cli::parse();
     match cli.command {
         Command::Call(args) => run_call(*args),
         Command::Replicates(args) => run_replicates(args),
@@ -830,7 +791,7 @@ fn run_consensus(args: ConsensusArgs) -> Result<()> {
         primers: args.primers,
         chain: args.chain,
         min_af: args.min_af,
-        indel_min_af: args.indel_min_af,
+        indel_min_af: args.min_af_indel,
         no_indels: args.no_indels,
         include_filtered: args.include_filtered,
         min_depth: args.min_depth,
@@ -873,25 +834,6 @@ fn run_replicates(args: ReplicatesArgs) -> Result<()> {
     Ok(())
 }
 
-fn normalize_legacy_args<I>(args: I) -> Vec<std::ffi::OsString>
-where
-    I: IntoIterator<Item = std::ffi::OsString>,
-{
-    let mut args: Vec<_> = args.into_iter().collect();
-    if args.len() > 1 {
-        let first = args[1].to_string_lossy();
-        let is_command = matches!(
-            first.as_ref(),
-            "call" | "replicates" | "haplotype" | "reconstruct" | "annotate" | "consensus"
-        );
-        let is_global_help = matches!(first.as_ref(), "--help" | "-h" | "--version" | "-V");
-        if !is_command && !is_global_help {
-            args.insert(1, "call".into());
-        }
-    }
-    args
-}
-
 /// Strand test settings.
 fn artifact_settings(a: &minorcall::artifact::ArtifactConfig) -> serde_json::Value {
     serde_json::json!({
@@ -914,14 +856,13 @@ fn run_call(args: CallArgs) -> Result<()> {
             );
         }
     }
-    if let Some(value) = args.min_af {
-        profile::validate_floor("--min-af", value)?;
+    for (name, value) in [("--min-af", args.min_af), ("--min-af-indel", args.min_af_indel)] {
+        if value.is_some_and(|v| !v.is_finite() || !(0.0..1.0).contains(&v)) {
+            bail!("{name} must be a fraction in [0, 1), for example 0.01 for 1%");
+        }
     }
-    if let Some(value) = args.min_af_indel {
-        profile::validate_floor("--min-af-indel", value)?;
-    }
-    let chosen_profile: Option<Profile> = args.profile.map(Into::into);
-    let floors = profile::resolve_floors(chosen_profile, args.min_af, args.min_af_indel);
+    let min_af = args.min_af.unwrap_or(0.0);
+    let min_af_indel = args.min_af_indel.unwrap_or(min_af);
     let reference = args
         .reference
         .ok_or_else(|| anyhow::anyhow!("--reference is required"))?;
@@ -1011,10 +952,9 @@ fn run_call(args: CallArgs) -> Result<()> {
         linkage_rescue: !args.disable_linkage_rescue,
         emit_filtered: args.no_default_filter,
         output_format,
-        min_af: floors.snv,
-        min_af_indel: floors.indel,
+        min_af,
+        min_af_indel,
         genotype_min_af: args.genotype_min_af,
-        profile: chosen_profile.map(Profile::name),
         artifact: minorcall::artifact::ArtifactConfig {
             strand_test: match args.strand_test {
                 StrandTestArg::Fisher => StrandTest::Fisher,
@@ -1139,7 +1079,6 @@ fn run_call(args: CallArgs) -> Result<()> {
                 "emit_filtered": cfg.emit_filtered,
                 "min_af": cfg.min_af, "min_af_indel": cfg.min_af_indel,
                 "genotype_min_af": cfg.genotype_min_af,
-                "profile": cfg.profile,
                 "exclude_duplicates": cfg.exclude_duplicates,
                 "bonferroni_tests": summary.tested_reference_bases * 3,
                 "indel_bonferroni_tests": if cfg.call_indels { Some(summary.tested_reference_bases * minorcall::INDEL_TESTS_PER_SITE) } else { None },
@@ -1177,7 +1116,6 @@ fn run_call(args: CallArgs) -> Result<()> {
                 call_indels: cfg.call_indels,
                 emit_filtered: cfg.emit_filtered,
                 max_indel_len: cfg.max_indel_len,
-                profile: chosen_profile,
                 min_af: cfg.min_af,
                 min_af_indel: cfg.min_af_indel,
                 output: (!stdout_output).then_some(output.as_path()),
