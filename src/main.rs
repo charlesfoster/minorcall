@@ -276,10 +276,12 @@ struct ReconstructArgs {
     /// Include reads marked as duplicates.
     #[arg(long)]
     include_duplicates: bool,
-    /// Maximum window span in bp [default: 1000 short reads; 4x median length (2000-5000) long reads].
+    /// Maximum window span in bp [default: 1000 short reads; long reads: see below].
     ///
     /// The widest stretch of reference one window may cover. For long reads the default is four
-    /// times the median aligned read length, clamped to 2000-5000.
+    /// times the median aligned read length (2000 to 5000), widened to the span that the 500
+    /// longest reads reach (the longest twentieth of fewer than 10,000 reads), so whole amplicons
+    /// are phased over their whole length when enough reads cover them end to end.
     #[arg(long)]
     max_span: Option<i64>,
     /// Sequencing platform. Long reads skip bases beside a split-read join and
@@ -708,16 +710,27 @@ fn long_reads(platform: &PlatformArg, bam: &std::path::Path, quiet: bool) -> Res
 fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
     let detection = long_reads(&args.platform, &args.bam, args.quiet)?;
     let long_reads = detection.reads == ReadKind::Long;
+    let window = match (args.max_span, long_reads) {
+        (None, true) => {
+            let w = minorcall::preflight::reconstruct_window(&args.bam)?;
+            if !args.quiet && w.spanning > 0 {
+                eprintln!(
+                    "  Window: {} bp, the span the {} longest of {} reads reach (--max-span to change)",
+                    w.span, w.spanning, w.reads
+                );
+            } else if !args.quiet {
+                eprintln!("  Window: {} bp, four times the median read length, 2000 to 5000 (--max-span to change)", w.span);
+            }
+            Some(w.span)
+        }
+        (span, _) => span,
+    };
     let cfg = minorcall::reconstruct::ReconstructConfig {
         reads: minorcall::haplotype::HaplotypeConfig {
             min_mapq: args.min_mapq,
             min_baseq: detection.qualities.effective_min_baseq(args.min_baseq),
             exclude_duplicates: !args.include_duplicates,
-            max_span: match (args.max_span, long_reads) {
-                (Some(span), _) => span,
-                (None, true) => minorcall::preflight::long_read_window(&args.bam)?,
-                (None, false) => 1000,
-            },
+            max_span: window.unwrap_or(1000),
             min_molecules: args.min_molecules,
             min_haplotype_molecules: args.min_haplotype_molecules,
             min_haplotype_fraction: args

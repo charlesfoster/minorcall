@@ -1419,7 +1419,8 @@ pub fn annotate(
         }
         let (table, _file) = crate::vcf_io::TemporaryVcf::create()?;
         let max_span = match (long_reads, opts.phase_mode) {
-            (true, _) => crate::preflight::long_read_window(bam_path)?,
+            (true, PhaseMode::Haplotype) => crate::preflight::long_read_window(bam_path)?,
+            (true, PhaseMode::Reconstruct) => crate::preflight::reconstruct_window(bam_path)?.span,
             (false, PhaseMode::Haplotype) => 500,
             (false, PhaseMode::Reconstruct) => 1000,
         };

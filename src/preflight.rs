@@ -173,6 +173,21 @@ mod tests {
             "unknown"
         );
     }
+
+    #[test]
+    fn reconstruct_window_widens_only_to_what_enough_reads_reach() {
+        // 12,000 fragments of 1 kb and 600 whole 9 kb amplicons: the 500th longest read spans 9 kb.
+        let mut spans = vec![1_000; 12_000];
+        spans.extend(vec![9_000; 600]);
+        let window = ReconstructWindow { span: 9_000, reads: 12_600, spanning: 500 };
+        assert_eq!(widest_spanned(4_000, spans), window);
+        // 400 whole amplicons are too few: the median rule stands.
+        let mut spans = vec![1_000; 10_000];
+        spans.extend(vec![9_000; 400]);
+        assert_eq!(widest_spanned(4_000, spans).span, 4_000);
+        // A small library takes its longest twentieth.
+        assert_eq!(widest_spanned(2_000, vec![9_000; 300]).span, 9_000);
+    }
 }
 
 /// Primary alignments looked at to tell the kind of reads.
@@ -911,10 +926,17 @@ const RECURRING_POSITIONS: usize = 20;
 
 /// Median reference span of the first primary alignments of `bam_path`.
 pub fn median_aligned_length(bam_path: &Path) -> Result<i64> {
+    let mut spans = primary_spans(bam_path, READ_KIND_SAMPLE)?;
+    spans.sort_unstable();
+    Ok(spans.get(spans.len() / 2).copied().unwrap_or(0))
+}
+
+/// Reference spans of the first `limit` primary alignments of `bam_path`.
+fn primary_spans(bam_path: &Path, limit: usize) -> Result<Vec<i64>> {
     let mut reader = bam::Reader::from_path(bam_path)?;
     let mut spans: Vec<i64> = Vec::new();
     let mut record = bam::Record::new();
-    while spans.len() < READ_KIND_SAMPLE {
+    while spans.len() < limit {
         match reader.read(&mut record) {
             Some(Ok(())) => {}
             Some(Err(e)) => return Err(e.into()),
@@ -932,13 +954,48 @@ pub fn median_aligned_length(bam_path: &Path) -> Result<i64> {
                 .sum(),
         );
     }
-    spans.sort_unstable();
-    Ok(spans.get(spans.len() / 2).copied().unwrap_or(0))
+    Ok(spans)
 }
 
 /// Default `--max-span` for long-read phasing (`4x median aligned read length`, clamped to 2000-5000).
 pub fn long_read_window(bam_path: &Path) -> Result<i64> {
     Ok((4 * median_aligned_length(bam_path)?).clamp(2000, 5000))
+}
+
+/// Reads that must reach across a long-read `reconstruct` window before it widens past
+/// [`long_read_window`]: enough to see a 1% haplotype several times on reads that span it.
+const SPANNING_READS: usize = 500;
+/// Primary alignments read at most to choose the `reconstruct` window.
+const WINDOW_SAMPLE: usize = 2_000_000;
+
+/// The default long-read `reconstruct` window and what set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReconstructWindow {
+    pub span: i64,
+    /// Primary alignments read.
+    pub reads: usize,
+    /// How many of them reach across `span`; 0 when the median rule set it.
+    pub spanning: usize,
+}
+
+/// Default `--max-span` for long-read `reconstruct`: [`long_read_window`], widened to the length
+/// the 500 longest alignments reach (the longest twentieth when there are fewer than 10,000).
+/// Amplicons sequenced whole are then phased over their whole length even when most reads are
+/// fragments of them, while libraries without such reads keep the median rule.
+pub fn reconstruct_window(bam_path: &Path) -> Result<ReconstructWindow> {
+    let base = long_read_window(bam_path)?;
+    let spans = primary_spans(bam_path, WINDOW_SAMPLE)?;
+    Ok(widest_spanned(base, spans))
+}
+
+fn widest_spanned(base: i64, mut spans: Vec<i64>) -> ReconstructWindow {
+    let reads = spans.len();
+    spans.sort_unstable_by(|a, b| b.cmp(a));
+    let rank = SPANNING_READS.min((reads / 20).max(1));
+    match spans.get(rank - 1) {
+        Some(&reach) if reach > base => ReconstructWindow { span: reach, reads, spanning: rank },
+        _ => ReconstructWindow { span: base, reads, spanning: 0 },
+    }
 }
 
 /// Signs that the reads are amplicons, and of whether their primers were clipped.
