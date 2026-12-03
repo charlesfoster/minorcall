@@ -105,6 +105,15 @@ pub(crate) fn extra_threads(workers: usize) -> usize {
     (cores / workers.max(1)).saturating_sub(1).min(3)
 }
 
+/// Give `reader` the [`extra_threads`] of a run with `workers` workers. When the cores leave none
+/// over it keeps the single-threaded reader: htslib panics on a thread count of zero.
+pub(crate) fn set_extra_threads(reader: &mut impl rust_htslib::bam::Read, workers: usize) {
+    let n = extra_threads(workers);
+    if n > 0 {
+        let _ = reader.set_threads(n);
+    }
+}
+
 /// Whether `qpos` lies within `margin` query bases of an internal alignment indel.
 pub(crate) fn beside_indel(record: &Record, qpos: usize, margin: usize) -> bool {
     if margin == 0 {

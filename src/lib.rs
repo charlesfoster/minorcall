@@ -405,7 +405,7 @@ fn run_workers(
             scope.spawn(move || {
                 let open = || -> Result<_> {
                     let mut reader = bam::IndexedReader::from_path(run.bam_path)?;
-                    let _ = reader.set_threads(bam_io::extra_threads(workers));
+                    bam_io::set_extra_threads(&mut reader, workers);
                     let controls = run
                         .cfg
                         .controls

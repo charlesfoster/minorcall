@@ -34,7 +34,7 @@ use crate::snv_model::{
     VARIANT_SITE_COUNT, VARIANT_SITE_FRACTION,
 };
 use anyhow::{Context, Result};
-use rust_htslib::bam::{self, Read as _};
+use rust_htslib::bam;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -398,7 +398,7 @@ fn count_chunks(
                 scope.spawn(move || -> Result<WorkerCounts> {
                     let mut reader = bam::IndexedReader::from_path(bam_path)
                         .context("opening BAM for the SNV context model")?;
-                    let _ = reader.set_threads(bam_io::extra_threads(workers));
+                    bam_io::set_extra_threads(&mut reader, workers);
                     let mut folds = vec![FoldCounts::new(); FOLDS];
                     let mut majority = Vec::new();
                     loop {
@@ -1229,7 +1229,7 @@ fn site_statistics(
                 scope.spawn(move || -> Result<Vec<Chunked>> {
                     let mut reader = bam::IndexedReader::from_path(bam_path)
                         .context("opening BAM for the SNV context model")?;
-                    let _ = reader.set_threads(bam_io::extra_threads(workers));
+                    bam_io::set_extra_threads(&mut reader, workers);
                     let mut mine = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);

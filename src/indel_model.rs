@@ -723,7 +723,7 @@ fn scan_all(
     let work = || -> Result<Vec<(usize, Scan)>> {
         let mut reader = bam::IndexedReader::from_path(bam_path)
             .with_context(|| format!("opening indexed BAM {}", bam_path.display()))?;
-        let _ = reader.set_threads(crate::bam_io::extra_threads(cfg.threads));
+        crate::bam_io::set_extra_threads(&mut reader, cfg.threads);
         let mut mine = Vec::new();
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
