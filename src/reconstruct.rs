@@ -114,6 +114,9 @@ pub struct ReconstructSummary {
     pub small_indels: usize,
     pub assigned_reads: usize,
     pub unassigned_reads: usize,
+    /// Blocks that reached `--max-haplotypes`, and that limit.
+    pub capped: usize,
+    pub max_haplotypes: usize,
 }
 
 /// Distinct molecule patterns over a component's alleles (0 reference, 1 alternate, 2 not informed),
@@ -2352,6 +2355,64 @@ struct Block {
     /// Long reads: for each row, the stretch of `sites` (indices, half-open) where it can be told
     /// from more frequent haplotypes; its consensus sequence covers only that. Empty: everywhere.
     told: Vec<(usize, usize)>,
+}
+
+/// Where a block's haplotype sits among the more frequent ones (rows in decreasing frequency).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Relation {
+    /// The nearest more frequent haplotype (fewest differing sites; the more frequent on a tie).
+    parent: Option<usize>,
+    /// A recombinant: the haplotype giving its 5' sites, the one giving its 3' sites, and the first
+    /// site taken from the latter.
+    recombinant: Option<(usize, usize, usize)>,
+    /// Its frequency plus that of every haplotype placed below it; a recombinant's is not passed on.
+    clade: f64,
+}
+
+/// Relates each haplotype of a block to the more frequent ones. One join between two of them,
+/// plus at most one difference (an error), makes it a recombinant when that takes fewer events
+/// than its differences from the nearest single haplotype; otherwise it sits below that nearest
+/// one. No distance is a cut-off: the differences are reported as they are.
+fn relations(rows: &[(Vec<u8>, f64, f64, f64)]) -> Vec<Relation> {
+    let n = rows.first().map_or(0, |r| r.0.len());
+    let mut rel: Vec<Relation> = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        // prefix[j][k]: sites before k where row i and row j differ.
+        let prefix: Vec<Vec<usize>> = rows[..i]
+            .iter()
+            .map(|other| {
+                let mut acc = vec![0; n + 1];
+                for k in 0..n {
+                    acc[k + 1] = acc[k] + usize::from((row.0[k] == 1) != (other.0[k] == 1));
+                }
+                acc
+            })
+            .collect();
+        let parent = (0..i).min_by_key(|&j| (prefix[j][n], j));
+        let distance = parent.map_or(0, |j| prefix[j][n]);
+        let mut best: Option<(usize, usize, usize, usize)> = None;
+        for a in 0..i {
+            for b in (0..i).filter(|&b| b != a) {
+                for k in 1..n {
+                    let m = prefix[a][k] + prefix[b][n] - prefix[b][k];
+                    if best.is_none_or(|x| m < x.0) {
+                        best = Some((m, a, b, k));
+                    }
+                }
+            }
+        }
+        let recombinant = best
+            .filter(|&(m, ..)| m <= 1 && 1 + m < distance)
+            .map(|(_, a, b, k)| (a, b, k));
+        rel.push(Relation { parent, recombinant, clade: row.1 });
+    }
+    for i in (1..rel.len()).rev() {
+        if let (None, Some(p)) = (rel[i].recombinant, rel[i].parent) {
+            let c = rel[i].clade;
+            rel[p].clade += c;
+        }
+    }
+    rel
 }
 
 const COALESCE_GAP: usize = 100;
@@ -4600,8 +4661,9 @@ pub fn run(
     );
     writeln!(
         out,
-        "block\tcontig\tfirst_pos\tlast_pos\tn_sites\tsites\thaplotype\tpattern\tmolecules\tinformative_molecules\tfrequency\tci_low\tci_high"
+        "block\tcontig\tfirst_pos\tlast_pos\tn_sites\tsites\thaplotype\tpattern\tmolecules\tinformative_molecules\tfrequency\tci_low\tci_high\tparent\tparent_alleles\tclade_frequency\trecombinant"
     )?;
+    summary.max_haplotypes = cfg.max_haplotypes;
     let mut linked = vec![false; sites.len()];
     for (n, block) in blocks.iter_mut().enumerate() {
         block
@@ -4615,20 +4677,43 @@ pub fn run(
             linked[s] = true;
         }
         summary.components += 1;
+        summary.capped += usize::from(block.rows.len() >= cfg.max_haplotypes);
+        let rel = relations(&block.rows);
+        let allele = |i: usize, to_alt: bool| {
+            let s = &members[i];
+            let (r, a) = (String::from_utf8_lossy(&s.reference), String::from_utf8_lossy(&s.alt));
+            if to_alt { format!("{}:{r}>{a}", s.pos0 + 1) } else { format!("{}:{a}>{r}", s.pos0 + 1) }
+        };
         for (rank, (bits, freq, lo, hi)) in block.rows.iter().enumerate() {
             let pattern: String = bits
                 .iter()
                 .map(|&b| if b == 1 { '1' } else { '0' })
                 .collect();
+            let r = rel[rank];
+            let (parent, changes) = match r.parent {
+                None => (".".to_owned(), ".".to_owned()),
+                Some(p) => {
+                    let from = &block.rows[p].0;
+                    let changes: Vec<String> = (0..bits.len())
+                        .filter(|&i| (bits[i] == 1) != (from[i] == 1))
+                        .map(|i| allele(i, bits[i] == 1))
+                        .collect();
+                    (format!("H{}", p + 1), if changes.is_empty() { ".".to_owned() } else { changes.join(",") })
+                }
+            };
+            let recombinant = r.recombinant.map_or(".".to_owned(), |(a, b, k)| {
+                format!("H{}/H{}:{}-{}", a + 1, b + 1, members[k - 1].pos0 + 1, members[k].pos0 + 1)
+            });
             writeln!(
                 out,
-                "{}\t{}\t{first}\t{last}\t{}\t{label}\tH{}\t{pattern}\t{}\t{}\t{freq:.6}\t{lo:.6}\t{hi:.6}",
+                "{}\t{}\t{first}\t{last}\t{}\t{label}\tH{}\t{pattern}\t{}\t{}\t{freq:.6}\t{lo:.6}\t{hi:.6}\t{parent}\t{changes}\t{:.6}\t{recombinant}",
                 n + 1,
                 block.contig,
                 members.len(),
                 rank + 1,
                 (freq * block.total).round() as usize,
                 block.total.round() as usize,
+                r.clade,
             )?;
             summary.haplotypes += 1;
         }
@@ -4706,12 +4791,38 @@ pub fn render_summary(s: &ReconstructSummary) -> String {
         s.local,
         if s.local > 0 && !s.kept_local { " (--keep-local writes them)" } else { "" },
         s.haplotypes
-    )
+    ) + &if s.capped > 0 {
+        format!(
+            "  ! {} {} the maximum of {} haplotypes (--max-haplotypes): the reads of any further haplotype went to\n    these, so their frequencies include them. Reading clade_frequency is safer than raising the limit,\n    which on real Nanopore mixtures adds near-copies and recombinants that are not in the sample.\n",
+            s.capped,
+            if s.capped == 1 { "block holds" } else { "blocks hold" },
+            s.max_haplotypes
+        )
+    } else {
+        String::new()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn haplotypes_sit_below_their_nearest_more_frequent_one_and_joins_are_recombinants() {
+        let row = |bits: [u8; 4], f: f64| (bits.to_vec(), f, 0.0, 0.0);
+        let rows = [
+            row([0, 0, 0, 0], 0.5),
+            row([1, 1, 1, 1], 0.3),
+            row([0, 0, 1, 1], 0.1), // the first one's 5' half and the second one's 3' half
+            row([0, 0, 0, 1], 0.1), // one site from the first: a near copy, not a join
+        ];
+        let rel = relations(&rows);
+        assert_eq!(rel[1].parent, Some(0));
+        assert_eq!(rel[2].recombinant, Some((0, 1, 2)));
+        assert_eq!((rel[3].parent, rel[3].recombinant), (Some(0), None));
+        // The recombinant's reads are not added to either parent's clade.
+        assert!((rel[0].clade - 0.9).abs() < 1e-9);
+    }
 
     #[test]
     fn dense_differences_count_as_several_events_and_a_smear_as_one() {

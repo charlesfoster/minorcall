@@ -186,6 +186,17 @@ A tab-separated table, one row per haplotype in each block:
 
 Writes a primary haplotype table with the same columns as `minorcall haplotype` (without an `other` pooled row; `ci_low` and `ci_high` are 95% intervals from a Poisson bootstrap over molecules, and on long reads `frequency` weights each molecule by its informed sites). On long reads, multi-allelic SNVs sharing a reference position are constrained to at most one active alternate allele per haplotype; one-base indels and noisy or homopolymer two-base indels are excluded from phasing (while remaining in consensus FASTA output), whereas sample-clean two-base non-homopolymer indels (`INFO/IEQ` at least 25, `INFO/OD/INFO/DP` at most 0.15, `INFO/HRUN` at most 2) are phased; and alleles within 10 bp of a base that at least 25% of covering reads delete are left out (a PASS deletion of 3 bp or more, or a clean two-base deletion, with no other indel allele within that window is kept). Skipped unsupported, conflicting or masked alleles are reported in the stderr summary.
 
+Four columns follow `ci_high` and relate each haplotype to the more frequent ones of its block; no distance is used as a cut-off, the differences are listed as they are:
+
+| Column | Meaning |
+|---|---|
+| `parent` | The nearest more frequent haplotype of the block (fewest differing alleles; the more frequent on a tie); `.` for the most frequent. |
+| `parent_alleles` | The alleles by which it differs from `parent`, as `pos:FROM>TO` (`TO` is this haplotype's allele). |
+| `clade_frequency` | Its `frequency` plus that of every haplotype placed below it, so a lineage's share does not depend on how finely its near-copies were resolved. A recombinant's share is not passed up. |
+| `recombinant` | `HA/HB:x-y` when the 5' alleles of more frequent haplotype `HA` and the 3' alleles of `HB`, joined between called positions `x` and `y`, explain it with at most one difference and with fewer events than its differences from `parent` (a PCR or a natural recombinant); `.` otherwise. |
+
+When a block reaches `--max-haplotypes`, the summary says so: the reads of further haplotypes then count towards the nearest of those reported, so `clade_frequency` is the safer quantity to read.
+
 Long-read admission has an ordinary support route (by default at least five expected molecules and 0.25% model frequency). A well-separated haplotype with multiple private alleles can alternatively use the lower-frequency route (by default at least ten expected molecules and a floor of 0.02%). Eligibility for that exception never raises the ordinary molecule requirement. These checks use molecule responsibilities and coverage-adjusted support, before the site weighting used for reported frequencies; likelihood, near-copy and chimera safeguards still apply. The near-copy safeguard requires a haplotype fewer than three independent events from another to hold at least 2% of the molecules; differing sites within 10 bp of each other count as one event, up to 50 bp per event, so a misalignment counts once and a long run of dense differences counts as several.
 
 With `--fasta PATH`, writes reconstructed haplotype sequences in FASTA format (80 bases per line). The default is `--fasta-mode sites` on short reads and `--fasta-mode consensus` on long reads. `sites` splices each haplotype's called alternate SNVs, deletions, and insertions into the reference slice covering its block (`[first_pos, last_pos]`). Its record header has the form:
