@@ -1942,7 +1942,8 @@ fn joined(
 }
 
 /// One past the last chain site where `hap` differs from every more frequent haplotype of `all`
-/// that reaches as far: beyond it, `hap` is a copy of one of them.
+/// that reaches as far: beyond it, `hap` is a copy of one of them. One that agrees with `hap`
+/// wherever both were followed but starts later leaves `hap` its own before that start.
 fn told_until(hap: &ChainHap, all: &[ChainHap]) -> usize {
     all.iter()
         .filter(|o| o.freq > hap.freq && o.from < hap.end() && o.end() >= hap.end())
@@ -1950,20 +1951,21 @@ fn told_until(hap: &ChainHap, all: &[ChainHap]) -> usize {
             (hap.from.max(o.from)..hap.end())
                 .rev()
                 .find(|&ci| hap.bit(ci) != o.bit(ci))
-                .map_or(hap.from + 1, |ci| ci + 1)
+                .map_or(o.from.max(hap.from + 1), |ci| ci + 1)
         })
         .fold(hap.end(), usize::min)
 }
 
 /// The first chain site from which `hap` differs from every more frequent haplotype of `all` that
-/// starts as early: before it, `hap` is a copy of one of them.
+/// starts as early: before it, `hap` is a copy of one of them. One that agrees with `hap` wherever
+/// both were followed but ends sooner leaves `hap` its own past that end.
 fn told_from(hap: &ChainHap, all: &[ChainHap]) -> usize {
     all.iter()
         .filter(|o| o.freq > hap.freq && o.from <= hap.from && hap.from < o.end())
         .map(|o| {
             (hap.from..hap.end().min(o.end()))
                 .find(|&ci| hap.bit(ci) != o.bit(ci))
-                .unwrap_or(hap.end() - 1)
+                .unwrap_or(o.end().min(hap.end() - 1))
         })
         .fold(hap.from, usize::max)
 }
@@ -4725,6 +4727,30 @@ mod tests {
         assert!(count(&dense) >= 3, "{}", count(&dense));
         // Sites more than EVENT_GAP apart are separate events.
         assert_eq!(count(&[10, 30, 50]), 3);
+    }
+
+    #[test]
+    fn haplotype_continuing_a_more_frequent_one_is_told_apart_past_its_end() {
+        let hap = |from: usize, bits: &[u8], freq: f64| ChainHap {
+            from,
+            bits: bits.to_vec(),
+            freq,
+            lo: freq,
+            hi: freq,
+            weight: 1.0,
+            windows: 2,
+            origin: (0, 0),
+            sealed: false,
+        };
+        // Chain sites 0..5 and 2..8 agree where both were followed: past site 5 the later one is
+        // its own (HCV: a 16% haplotype's sequence was cut to its last site).
+        let early = [hap(0, &[0, 1, 0, 1, 0], 0.34)];
+        assert_eq!(told_from(&hap(2, &[0, 1, 0, 1, 1, 0], 0.16), &early), 5);
+        // Mirrored: 4..10 agrees with 0..6 where both were followed, so 0..4 is its own.
+        let late = [hap(4, &[0, 1, 1, 0, 1, 0], 0.34)];
+        assert_eq!(told_until(&hap(0, &[1, 0, 0, 1, 0, 1], 0.16), &late), 4);
+        // A full copy of a more frequent haplotype is still left one site.
+        assert_eq!(told_from(&hap(1, &[1, 0, 1], 0.1), &early), 3);
     }
 
     #[test]
