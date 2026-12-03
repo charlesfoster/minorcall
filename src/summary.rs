@@ -16,6 +16,9 @@ pub struct DepthCapSummary {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct CallSummary {
     pub callable_reference_bases: u64,
+    /// Reference bases inside the targets that are neither A, C, G, T nor N (IUPAC ambiguity
+    /// codes): nothing can be called there.
+    pub ambiguous_reference_bases: u64,
     /// Callable bases with at least `--min-depth` reads; the family the tests are corrected over.
     pub tested_reference_bases: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -102,6 +105,7 @@ impl CallSummary {
 
     pub(crate) fn absorb(&mut self, other: &Self) {
         self.callable_reference_bases += other.callable_reference_bases;
+        self.ambiguous_reference_bases += other.ambiguous_reference_bases;
         self.tested_reference_bases += other.tested_reference_bases;
         self.visited_sites += other.visited_sites;
         for (&bin, &n) in &other.site_limits {

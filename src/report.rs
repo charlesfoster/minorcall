@@ -343,6 +343,16 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
 
     // Notices: each says what happened, what it means, and where to look.
     let mut notices: Vec<(String, Vec<String>)> = Vec::new();
+    if s.ambiguous_reference_bases > 0 {
+        notices.push((
+            format!(
+                "{} {} of the reference are ambiguity codes (IUPAC), where nothing can be called",
+                style.warn(),
+                plural(s.ambiguous_reference_bases, "base", "bases")
+            ),
+            vec!["A consensus written with ambiguity codes marks the mixed sites themselves: call against a majority-base consensus.".to_owned()],
+        ));
+    }
     if let Some(dc) = s.depth_capping {
         notices.push((
             format!(

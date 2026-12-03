@@ -109,22 +109,26 @@ fn validate_config(sample: &str, cfg: &CallerConfig) -> Result<()> {
     Ok(())
 }
 
-/// A/C/G/T reference bases inside the targets.
+/// A/C/G/T reference bases inside the targets, and those that are neither A/C/G/T nor N.
 fn count_callable_bases(
     order: &[String],
     reference: &Reference,
     targets: Option<&Intervals>,
-) -> u64 {
-    let mut callable = 0;
+) -> (u64, u64) {
+    let (mut callable, mut ambiguous) = (0, 0);
     for id in order {
         for (pos, &base) in reference[id].iter().enumerate() {
-            let pos = pos as u64;
-            if is_acgt(base) && targets.is_none_or(|x| x.contains(id, pos)) {
+            if !targets.is_none_or(|x| x.contains(id, pos as u64)) {
+                continue;
+            }
+            if is_acgt(base) {
                 callable += 1;
+            } else if !base.eq_ignore_ascii_case(&b'N') {
+                ambiguous += 1;
             }
         }
     }
-    callable
+    (callable, ambiguous)
 }
 
 /// The header of the BAM to call from, checked against the reference.
@@ -525,12 +529,13 @@ pub fn call_to_vcf_with_progress(
         .transpose()?
         .unwrap_or_default();
     cfg.artifact.validate()?;
-    let callable = count_callable_bases(&order, &reference, targets.as_ref());
+    let (callable, ambiguous) = count_callable_bases(&order, &reference, targets.as_ref());
     if callable == 0 {
         bail!("no callable A/C/G/T reference bases inside the target intervals");
     }
     let mut summary = CallSummary {
         callable_reference_bases: callable,
+        ambiguous_reference_bases: ambiguous,
         ..Default::default()
     };
     let bam = bam::IndexedReader::from_path(bam_path)
