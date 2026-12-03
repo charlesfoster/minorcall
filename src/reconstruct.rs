@@ -77,6 +77,7 @@ pub enum FastaMode {
 
 pub struct ReconstructConfig {
     pub reads: HaplotypeConfig,
+    /// At most this many haplotypes per linked allele group; `usize::MAX` for no limit.
     pub max_haplotypes: usize,
     /// Chance that a molecule shows the wrong base at an allele it informs (sequencing and library error).
     pub error_rate: f64,
@@ -4793,7 +4794,7 @@ pub fn render_summary(s: &ReconstructSummary) -> String {
         s.haplotypes
     ) + &if s.capped > 0 {
         format!(
-            "  ! {} {} the maximum of {} haplotypes (--max-haplotypes): the reads of any further haplotype went to\n    these, so their frequencies include them. Reading clade_frequency is safer than raising the limit,\n    which on real Nanopore mixtures adds near-copies and recombinants that are not in the sample.\n",
+            "  ! {} {} the {} haplotypes allowed by --max-haplotypes: the reads of any further haplotype went to\n    these, so their frequencies include them (clade_frequency is less affected).\n",
             s.capped,
             if s.capped == 1 { "block holds" } else { "blocks hold" },
             s.max_haplotypes

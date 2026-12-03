@@ -308,9 +308,9 @@ struct ReconstructArgs {
     /// Fraction of the molecules a haplotype needs to be reported.
     #[arg(long)]
     min_haplotype_fraction: Option<f64>,
-    /// Maximum haplotypes fitted per linked allele group.
-    #[arg(long, default_value_t = 12)]
-    max_haplotypes: usize,
+    /// At most this many haplotypes per linked allele group [default: no limit; the data decide].
+    #[arg(long)]
+    max_haplotypes: Option<usize>,
     /// Per-allele error rate (0 < rate < 1); recurrent errors can resemble rare haplotypes.
     ///
     /// Chance that a molecule shows the wrong base at an allele it informs, from sequencing and
@@ -740,7 +740,7 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
             primers: args.primers,
             tuning: detection.tuning(),
         },
-        max_haplotypes: args.max_haplotypes,
+        max_haplotypes: args.max_haplotypes.unwrap_or(usize::MAX),
         error_rate: args.error_rate,
         keep_local: args.keep_local,
         read_assignments: args.read_assignments,

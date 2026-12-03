@@ -1447,7 +1447,7 @@ pub fn annotate(
             PhaseMode::Reconstruct => {
                 let rec = crate::reconstruct::ReconstructConfig {
                     reads: phasing,
-                    max_haplotypes: 12,
+                    max_haplotypes: usize::MAX,
                     error_rate: 0.01,
                     keep_local: false,
                     read_assignments: None,
