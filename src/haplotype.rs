@@ -367,7 +367,14 @@ pub(crate) fn read_states(
     for op in rec.cigar().iter() {
         match *op {
             Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
-                segments.push((r, r + i64::from(n), q));
+                // `=`/`X` CIGARs (minimap2 --eqx, pbmm2) split an aligned stretch at every mismatch:
+                // one stretch is one segment, so the guards below see segment ends only at indels.
+                match segments.last_mut() {
+                    Some(last) if last.1 == r && last.2 + (last.1 - last.0) as usize == q => {
+                        last.1 += i64::from(n);
+                    }
+                    _ => segments.push((r, r + i64::from(n), q)),
+                }
                 r += i64::from(n);
                 q += n as usize;
             }
@@ -1006,6 +1013,37 @@ mod tests {
         );
         read_states(&err_1, &sites, reference, &long_cfg, &primers, &mut state);
         assert_eq!(state, vec![REF]);
+    }
+
+    #[test]
+    fn eqx_cigar_mismatch_reads_as_alt_on_long_reads() {
+        let reference = b"ACGTACGTACGTACGTACGTACGTACGTACGT";
+        let sites = vec![Site {
+            contig: "c".into(),
+            pos0: 10,
+            reference: vec![b'G'],
+            alt: vec![b'A'],
+            kind: Kind::Snv,
+            event: (0, Vec::new()),
+            siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
+            af: None,
+        }];
+        let cfg = HaplotypeConfig {
+            long_reads: true,
+            ..HaplotypeConfig::default()
+        };
+        let mut seq = reference.to_vec();
+        seq[10] = b'A';
+        let mut rec = bam::Record::new();
+        let cigar = CigarString(vec![Cigar::Equal(10), Cigar::Diff(1), Cigar::Equal(21)]);
+        rec.set(b"r", Some(&cigar), &seq, &vec![30u8; seq.len()]);
+        rec.set_pos(0);
+        let mut state = vec![NA; 1];
+        read_states(&rec, &sites, reference, &cfg, &crate::reference::Intervals::default(), &mut state);
+        assert_eq!(state, vec![ALT]);
     }
 
     #[test]
