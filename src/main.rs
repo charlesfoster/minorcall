@@ -876,6 +876,29 @@ fn run_replicates(args: ReplicatesArgs) -> Result<()> {
     Ok(())
 }
 
+/// The characters a sample name may have: letters, digits and `_.-` (the check in `call_to_vcf`).
+fn is_sample_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"_.-".contains(&b)
+}
+
+/// `raw` with each run of other characters replaced by one `_`, or `SAMPLE` if none is left.
+fn sanitize_sample_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if is_sample_byte(b) {
+            out.push(b as char);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "SAMPLE".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// The sample name the BAM gives: its read groups' one SM, else the file name without `.bam`.
 fn sample_name(bam: &std::path::Path) -> String {
     use rust_htslib::bam::Read;
@@ -892,12 +915,13 @@ fn sample_name(bam: &std::path::Path) -> String {
         names.dedup();
         (names.len() == 1).then(|| names.remove(0))
     });
-    from_header
+    let raw = from_header
         .or_else(|| {
             let stem = bam.file_name()?.to_string_lossy().trim_end_matches(".bam").to_owned();
             (!stem.is_empty()).then_some(stem)
         })
-        .unwrap_or_else(|| "SAMPLE".to_owned())
+        .unwrap_or_default();
+    sanitize_sample_name(&raw)
 }
 
 /// Strand test settings.
