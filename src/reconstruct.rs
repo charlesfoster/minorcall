@@ -75,6 +75,17 @@ pub enum FastaMode {
     Consensus,
 }
 
+/// What `reconstruct` does with haplotypes that are joins of more frequent ones (chimeras, as PCR
+/// template switching makes them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ChimeraMode {
+    /// Report them, marked in the `recombinant` column.
+    #[default]
+    Flag,
+    /// Return their molecules to the haplotypes they join, by the length of genome each gives them.
+    Split,
+}
+
 pub struct ReconstructConfig {
     pub reads: HaplotypeConfig,
     /// At most this many haplotypes per linked allele group; `usize::MAX` for no limit.
@@ -89,6 +100,8 @@ pub struct ReconstructConfig {
     pub fasta: Option<PathBuf>,
     /// How `--fasta` builds haplotype sequences (`sites` vs `consensus`).
     pub fasta_mode: FastaMode,
+    /// What to do with joins of more frequent haplotypes.
+    pub chimeras: ChimeraMode,
     /// Worker threads (0 or 1 runs single-threaded; deterministic output order).
     pub threads: usize,
 }
@@ -118,6 +131,11 @@ pub struct ReconstructSummary {
     /// Blocks that reached `--max-haplotypes`, and that limit.
     pub capped: usize,
     pub max_haplotypes: usize,
+    /// Haplotypes that join more frequent ones, and their molecules summed over blocks; whether
+    /// they were returned to the haplotypes they join (`--chimeras split`).
+    pub joins: usize,
+    pub join_molecules: f64,
+    pub joins_split: bool,
 }
 
 /// Distinct molecule patterns over a component's alleles (0 reference, 1 alternate, 2 not informed),
@@ -2347,6 +2365,7 @@ fn next_start(sites: &[Site], i: usize, j: usize, max_span: i64) -> usize {
     }
 }
 
+#[derive(Clone)]
 struct Block {
     contig: String,
     sites: Vec<usize>,
@@ -2356,64 +2375,255 @@ struct Block {
     /// Long reads: for each row, the stretch of `sites` (indices, half-open) where it can be told
     /// from more frequent haplotypes; its consensus sequence covers only that. Empty: everywhere.
     told: Vec<(usize, usize)>,
+    /// For each row, its 0-based rank before `--chimeras split` re-sorted the rows, which names it
+    /// (`H{id + 1}`) in every output. Empty: the rows have not moved.
+    ids: Vec<usize>,
+    /// For each row, the mosaics (by id) split into it and the frequency each gave. Empty: none.
+    absorbed: Vec<Vec<(usize, f64)>>,
 }
 
+impl Block {
+    /// The 0-based number that names row `rank`.
+    fn id(&self, rank: usize) -> usize {
+        self.ids.get(rank).copied().unwrap_or(rank)
+    }
+}
+
+/// Sites at which a join may disagree with the haplotypes it joins (errors, or private alleles of
+/// a parent that was not reported).
+const JOIN_MAX_MISMATCHES: usize = 1;
+
 /// Where a block's haplotype sits among the more frequent ones (rows in decreasing frequency).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Relation {
-    /// The nearest more frequent haplotype (fewest differing sites; the more frequent on a tie).
+    /// The nearest more frequent haplotype that is not a join (fewest differing sites; the more
+    /// frequent on a tie).
     parent: Option<usize>,
-    /// A recombinant: the haplotype giving its 5' sites, the one giving its 3' sites, and the first
-    /// site taken from the latter.
-    recombinant: Option<(usize, usize, usize)>,
-    /// Its frequency plus that of every haplotype placed below it; a recombinant's is not passed on.
+    /// A join: the haplotypes it copies from 5' to 3', and the first site taken from each one after
+    /// the first.
+    join: Option<(Vec<usize>, Vec<usize>)>,
+    /// Its frequency plus that of every haplotype placed below it; a join's is not passed on.
     clade: f64,
 }
 
-/// Relates each haplotype of a block to the more frequent ones. One join between two of them,
-/// plus at most one difference (an error), makes it a recombinant when that takes fewer events
-/// than its differences from the nearest single haplotype; otherwise it sits below that nearest
-/// one. No distance is a cut-off: the differences are reported as they are.
+/// Relates each haplotype of a block to the more frequent ones that are not joins themselves. Its
+/// cheapest copying path through them, in which each switch from one to another and each site that
+/// disagrees costs one event, makes it a join (a recombinant, or a chimera of PCR template
+/// switching) when the path switches, disagrees at no more than one site (an error), and costs fewer
+/// events than its differences from the nearest one; otherwise it sits below that nearest one. No
+/// distance is a cut-off: the differences are reported as they are.
 fn relations(rows: &[(Vec<u8>, f64, f64, f64)]) -> Vec<Relation> {
     let n = rows.first().map_or(0, |r| r.0.len());
+    let alt = |row: usize, k: usize| rows[row].0[k] == 1;
     let mut rel: Vec<Relation> = Vec::with_capacity(rows.len());
+    let mut genomes: Vec<usize> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
-        // prefix[j][k]: sites before k where row i and row j differ.
-        let prefix: Vec<Vec<usize>> = rows[..i]
-            .iter()
-            .map(|other| {
-                let mut acc = vec![0; n + 1];
-                for k in 0..n {
-                    acc[k + 1] = acc[k] + usize::from((row.0[k] == 1) != (other.0[k] == 1));
+        let differ = |j: usize| (0..n).filter(|&k| alt(i, k) != alt(j, k)).count();
+        let parent = genomes.iter().copied().min_by_key(|&j| (differ(j), j));
+        let distance = parent.map_or(0, differ);
+        let mut join = None;
+        if genomes.len() >= 2 && n >= 2 {
+            // Cheapest path: cost[g] = events so far ending on genome g; a switch costs 1 more.
+            let miss = |g: usize, k: usize| usize::from(alt(i, k) != alt(genomes[g], k));
+            let mut cost: Vec<usize> = (0..genomes.len()).map(|g| miss(g, 0)).collect();
+            let mut back = vec![vec![0usize; genomes.len()]; n];
+            for (k, back_k) in back.iter_mut().enumerate().skip(1) {
+                let best = (0..genomes.len()).min_by_key(|&g| (cost[g], g)).expect("non-empty");
+                let mut next = vec![0; genomes.len()];
+                for g in 0..genomes.len() {
+                    let (c, from) = if cost[best] + 1 < cost[g] { (cost[best] + 1, best) } else { (cost[g], g) };
+                    next[g] = c + miss(g, k);
+                    back_k[g] = from;
                 }
-                acc
-            })
-            .collect();
-        let parent = (0..i).min_by_key(|&j| (prefix[j][n], j));
-        let distance = parent.map_or(0, |j| prefix[j][n]);
-        let mut best: Option<(usize, usize, usize, usize)> = None;
-        for a in 0..i {
-            for b in (0..i).filter(|&b| b != a) {
-                for k in 1..n {
-                    let m = prefix[a][k] + prefix[b][n] - prefix[b][k];
-                    if best.is_none_or(|x| m < x.0) {
-                        best = Some((m, a, b, k));
-                    }
-                }
+                cost = next;
+            }
+            let mut g = (0..genomes.len()).min_by_key(|&g| (cost[g], g)).expect("non-empty");
+            let total = cost[g];
+            let mut path = vec![g; n];
+            for k in (1..n).rev() {
+                g = back[k][path[k]];
+                path[k - 1] = g;
+            }
+            let breaks: Vec<usize> = (1..n).filter(|&k| path[k] != path[k - 1]).collect();
+            let mismatches = total - breaks.len();
+            if !breaks.is_empty() && mismatches <= JOIN_MAX_MISMATCHES && total < distance {
+                let parents = std::iter::once(path[0])
+                    .chain(breaks.iter().map(|&k| path[k]))
+                    .map(|g| genomes[g])
+                    .collect();
+                join = Some((parents, breaks));
             }
         }
-        let recombinant = best
-            .filter(|&(m, ..)| m <= 1 && 1 + m < distance)
-            .map(|(_, a, b, k)| (a, b, k));
-        rel.push(Relation { parent, recombinant, clade: row.1 });
+        if join.is_none() {
+            genomes.push(i);
+        }
+        rel.push(Relation { parent, join, clade: row.1 });
     }
     for i in (1..rel.len()).rev() {
-        if let (None, Some(p)) = (rel[i].recombinant, rel[i].parent) {
+        if let (None, Some(p)) = (&rel[i].join, rel[i].parent) {
             let c = rel[i].clade;
             rel[p].clade += c;
         }
     }
     rel
+}
+
+/// `--chimeras split`: each join's frequency (and interval) goes to the haplotypes it joins, each
+/// by the stretch of the block it gives the join (cut midway between the sites a switch falls
+/// between), and the join is dropped. Rows (with their `told` ranges) stay in decreasing frequency.
+/// Each join is added to `folded` as (its id, the ids it copies, the first site of each later piece).
+fn split_joins(
+    block: &mut Block,
+    rel: &[Relation],
+    pos: &[i64],
+    folded: &mut Vec<(usize, Vec<usize>, Vec<usize>)>,
+) -> (usize, f64) {
+    let span = (pos[pos.len() - 1] - pos[0]).max(1) as f64;
+    let n = block.rows.len();
+    let mut add = vec![(0.0, 0.0, 0.0); n];
+    let mut absorbed = std::mem::take(&mut block.absorbed);
+    absorbed.resize(n, Vec::new());
+    let (mut joins, mut freq) = (0, 0.0);
+    for (i, r) in rel.iter().enumerate() {
+        let Some((parents, breaks)) = &r.join else { continue };
+        let (f, lo, hi) = (block.rows[i].1, block.rows[i].2, block.rows[i].3);
+        let cuts: Vec<f64> = std::iter::once(pos[0] as f64)
+            .chain(breaks.iter().map(|&k| (pos[k - 1] + pos[k]) as f64 / 2.0))
+            .chain(std::iter::once(pos[pos.len() - 1] as f64))
+            .collect();
+        for (j, &p) in parents.iter().enumerate() {
+            let share = if pos.len() > 1 { (cuts[j + 1] - cuts[j]) / span } else { 1.0 / parents.len() as f64 };
+            add[p].0 += f * share;
+            add[p].1 += lo * share;
+            add[p].2 += hi * share;
+            match absorbed[p].iter_mut().find(|(d, _)| *d == block.id(i)) {
+                Some(entry) => entry.1 += f * share,
+                None => absorbed[p].push((block.id(i), f * share)),
+            }
+        }
+        folded.push((block.id(i), parents.iter().map(|&p| block.id(p)).collect(), breaks.clone()));
+        joins += 1;
+        freq += f;
+    }
+    type Kept = ((Vec<u8>, f64, f64, f64), Option<(usize, usize)>, usize, Vec<(usize, f64)>);
+    let told = std::mem::take(&mut block.told);
+    let ids: Vec<usize> = (0..n).map(|i| block.id(i)).collect();
+    let mut kept: Vec<Kept> = std::mem::take(&mut block.rows)
+        .into_iter()
+        .zip(absorbed)
+        .enumerate()
+        .filter(|(i, _)| rel[*i].join.is_none())
+        .map(|(i, ((bits, f, lo, hi), took))| {
+            ((bits, f + add[i].0, lo + add[i].1, hi + add[i].2), told.get(i).copied(), ids[i], took)
+        })
+        .collect();
+    kept.sort_by(|a, b| b.0 .1.partial_cmp(&a.0 .1).expect("finite"));
+    block.ids.clear();
+    for (row, t, id, took) in kept {
+        block.rows.push(row);
+        if !told.is_empty() {
+            block.told.push(t.expect("one told range per row"));
+        }
+        block.ids.push(id);
+        block.absorbed.push(took);
+    }
+    (joins, freq)
+}
+
+/// For the rows a block's reads are assigned to (the block before `--chimeras split`): the label
+/// of each in the `recombinant` column of the read assignments, and where its reads build
+/// consensus, as reference stretches `[from, to)` and the written row each one builds.
+#[derive(Clone, Debug, PartialEq)]
+struct ReadRoutes {
+    labels: Vec<String>,
+    routes: Vec<Vec<(i64, i64, usize)>>,
+}
+
+impl ReadRoutes {
+    /// Each row's reads build that row, whole.
+    fn whole(rows: usize) -> Self {
+        ReadRoutes {
+            labels: vec![".".to_owned(); rows],
+            routes: (0..rows).map(|h| vec![(i64::MIN, i64::MAX, h)]).collect(),
+        }
+    }
+}
+
+/// A mosaic's pieces, named by id from 5' to 3', and the called positions each switch falls between:
+/// `H1/H2/H1:2272-2278,6364-6412`.
+fn mosaic_label(parents: &[usize], breaks: &[usize], members: &[Site]) -> String {
+    let names: Vec<String> = parents.iter().map(|p| format!("H{}", p + 1)).collect();
+    let at: Vec<String> = breaks
+        .iter()
+        .map(|&k| format!("{}-{}", members[k - 1].pos0 + 1, members[k].pos0 + 1))
+        .collect();
+    format!("{}:{}", names.join("/"), at.join(","))
+}
+
+/// `--chimeras split` on one block: drops its mosaics until none is left (a haplotype that gains a
+/// mosaic's share can overtake one that then reads as a mosaic of it). Returns the mosaics, their
+/// frequency summed over rounds, and the routes of the block's reads: a mosaic's read builds each
+/// haplotype it copies over the stretch it took from it, up to the last site before a switch and
+/// from the first after it; a piece copied from a mosaic folded in a later round follows that one's
+/// pieces.
+fn split_block(block: &mut Block, members: &[Site]) -> (usize, f64, ReadRoutes) {
+    let pos: Vec<i64> = members.iter().map(|s| s.pos0 + 1).collect();
+    let rows = block.rows.len();
+    let mut folded = Vec::new();
+    let (mut joins, mut freq) = (0, 0.0);
+    let mut rel = relations(&block.rows);
+    while rel.iter().any(|r| r.join.is_some()) {
+        let (j, f) = split_joins(block, &rel, &pos, &mut folded);
+        joins += j;
+        freq += f;
+        rel = relations(&block.rows);
+    }
+    let routes = split_routes(block, rows, &folded, members);
+    (joins, freq, routes)
+}
+
+/// The routes of the reads of a block's rows before `--chimeras split` (`rows` of them), given what
+/// it `folded` (in order) and the rows it kept (`block`); see [`split_block`].
+fn split_routes(
+    block: &Block,
+    rows: usize,
+    folded: &[(usize, Vec<usize>, Vec<usize>)],
+    members: &[Site],
+) -> ReadRoutes {
+    let n = members.len();
+    // By site index: [first, end) of the block's sites, and the written row.
+    let mut by_sites: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); rows];
+    for rank in 0..block.rows.len() {
+        by_sites[block.id(rank)] = vec![(0, n, rank)];
+    }
+    for (id, parents, breaks) in folded.iter().rev() {
+        let cuts: Vec<usize> = std::iter::once(0).chain(breaks.iter().copied()).chain(std::iter::once(n)).collect();
+        let mut pieces = Vec::new();
+        for (j, &p) in parents.iter().enumerate() {
+            for &(a, b, row) in &by_sites[p] {
+                let (k0, k1) = (cuts[j].max(a), cuts[j + 1].min(b));
+                if k0 < k1 {
+                    pieces.push((k0, k1, row));
+                }
+            }
+        }
+        by_sites[*id] = pieces;
+    }
+    let to_reference = |&(k0, k1, row): &(usize, usize, usize)| {
+        let from = if k0 == 0 { i64::MIN } else { members[k0].pos0 };
+        let to = if k1 == n {
+            i64::MAX
+        } else {
+            members[k1 - 1].pos0 + members[k1 - 1].reference.len() as i64
+        };
+        (from, to, row)
+    };
+    let mut labels = vec![".".to_owned(); rows];
+    for (id, parents, breaks) in folded {
+        labels[*id] = mosaic_label(parents, breaks, members);
+    }
+    let routes = by_sites.iter().map(|v| v.iter().map(to_reference).collect()).collect();
+    ReadRoutes { labels, routes }
 }
 
 const COALESCE_GAP: usize = 100;
@@ -2748,15 +2958,19 @@ impl HapPileup {
 }
 
 /// Accumulates one alignment's bases, whole deletions, and normalized insertions into `pileup`,
-/// applying quality, primer, and long-read split-junction filters.
+/// applying quality, primer, and long-read split-junction filters. Only what lies within the
+/// reference stretch `window` (`[from, to)`) counts: a mosaic's read builds each haplotype it
+/// copies over the stretch it took from that one.
 fn accumulate_read(
     rec: &bam::Record,
     ref_seq: &[u8],
     contig: &str,
     cfg: &HaplotypeConfig,
     primers: &crate::reference::Intervals,
+    window: (i64, i64),
     pileup: &mut HapPileup,
 ) {
+    let (from, to) = window;
     use bam::record::Cigar;
 
     let seq = rec.seq();
@@ -2787,7 +3001,7 @@ fn accumulate_read(
         }
     }
     let clamp = |p: i64| p.clamp(0, ref_seq.len() as i64) as usize;
-    pileup.cover(clamp(rec.pos()), clamp(r));
+    pileup.cover(clamp(rec.pos().max(from)), clamp(r.min(to)));
     // Looked up once per read: these are tested at every base.
     let primer_intervals = primers.of_contig(contig);
     let in_primer_at = |pos: i64| -> bool {
@@ -2807,8 +3021,8 @@ fn accumulate_read(
     };
 
     for &(seg_s, seg_e, seg_qs) in &segments {
-        let start = seg_s.max(0);
-        let end = seg_e.min(ref_seq.len() as i64);
+        let start = seg_s.max(0).max(from);
+        let end = seg_e.min(ref_seq.len() as i64).min(to);
         for pos in start..end {
             if in_primer_at(pos) {
                 continue;
@@ -2831,7 +3045,7 @@ fn accumulate_read(
     }
 
     for (del_s, del_e, del_q) in raw_dels {
-        if cfg.long_reads && beside_junction(del_q) {
+        if cfg.long_reads && beside_junction(del_q) || del_s < from || del_e > to {
             continue;
         }
         let start = del_s.max(0);
@@ -2850,7 +3064,7 @@ fn accumulate_read(
     }
 
     for (ins_r, qs, qe) in raw_inserts {
-        if ins_r <= 0 || qe <= qs || qe > seq_bytes.len() || qe > qual.len() {
+        if ins_r <= 0 || qe <= qs || qe > seq_bytes.len() || qe > qual.len() || ins_r - 1 < from || ins_r >= to {
             continue;
         }
         if in_primer_at(ins_r - 1) || in_primer_at(ins_r) {
@@ -2885,7 +3099,7 @@ fn accumulate_read(
             junction: crate::bam_io::junction_bounds(rec),
         };
         crate::run_length::observe(
-            &mut pileup.run_reads,
+            crate::run_length::runs_within(&mut pileup.run_reads, from, to),
             rec,
             ref_seq,
             &mask,
@@ -3492,10 +3706,12 @@ fn merge_states(into: &mut SparseStates, add: &[(usize, u8)]) {
     *into = merged;
 }
 
-/// Scores every molecule overlapping each reconstructed block against its haplotypes, optionally
-/// writing per-read assignments (`assign_path`: one row per molecule and block it informs, with
-/// one primary row per molecule) and/or assigned-read consensus FASTA sequences
-/// (`consensus_fasta_path`: every molecule assigned in a block builds that block's consensus).
+/// Scores every molecule overlapping each reconstructed block against its haplotypes (`blocks`),
+/// optionally writing per-read assignments (`assign_path`: one row per molecule and block it
+/// informs, with one primary row per molecule) and/or consensus FASTA sequences of the rows of
+/// `out_blocks` (`consensus_fasta_path`): every molecule assigned in a block builds the rows its
+/// haplotype's `routes` name, over their stretches. Without `--chimeras split` the two block lists
+/// are the same and each haplotype's reads build it whole.
 #[allow(clippy::too_many_arguments)]
 fn assign_reads_and_consensus(
     bam: &mut bam::IndexedReader,
@@ -3503,6 +3719,8 @@ fn assign_reads_and_consensus(
     primers: &crate::reference::Intervals,
     sites: &[Site],
     blocks: &[Block],
+    out_blocks: &[Block],
+    routes: &[ReadRoutes],
     cfg: &ReconstructConfig,
     assign_path: Option<&Path>,
     consensus_fasta_path: Option<&Path>,
@@ -3773,24 +3991,28 @@ fn assign_reads_and_consensus(
         );
         writeln!(
             w,
-            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches\tprimary"
+            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches\tprimary\trecombinant"
         )?;
         for (row, &prim) in rows.iter().zip(&is_primary) {
             let b_num = row.block_idx + 1;
             let name = String::from_utf8_lossy(&names[row.read]);
             let (hap, label) = match row.hap {
-                Some(h) => (format!("H{}", h + 1), format!("b{b_num}/H{}", h + 1)),
+                Some(h) => {
+                    let id = blocks[row.block_idx].id(h) + 1;
+                    (format!("H{id}"), format!("b{b_num}/H{id}"))
+                }
                 None => ("unassigned".to_owned(), "unassigned".to_owned()),
             };
             writeln!(
                 w,
-                "{name}\t{}\t{b_num}\t{hap}\t{label}\t{:.6}\t{:.6}\t{}\t{}\t{}",
+                "{name}\t{}\t{b_num}\t{hap}\t{label}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}",
                 blocks[row.block_idx].contig,
                 row.posterior,
                 row.margin,
                 row.informative,
                 row.mismatches,
                 u8::from(prim),
+                row.hap.map_or(".", |h| routes[row.block_idx].labels[h].as_str()),
             )?;
         }
         w.flush()?;
@@ -3808,8 +4030,10 @@ fn assign_reads_and_consensus(
     // lies within the block's alleles, so that it does not extend the sequence beyond them.
     let mut assigned_by_block: Vec<HashMap<usize, Vec<usize>>> = vec![HashMap::new(); blocks.len()];
     let mut alike_by_block: Vec<HashSet<usize>> = vec![HashSet::new(); blocks.len()];
+    // Per written row: reads assigned to it, and reads of mosaics split into it that build it.
     let mut assigned_counts: Vec<Vec<usize>> =
-        blocks.iter().map(|b| vec![0; b.rows.len()]).collect();
+        out_blocks.iter().map(|b| vec![0; b.rows.len()]).collect();
+    let mut mosaic_counts = assigned_counts.clone();
     for (i, row) in rows.iter().enumerate() {
         let primary_hap = primary[row.read]
             .filter(|&p| p != i)
@@ -3829,7 +4053,17 @@ fn assign_reads_and_consensus(
             if agrees(h) {
                 assigned_by_block[row.block_idx].insert(row.read, vec![h]);
             }
-            assigned_counts[row.block_idx][h] += 1;
+            match routes[row.block_idx].routes[h].as_slice() {
+                &[(from, to, o)] if from == i64::MIN && to == i64::MAX => assigned_counts[row.block_idx][o] += 1,
+                pieces => {
+                    let mut built: Vec<usize> = pieces.iter().map(|p| p.2).collect();
+                    built.sort_unstable();
+                    built.dedup();
+                    for o in built {
+                        mosaic_counts[row.block_idx][o] += 1;
+                    }
+                }
+            }
             continue;
         }
         let alike: Vec<usize> = shared_reads[i]
@@ -3849,12 +4083,12 @@ fn assign_reads_and_consensus(
     } else {
         None
     };
-    let mut pileups: Vec<Vec<HapPileup>> = blocks
+    let mut pileups: Vec<Vec<HapPileup>> = out_blocks
         .iter()
         .map(|b| (0..b.rows.len()).map(|_| HapPileup::default()).collect())
         .collect();
     if let Some(model) = run_model {
-        for (b, block) in blocks.iter().enumerate() {
+        for (b, block) in out_blocks.iter().enumerate() {
             let tid = header
                 .tid(block.contig.as_bytes())
                 .expect("checked while assigning");
@@ -3896,16 +4130,18 @@ fn assign_reads_and_consensus(
                     continue;
                 }
                 for &h in assigned_by_block[b].get(&read).into_iter().flatten() {
-                    accumulate_read(&rec, seq, contig, &cfg.reads, primers, &mut pileups[b][h]);
+                    for &(from, to, o) in &routes[b].routes[h] {
+                        accumulate_read(&rec, seq, contig, &cfg.reads, primers, (from, to), &mut pileups[b][o]);
+                    }
                 }
             }
         }
     }
-    for (block_idx, block) in blocks.iter().enumerate() {
+    for (block_idx, block) in out_blocks.iter().enumerate() {
         let b_num = block_idx + 1;
         let seq = &upper_reference[block.contig.as_str()];
         let block_sites: Vec<Site> = block.sites.iter().map(|&s| sites[s].clone()).collect();
-        let assigned_counts = &assigned_counts[block_idx];
+        let (assigned_counts, mosaic_counts) = (&assigned_counts[block_idx], &mosaic_counts[block_idx]);
         let site_first = (block_sites[0].pos0.max(0) as usize).min(seq.len()) + 1;
         let site_last = block_sites
             .iter()
@@ -3916,7 +4152,7 @@ fn assign_reads_and_consensus(
         let inf = block.total.round() as usize;
         let n_sites = block_sites.len();
         for (rank, (bits, freq, rlo, rhi)) in block.rows.iter().enumerate() {
-            let rank_num = rank + 1;
+            let rank_num = block.id(rank) + 1;
             let mol = (freq * block.total).round() as usize;
             let (t0, t1) = block.told.get(rank).copied().unwrap_or((0, n_sites));
             let cons = build_consensus_sequence(
@@ -3929,8 +4165,13 @@ fn assign_reads_and_consensus(
             );
             let ext_first = cons.ext_start + 1;
             let ext_last = cons.ext_end;
+            let mosaic_reads = if cfg.chimeras == ChimeraMode::Split {
+                format!(" mosaic_reads={}", mosaic_counts[rank])
+            } else {
+                String::new()
+            };
             let hdr = format!(
-                "b{b_num}_H{rank_num} contig={} span={ext_first}..{ext_last} sites_span={site_first}..{site_last} frequency={freq:.6} ci={rlo:.6}..{rhi:.6} molecules={mol} informative_molecules={inf} assigned_reads={} median_depth={} n_sites={n_sites} n_ambig={} uncalled_diffs={} conflicts={}",
+                "b{b_num}_H{rank_num} contig={} span={ext_first}..{ext_last} sites_span={site_first}..{site_last} frequency={freq:.6} ci={rlo:.6}..{rhi:.6} molecules={mol} informative_molecules={inf} assigned_reads={}{mosaic_reads} median_depth={} n_sites={n_sites} n_ambig={} uncalled_diffs={} conflicts={}",
                 block.contig,
                 assigned_counts[rank],
                 cons.median_depth,
@@ -3980,7 +4221,7 @@ fn write_haplotype_fasta(
         let inf = block.total.round() as usize;
         let n_sites = members.len();
         for (rank, (bits, freq, lo, hi)) in block.rows.iter().enumerate() {
-            let rank_num = rank + 1;
+            let rank_num = block.id(rank) + 1;
             let mut seq = ref_seq[start0..end0].to_ascii_uppercase();
             let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
             for (&b, s) in bits.iter().zip(&members) {
@@ -4350,6 +4591,8 @@ fn reconstruct_contig(
                 out.single += 1;
             }
             out.blocks.push(Block {
+                ids: Vec::new(),
+                absorbed: Vec::new(),
                 told: Vec::new(),
                 contig: chain.contig,
                 sites: chain.sites,
@@ -4420,6 +4663,8 @@ fn reconstruct_contig(
                 .sum::<f64>()
                 / haps.len() as f64;
             out.blocks.push(Block {
+                ids: Vec::new(),
+                absorbed: Vec::new(),
                 contig: chain.contig.clone(),
                 sites: chain.sites[from..end].to_vec(),
                 total,
@@ -4460,6 +4705,8 @@ fn reconstruct_contig(
             }
         }
         out.blocks.push(Block {
+                ids: Vec::new(),
+                absorbed: Vec::new(),
             told: Vec::new(),
             contig: rare.contig,
             sites: rare.sites,
@@ -4662,9 +4909,17 @@ pub fn run(
     );
     writeln!(
         out,
-        "block\tcontig\tfirst_pos\tlast_pos\tn_sites\tsites\thaplotype\tpattern\tmolecules\tinformative_molecules\tfrequency\tci_low\tci_high\tparent\tparent_alleles\tclade_frequency\trecombinant"
+        "block\tcontig\tfirst_pos\tlast_pos\tn_sites\tsites\thaplotype\tpattern\tmolecules\tinformative_molecules\tfrequency\tci_low\tci_high\tparent\tparent_alleles\tclade_frequency\trecombinant\tabsorbed"
     )?;
     summary.max_haplotypes = cfg.max_haplotypes;
+    let consensus_fasta = cfg
+        .fasta
+        .as_deref()
+        .filter(|_| cfg.fasta_mode == FastaMode::Consensus);
+    let wants_reads = cfg.read_assignments.is_some() || consensus_fasta.is_some();
+    // `--chimeras split`: reads are assigned to the rows as they were before it (`assign_blocks`).
+    let mut assign_blocks: Vec<Block> = Vec::new();
+    let mut routes: Vec<ReadRoutes> = Vec::with_capacity(blocks.len());
     let mut linked = vec![false; sites.len()];
     for (n, block) in blocks.iter_mut().enumerate() {
         block
@@ -4679,7 +4934,28 @@ pub fn run(
         }
         summary.components += 1;
         summary.capped += usize::from(block.rows.len() >= cfg.max_haplotypes);
-        let rel = relations(&block.rows);
+        let mut rel = relations(&block.rows);
+        if cfg.chimeras == ChimeraMode::Split {
+            summary.joins_split = true;
+            if wants_reads {
+                assign_blocks.push(block.clone());
+            }
+            let (joins, freq, r) = split_block(block, &members);
+            summary.joins += joins;
+            summary.join_molecules += freq * block.total;
+            routes.push(r);
+            rel = relations(&block.rows);
+        } else {
+            let mut r = ReadRoutes::whole(block.rows.len());
+            for (h, (rl, row)) in rel.iter().zip(&block.rows).enumerate() {
+                if let Some((parents, breaks)) = &rl.join {
+                    summary.joins += 1;
+                    summary.join_molecules += row.1 * block.total;
+                    r.labels[h] = mosaic_label(parents, breaks, &members);
+                }
+            }
+            routes.push(r);
+        }
         let allele = |i: usize, to_alt: bool| {
             let s = &members[i];
             let (r, a) = (String::from_utf8_lossy(&s.reference), String::from_utf8_lossy(&s.alt));
@@ -4690,7 +4966,7 @@ pub fn run(
                 .iter()
                 .map(|&b| if b == 1 { '1' } else { '0' })
                 .collect();
-            let r = rel[rank];
+            let r = &rel[rank];
             let (parent, changes) = match r.parent {
                 None => (".".to_owned(), ".".to_owned()),
                 Some(p) => {
@@ -4699,19 +4975,26 @@ pub fn run(
                         .filter(|&i| (bits[i] == 1) != (from[i] == 1))
                         .map(|i| allele(i, bits[i] == 1))
                         .collect();
-                    (format!("H{}", p + 1), if changes.is_empty() { ".".to_owned() } else { changes.join(",") })
+                    (format!("H{}", block.id(p) + 1), if changes.is_empty() { ".".to_owned() } else { changes.join(",") })
                 }
             };
-            let recombinant = r.recombinant.map_or(".".to_owned(), |(a, b, k)| {
-                format!("H{}/H{}:{}-{}", a + 1, b + 1, members[k - 1].pos0 + 1, members[k].pos0 + 1)
+            let recombinant = r.join.as_ref().map_or(".".to_owned(), |(parents, breaks)| {
+                let ids: Vec<usize> = parents.iter().map(|&p| block.id(p)).collect();
+                mosaic_label(&ids, breaks, &members)
             });
+            let absorbed = match block.absorbed.get(rank) {
+                Some(took) if !took.is_empty() => {
+                    took.iter().map(|(d, f)| format!("H{}:{f:.6}", d + 1)).collect::<Vec<_>>().join(",")
+                }
+                _ => ".".to_owned(),
+            };
             writeln!(
                 out,
-                "{}\t{}\t{first}\t{last}\t{}\t{label}\tH{}\t{pattern}\t{}\t{}\t{freq:.6}\t{lo:.6}\t{hi:.6}\t{parent}\t{changes}\t{:.6}\t{recombinant}",
+                "{}\t{}\t{first}\t{last}\t{}\t{label}\tH{}\t{pattern}\t{}\t{}\t{freq:.6}\t{lo:.6}\t{hi:.6}\t{parent}\t{changes}\t{:.6}\t{recombinant}\t{absorbed}",
                 n + 1,
                 block.contig,
                 members.len(),
-                rank + 1,
+                block.id(rank) + 1,
                 (freq * block.total).round() as usize,
                 block.total.round() as usize,
                 r.clade,
@@ -4721,17 +5004,16 @@ pub fn run(
     }
     summary.unlinked_sites = linked.iter().filter(|&&l| !l).count();
     out.flush()?;
-    let consensus_fasta = cfg
-        .fasta
-        .as_deref()
-        .filter(|_| cfg.fasta_mode == FastaMode::Consensus);
-    if cfg.read_assignments.is_some() || consensus_fasta.is_some() {
+    if wants_reads {
+        let assign_to = if cfg.chimeras == ChimeraMode::Split { &assign_blocks } else { &blocks };
         assign_reads_and_consensus(
             &mut bam,
             &reference,
             &primers,
             &sites,
+            assign_to,
             &blocks,
+            &routes,
             cfg,
             cfg.read_assignments.as_deref(),
             consensus_fasta,
@@ -4792,7 +5074,21 @@ pub fn render_summary(s: &ReconstructSummary) -> String {
         s.local,
         if s.local > 0 && !s.kept_local { " (--keep-local writes them)" } else { "" },
         s.haplotypes
-    ) + &if s.capped > 0 {
+    ) + &if s.joins > 0 {
+        format!(
+            "  Mosaics of more frequent haplotypes (PCR chimeras or recombinants): {} {}, {:.0} molecules;\n    {}\n",
+            s.joins,
+            if s.joins == 1 { "haplotype" } else { "haplotypes" },
+            s.join_molecules,
+            if s.joins_split {
+                "returned to the haplotypes they copy (--chimeras split)"
+            } else {
+                "marked in the recombinant column (--chimeras split returns them to the haplotypes they copy)"
+            }
+        )
+    } else {
+        String::new()
+    } + &if s.capped > 0 {
         format!(
             "  ! {} {} the {} haplotypes allowed by --max-haplotypes: the reads of any further haplotype went to\n    these, so their frequencies include them (clade_frequency is less affected).\n",
             s.capped,
@@ -4809,20 +5105,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn haplotypes_sit_below_their_nearest_more_frequent_one_and_joins_are_recombinants() {
-        let row = |bits: [u8; 4], f: f64| (bits.to_vec(), f, 0.0, 0.0);
-        let rows = [
-            row([0, 0, 0, 0], 0.5),
-            row([1, 1, 1, 1], 0.3),
-            row([0, 0, 1, 1], 0.1), // the first one's 5' half and the second one's 3' half
-            row([0, 0, 0, 1], 0.1), // one site from the first: a near copy, not a join
+    fn split_routes_send_each_stretch_of_a_mosaic_to_the_genome_that_keeps_it() {
+        let snv = |pos0: i64| Site {
+            contig: "c".into(),
+            pos0,
+            reference: b"A".to_vec(),
+            alt: b"G".to_vec(),
+            kind: haplotype::Kind::Snv,
+            event: (0, Vec::new()),
+            siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
+            af: None,
+        };
+        let members: Vec<Site> = [100, 200, 300, 400].into_iter().map(snv).collect();
+        // Kept: H1 and H2. H4 (sites 0-1 from H1, 2-3 from H3) went first; H3 (site 0 from H1,
+        // 1-3 from H2) went in a later round, so H4's stretch from H3 follows H3's pieces.
+        let kept = Block {
+            contig: "c".into(),
+            sites: (0..4).collect(),
+            rows: vec![(vec![0; 4], 0.6, 0.6, 0.6), (vec![1; 4], 0.4, 0.4, 0.4)],
+            total: 100.0,
+            told: Vec::new(),
+            ids: vec![0, 1],
+            absorbed: Vec::new(),
+        };
+        let folded = vec![(3, vec![0, 2], vec![2]), (2, vec![0, 1], vec![1])];
+        let r = split_routes(&kept, 4, &folded, &members);
+        let whole = |row| vec![(i64::MIN, i64::MAX, row)];
+        assert_eq!(r.routes[0], whole(0));
+        assert_eq!(r.routes[1], whole(1));
+        // Up to the last site before a switch, and from the first after it.
+        assert_eq!(r.routes[2], vec![(i64::MIN, 101, 0), (200, i64::MAX, 1)]);
+        assert_eq!(r.routes[3], vec![(i64::MIN, 201, 0), (300, i64::MAX, 1)]);
+        assert_eq!(r.labels, vec![".", ".", "H1/H2:101-201", "H1/H3:201-301"]);
+    }
+
+    #[test]
+    fn haplotypes_sit_below_their_nearest_genome_and_joins_are_split_back_to_their_parents() {
+        let row = |bits: [u8; 8], f: f64| (bits.to_vec(), f, f, f);
+        let rows = vec![
+            row([0, 0, 0, 0, 0, 0, 0, 0], 0.40),
+            row([1, 1, 1, 1, 1, 1, 1, 1], 0.30),
+            row([0, 0, 0, 0, 1, 1, 1, 1], 0.12), // the first's 5' half, the second's 3' half
+            row([1, 1, 0, 0, 0, 1, 1, 1], 0.10), // second, first, second again: two switches beat three differences
+            row([0, 0, 0, 0, 0, 0, 0, 1], 0.08), // one site from the first: a near copy, not a join
         ];
         let rel = relations(&rows);
         assert_eq!(rel[1].parent, Some(0));
-        assert_eq!(rel[2].recombinant, Some((0, 1, 2)));
-        assert_eq!((rel[3].parent, rel[3].recombinant), (Some(0), None));
-        // The recombinant's reads are not added to either parent's clade.
-        assert!((rel[0].clade - 0.9).abs() < 1e-9);
+        assert_eq!(rel[2].join, Some((vec![0, 1], vec![4])));
+        assert_eq!(rel[3].join, Some((vec![1, 0, 1], vec![2, 5])));
+        assert_eq!((rel[4].parent, rel[4].join.is_none()), (Some(0), true));
+        // Joins are not passed up: 0.40 + 0.30 (the second sits below the first) + 0.08.
+        assert!((rel[0].clade - 0.78).abs() < 1e-9);
+        let mut block = Block {
+            contig: "c".into(),
+            sites: (0..8).collect(),
+            rows,
+            total: 100.0,
+            told: Vec::new(),
+            ids: Vec::new(),
+            absorbed: Vec::new(),
+        };
+        let mut folded = Vec::new();
+        let (joins, freq) = split_joins(&mut block, &rel, &[100, 200, 300, 400, 500, 600, 700, 800], &mut folded);
+        assert_eq!(folded, vec![(2, vec![0, 1], vec![4]), (3, vec![1, 0, 1], vec![2, 5])]);
+        assert_eq!((joins, block.rows.len()), (2, 3));
+        assert!((freq - 0.22).abs() < 1e-9);
+        // The rows keep their names (ids) and record what each mosaic gave them.
+        assert_eq!(block.ids, vec![0, 1, 4]);
+        assert_eq!(block.absorbed[0].iter().map(|(d, _)| *d).collect::<Vec<_>>(), vec![2, 3]);
+        assert!((block.absorbed[0][1].1 - 0.10 * 300.0 / 700.0).abs() < 1e-9);
+        assert!(block.absorbed[2].is_empty());
+        // Positions 100-800 (700 bp): the first join switches at 450; the second at 250 and 550.
+        let first = 0.40 + 0.12 * 350.0 / 700.0 + 0.10 * 300.0 / 700.0;
+        let second = 0.30 + 0.12 * 350.0 / 700.0 + 0.10 * 400.0 / 700.0;
+        assert!((block.rows[0].1 - first).abs() < 1e-9 && (block.rows[1].1 - second).abs() < 1e-9);
+        assert!((block.rows.iter().map(|r| r.1).sum::<f64>() - 1.0).abs() < 1e-9);
     }
 
     #[test]
@@ -4901,6 +5261,7 @@ mod tests {
             read_assignments: None,
             fasta: None,
             fasta_mode: FastaMode::default(),
+            chimeras: ChimeraMode::default(),
             threads: 1,
         }
     }
@@ -5302,6 +5663,126 @@ mod tests {
     }
 
     #[test]
+    fn split_mosaic_reads_keep_their_label_and_build_each_genome_over_its_own_stretch() {
+        use rust_htslib::bam::{
+            header::{Header, HeaderRecord},
+            record::{Cigar, CigarString, Record},
+            Format, Writer,
+        };
+        let dir = std::env::temp_dir().join(format!("minorcall_split_reads_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ref_seq: Vec<u8> = b"ACGTACGTAC".iter().copied().cycle().take(300).collect();
+        let alt = |b: u8| if b == b'A' { b'G' } else { b'A' };
+        let at = [60usize, 120, 180, 240];
+        let sites: Vec<Site> = at
+            .iter()
+            .map(|&p| Site {
+                contig: "ctg".into(),
+                pos0: p as i64,
+                reference: vec![ref_seq[p]],
+                alt: vec![alt(ref_seq[p])],
+                kind: haplotype::Kind::Snv,
+                event: (0, Vec::new()),
+                siblings: Vec::new(),
+                ieq: None,
+                od_frac: None,
+                hrun: None,
+                af: None,
+            })
+            .collect();
+        // Genome H1 (reference) has 3 reads of its own, too few to call a base (depth 5); H2
+        // (alternate at all four sites) has 30; the mosaic H3 (H1 up to 120, H2 from 180) has 30.
+        let mut header = Header::new();
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "ctg").push_tag(b"LN", 300);
+        header.push_record(&sq);
+        let bam_path = dir.join("reads.bam");
+        {
+            let mut w = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+            for (name, n, alt_at) in [("a", 3, &at[..0]), ("b", 30, &at[..]), ("m", 30, &at[2..])] {
+                let mut seq = ref_seq.clone();
+                for &p in alt_at {
+                    seq[p] = alt(ref_seq[p]);
+                }
+                for i in 0..n {
+                    let mut rec = Record::new();
+                    let cigar = CigarString(vec![Cigar::Match(300)]);
+                    rec.set(format!("{name}_{i:02}").as_bytes(), Some(&cigar), &seq, &[30u8; 300]);
+                    rec.set_tid(0);
+                    rec.set_pos(0);
+                    rec.set_mapq(60);
+                    w.write(&rec).unwrap();
+                }
+            }
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+        let before = Block {
+            contig: "ctg".into(),
+            sites: (0..4).collect(),
+            rows: vec![
+                (vec![0, 0, 0, 0], 0.40, 0.40, 0.40),
+                (vec![1, 1, 1, 1], 0.35, 0.35, 0.35),
+                (vec![0, 0, 1, 1], 0.25, 0.25, 0.25),
+            ],
+            total: 100.0,
+            told: Vec::new(),
+            ids: Vec::new(),
+            absorbed: Vec::new(),
+        };
+        let mut after = before.clone();
+        let (joins, _, routes) = split_block(&mut after, &sites);
+        assert_eq!((joins, after.rows.len()), (1, 2));
+        let mut c = cfg();
+        c.chimeras = ChimeraMode::Split;
+        let (assign, fasta) = (dir.join("assign.tsv"), dir.join("cons.fa"));
+        let mut reference = HashMap::new();
+        reference.insert("ctg".to_owned(), ref_seq.clone());
+        let mut bam = bam::IndexedReader::from_path(&bam_path).unwrap();
+        let mut summary = ReconstructSummary::default();
+        assign_reads_and_consensus(
+            &mut bam,
+            &reference,
+            &crate::reference::Intervals::default(),
+            &sites,
+            std::slice::from_ref(&before),
+            std::slice::from_ref(&after),
+            std::slice::from_ref(&routes),
+            &c,
+            Some(&assign),
+            Some(&fasta),
+            &mut summary,
+        )
+        .unwrap();
+        // Mosaic reads stay on the mosaic, under its own name, labelled with its pieces.
+        let rows = std::fs::read_to_string(&assign).unwrap();
+        assert!(rows.lines().any(|l| l.starts_with("m_00\tctg\t1\tH3\tb1/H3\t") && l.ends_with("\tH1/H2:121-181")));
+        assert!(rows.lines().any(|l| l.starts_with("a_00\tctg\t1\tH1\t") && l.ends_with("\t.")));
+        // Each genome is built from its own reads and the mosaic reads' stretch it gave: H1 is called
+        // up to the last site before the switch and N past it (its 3 reads alone); H2 throughout.
+        let text = std::fs::read_to_string(&fasta).unwrap();
+        let records: Vec<(&str, String)> = text
+            .split('>')
+            .skip(1)
+            .map(|r| {
+                let (h, s) = r.split_once('\n').unwrap();
+                (h, s.replace('\n', ""))
+            })
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert!(records[0].0.starts_with("b1_H1 ") && records[0].0.contains("assigned_reads=3 mosaic_reads=30 "));
+        assert!(records[1].0.starts_with("b1_H2 ") && records[1].0.contains("assigned_reads=30 mosaic_reads=30 "));
+        let base = |(h, s): &(&str, String), pos0: usize| {
+            let first: usize = h.split("span=").nth(1).unwrap().split("..").next().unwrap().parse().unwrap();
+            s.as_bytes()[pos0 + 1 - first]
+        };
+        assert_eq!(base(&records[0], 100), ref_seq[100]);
+        assert_eq!(base(&records[0], 150), b'N');
+        assert_eq!(base(&records[1], 150), ref_seq[150]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn run_masks_deleted_neighborhood_and_writes_read_assignments() {
         use rust_htslib::bam::{
             header::{Header, HeaderRecord},
@@ -5448,7 +5929,7 @@ mod tests {
         let a_lines: Vec<&str> = assign.lines().collect();
         assert_eq!(
             a_lines[0],
-            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches\tprimary"
+            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches\tprimary\trecombinant"
         );
         assert_eq!(a_lines.len(), 103);
         assert!(a_lines
@@ -5605,6 +6086,8 @@ mod tests {
             })
             .collect();
         let single_block = Block {
+            ids: Vec::new(),
+            absorbed: Vec::new(),
             told: Vec::new(),
             contig: contig.into(),
             sites: vec![0, 1],
@@ -5621,7 +6104,9 @@ mod tests {
             &single_ref,
             &crate::reference::Intervals::default(),
             &single_sites,
-            &[single_block],
+            std::slice::from_ref(&single_block),
+            std::slice::from_ref(&single_block),
+            &[ReadRoutes::whole(1)],
             &c,
             Some(&single_assign),
             None,
@@ -5639,6 +6124,8 @@ mod tests {
         // Block 2 cannot tell its two H1-like haplotypes apart, so H1 reads are primary in block 1.
         let blocks = vec![
             Block {
+                ids: Vec::new(),
+                absorbed: Vec::new(),
                 told: Vec::new(),
                 contig: contig.into(),
                 sites: vec![0],
@@ -5646,6 +6133,8 @@ mod tests {
                 total: 100.0,
             },
             Block {
+                ids: Vec::new(),
+                absorbed: Vec::new(),
                 told: Vec::new(),
                 contig: contig.into(),
                 sites: vec![0, 1],
@@ -5667,6 +6156,8 @@ mod tests {
             &crate::reference::Intervals::default(),
             &single_sites,
             &blocks,
+            &blocks,
+            &[ReadRoutes::whole(2), ReadRoutes::whole(3)],
             &c,
             Some(&multi_assign),
             Some(&multi_fasta),
@@ -6020,6 +6511,8 @@ mod tests {
 
         // Haplotypes of two blocks contradict when they differ at over 20% of shared alleles.
         let block = |sites: Vec<usize>, pattern: Vec<u8>| Block {
+            ids: Vec::new(),
+            absorbed: Vec::new(),
             told: Vec::new(),
             contig: "c".into(),
             sites,

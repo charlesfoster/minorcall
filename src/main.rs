@@ -340,12 +340,26 @@ struct ReconstructArgs {
     /// sites.
     #[arg(long, value_enum)]
     fasta_mode: Option<FastaModeArg>,
+    /// What to do with mosaics of more frequent haplotypes (PCR chimeras or recombinants).
+    ///
+    /// `flag` reports them, marked in the `recombinant` column; `split` returns their molecules to
+    /// the haplotypes they copy, each by the length of genome it gives them, and drops them.
+    #[arg(long, value_enum, default_value = "flag")]
+    chimeras: ChimerasArg,
     /// Worker threads (deterministic output order).
     #[arg(short, long, default_value_t = 1)]
     threads: usize,
     /// Suppress terminal summary output.
     #[arg(short, long)]
     quiet: bool,
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum ChimerasArg {
+    /// Report mosaics, marked in the recombinant column
+    Flag,
+    /// Return each mosaic's molecules to the haplotypes it copies
+    Split,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -752,6 +766,10 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
         }) {
             FastaModeArg::Sites => minorcall::reconstruct::FastaMode::Sites,
             FastaModeArg::Consensus => minorcall::reconstruct::FastaMode::Consensus,
+        },
+        chimeras: match args.chimeras {
+            ChimerasArg::Flag => minorcall::reconstruct::ChimeraMode::Flag,
+            ChimerasArg::Split => minorcall::reconstruct::ChimeraMode::Split,
         },
         threads: args.threads,
     };

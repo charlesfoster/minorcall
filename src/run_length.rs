@@ -368,6 +368,13 @@ pub(crate) fn chunk_runs(seq: &[u8], start: usize, end: usize) -> Vec<Run> {
     runs
 }
 
+/// The runs (sorted) that lie wholly within the reference stretch `[from, to)`.
+pub(crate) fn runs_within(runs: &mut [Run], from: i64, to: i64) -> &mut [Run] {
+    let a = runs.partition_point(|r| (r.start as i64) < from);
+    let b = runs.partition_point(|r| ((r.start + r.len) as i64) <= to).max(a);
+    &mut runs[a..b]
+}
+
 /// Per-read primer and split-read junction mask for [`observe`].
 pub(crate) struct ReadMask<'a> {
     pub(crate) primers: &'a [(u64, u64)],

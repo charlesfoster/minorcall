@@ -175,7 +175,7 @@ A tab-separated table, one row per haplotype in each block:
 | `block` | Block number. Blocks overlap and are not joined. |
 | `contig`, `first_pos`, `last_pos` | Span of the block (1-based). |
 | `n_sites`, `sites` | Number of alleles and their `pos:REF>ALT` list. |
-| `haplotype` | `H1`, `H2`, ... by decreasing frequency, or `other` for patterns below `--min-haplotype-molecules` and `--min-haplotype-fraction` pooled together. |
+| `haplotype` | `H1`, `H2`, ... by decreasing frequency (in `reconstruct --chimeras split`, the names they have without it), or `other` for patterns below `--min-haplotype-molecules` and `--min-haplotype-fraction` pooled together. |
 | `pattern` | One character per allele in `sites`: `1` carries the alternate allele, `0` the reference. |
 | `molecules`, `informative_molecules` | Molecules showing this pattern, and molecules that cover every allele of the block (the denominator). |
 | `frequency`, `ci_low`, `ci_high` | `molecules / informative_molecules` and its 95% Wilson interval. |
@@ -186,14 +186,17 @@ A tab-separated table, one row per haplotype in each block:
 
 Writes a primary haplotype table with the same columns as `minorcall haplotype` (without an `other` pooled row; `ci_low` and `ci_high` are 95% intervals from a Poisson bootstrap over molecules, and on long reads `frequency` weights each molecule by its informed sites). On long reads, multi-allelic SNVs sharing a reference position are constrained to at most one active alternate allele per haplotype; one-base indels and noisy or homopolymer two-base indels are excluded from phasing (while remaining in consensus FASTA output), whereas sample-clean two-base non-homopolymer indels (`INFO/IEQ` at least 25, `INFO/OD/INFO/DP` at most 0.15, `INFO/HRUN` at most 2) are phased; and alleles within 10 bp of a base that at least 25% of covering reads delete are left out (a PASS deletion of 3 bp or more, or a clean two-base deletion, with no other indel allele within that window is kept). Skipped unsupported, conflicting or masked alleles are reported in the stderr summary.
 
-Four columns follow `ci_high` and relate each haplotype to the more frequent ones of its block; no distance is used as a cut-off, the differences are listed as they are:
+Five columns follow `ci_high`. The first four relate each haplotype to the more frequent ones of its block; no distance is used as a cut-off, the differences are listed as they are:
 
 | Column | Meaning |
 |---|---|
-| `parent` | The nearest more frequent haplotype of the block (fewest differing alleles; the more frequent on a tie); `.` for the most frequent. |
+| `parent` | The nearest more frequent haplotype of the block that is not a mosaic (fewest differing alleles; the more frequent on a tie); `.` for the most frequent. |
 | `parent_alleles` | The alleles by which it differs from `parent`, as `pos:FROM>TO` (`TO` is this haplotype's allele). |
-| `clade_frequency` | Its `frequency` plus that of every haplotype placed below it, so a lineage's share does not depend on how finely its near-copies were resolved. A recombinant's share is not passed up. |
-| `recombinant` | `HA/HB:x-y` when the 5' alleles of more frequent haplotype `HA` and the 3' alleles of `HB`, joined between called positions `x` and `y`, explain it with at most one difference and with fewer events than its differences from `parent` (a PCR or a natural recombinant); `.` otherwise. |
+| `clade_frequency` | Its `frequency` plus that of every haplotype placed below it (each row sits below its `parent`). A mosaic's share is not passed up. |
+| `recombinant` | For a mosaic, the more frequent haplotypes it copies from 5' to 3' and the called positions each switch falls between, e.g. `H1/H2/H1:2272-2278,6364-6412` (`H1` up to 2272, a switch between 2272 and 2278, `H2` up to 6364, `H1` from 6412); `.` otherwise. A haplotype is a mosaic when copying more frequent haplotypes that are not mosaics themselves explains it with at least one switch, at most one other differing allele, and fewer events (switches plus differences) than its differences from `parent`. |
+| `absorbed` | With `--chimeras split`, the mosaics split into this haplotype and the frequency each gave, e.g. `H6:0.020370,H8:0.012686`; its `frequency` is its frequency without `--chimeras split` plus these. `.` when none, and always without `--chimeras split`. |
+
+`--chimeras flag` (the default) reports mosaics, marked in `recombinant`. `--chimeras split` drops them and returns each one's `frequency`, `ci_low` and `ci_high` to the haplotypes it copies, each by the stretch of the block it gives the mosaic (cut midway between the positions a switch falls between); rows are then re-sorted by the new frequencies, and this repeats until no row is a mosaic (a haplotype that gains molecules can overtake one that then reads as a mosaic of it). Every haplotype keeps the name it has without `--chimeras split`, in the table, the FASTA and the read assignments, so the two outputs can be compared row by row; the names then skip the mosaics and need not follow frequency order. Reads are assigned as without `--chimeras split`, so a read that fits a mosaic stays on it, under the mosaic's name and with its pieces in the `recombinant` column of the read assignments. In the consensus FASTA each haplotype is built from its own reads and, for each mosaic split into it, from the stretch of the mosaic's reads it gave: up to the last called position before a switch and from the first after it (`mosaic_reads=` in the header counts those reads). `absorbed` lists what each haplotype received; a mosaic found in a later round passes on everything it holds, including what it had received. `parent`, `parent_alleles` and `clade_frequency` refer to the rows that remain. The summary counts mosaics and their molecules in either mode.
 
 There is no limit on the number of haplotypes unless `--max-haplotypes` sets one; when a block reaches it, the summary says so, because the reads of further haplotypes then count towards those reported.
 
@@ -221,6 +224,34 @@ With `--read-assignments PATH`, writes a tab-separated table with one row per mo
 | `informative_sites` | Number of block alleles where the molecule has an unambiguous `REF` or `ALT` state. |
 | `mismatches` | Number of mismatches between the molecule's informative states and the top haplotype. |
 | `primary` | `1` on one row per molecule: the assigned row with the most informative sites (ties: larger `margin`, then the earlier block), or the row with the most informative sites when the molecule is assigned in no block (same ties); `0` otherwise. Use `primary` = `1` for one call per read. |
+| `recombinant` | For a molecule assigned to a mosaic, its pieces as in the haplotype table (`H1/H2:2881-3157`); `.` otherwise. With `--chimeras split` the mosaic is not in the table; its `absorbed` entries show where its share went. |
+
+### Which haplotypes are real
+
+Each row is a pattern that enough molecules share. Whether it is a genome of the sample or something made while the library was prepared is a separate question, and the table answers it only in part. Sort the rows by their relation columns first:
+
+| The row | What it is | What else can make it | How to check |
+|---|---|---|---|
+| `recombinant` is `.`, `parent_alleles` lists several alleles (or the row is `H1`) | A distinct genome | Another sample's genome, through barcode cross-talk or contamination; or a mosaic whose parent is rarer than it or not reported, which only the more frequent rows can explain | Look for the same sequence among the major haplotypes of other samples of the run. With `--chimeras split`, a row that becomes a mosaic once rarer rows gain their share is folded too. |
+| `recombinant` is `.`, `parent_alleles` lists one or two alleles | A near-copy: a genome with a few alleles of its own | A polymerase error made in an early PCR cycle, when few templates went in | Its alleles are PASS calls, and a haplotype fewer than three independent events from another is reported only when it holds at least 2% of the molecules. An independent PCR from the same RNA brings a real near-copy back at a similar frequency, but not an early PCR error. |
+| `recombinant` is set | A mosaic: pieces of more frequent genomes | PCR template switching (a chimera), or a real recombinant | See below. |
+
+**Mosaics.** A PCR chimera and a real recombinant copy the same parents, so the sequence cannot tell them apart. These can:
+
+- *Other samples.* PCR joins only genomes that share a tube. If the same sequence is found in another sample of the same host (another timepoint or tissue) in which one of its parents is absent, PCR did not make it from that pair. `reconstruct` calls a row a mosaic only when both parents are in its block, so in such a sample the row has `recombinant` = `.`.
+- *Alleles of its own.* A real recombinant that has gone on replicating gathers alleles that neither parent has. A mosaic is allowed at most one such allele; with two or more, the row is reported as a genome and `parent_alleles` lists them.
+- *Its siblings.* PCR switching happens anywhere along the amplicon, so it makes many mosaics of the same parents, with switches all along the genome, in both orders, each at a few percent at most. One mosaic far more frequent than the others of the same parents deserves a closer look. This is a hint, not a test: PCR has favoured switch points, and single mosaics vary widely in frequency.
+- *How much of the sample is mosaic.* The summary counts mosaics and their molecules. Long amplicons from a sample with two or more divergent genomes can hold more mosaic molecules than intact ones; a sample with one dominant genome shows few, because a switch between identical templates leaves no trace.
+- *Replicates.* Each PCR makes its own mosaics. A real recombinant comes back in an independent amplification of the same RNA at a similar frequency; a PCR mosaic's frequency does not reproduce, although favoured switch points can make the same mosaic again at a low level.
+- *The library.* The definite answers are in how the library is made: single-genome amplification (limiting dilution, one template per reaction), unique molecular identifiers attached before PCR (the reads of each original molecule collapse to its consensus), fewer cycles, or no PCR. A library made without PCR shows almost no mosaics.
+
+**Genome shares.** On a library that went through PCR, `--chimeras split` gives each genome back the molecules that switching spread over mosaics. A real recombinant is folded into its parents too, so read the default output first to see what will be folded.
+
+**Lineage shares.** Each row sits below its nearest more frequent genome, so the clade of `H1` is the whole block apart from mosaics. A row many alleles from its parent starts a lineage of its own: its `clade_frequency` is that lineage's share, and the parent's lineage keeps the rest of the parent's clade. No number of alleles is a cut-off; `parent_alleles` lists them for you to judge.
+
+**Primers and the amplification scheme.** Give `--primers` (BED) for amplicon data: a primer writes its own sequence into every product, and where the template differs that makes a false allele, so primer bases are left out of the alleles. The scheme cannot tell a real recombinant from a PCR mosaic. With nested PCR, the reads that end at an outer primer were copied in the first round only and carry fewer mosaics, which shows over a whole sample that its mosaics were made by PCR; a library holds too few such reads to judge a single mosaic. How many mosaics a PCR makes depends on the polymerase, extension time, amount of template and cycles, so the scheme does not predict it either; the summary reports how many there were.
+
+**Frequencies and input.** RT-PCR copies the genomes that went into the tube, and the first cycles decide their proportions. When few genomes go in, a variant present once in 200 can be lost or can reach several percent. A frequency below about one over the number of input genomes (from the viral load and the volume of RNA used) says little about the sample.
 
 ## `minorcall replicates`
 
