@@ -27,6 +27,19 @@ pub fn check_bam(bam_path: &Path, what: &str) -> Result<()> {
     if !bam_path.is_file() {
         bail!("{what} not found: {}", bam_path.display());
     }
+    // htslib opens a CRAM without its reference and reads no records, so the call is empty.
+    if std::fs::File::open(bam_path)
+        .and_then(|mut f| {
+            let mut magic = [0u8; 4];
+            std::io::Read::read_exact(&mut f, &mut magic).map(|()| magic)
+        })
+        .is_ok_and(|magic| &magic == b"CRAM")
+    {
+        bail!(
+            "{0} is a CRAM, not a BAM; convert it first with `samtools view -b -T ref.fa -o out.bam {0}`, then `samtools index`",
+            bam_path.display()
+        );
+    }
     if bam::IndexedReader::from_path(bam_path).is_err() {
         if bam::Reader::from_path(bam_path).is_err() {
             bail!(
@@ -69,7 +82,7 @@ pub fn check_output(output: &Path, format: OutputFormat) -> Result<()> {
     };
     if !ok {
         bail!(
-            "{name} would be written as {written}, which its extension does not suggest; use .vcf, .vcf.gz or .bcf, or set --output-format to match"
+            "{name} would be written as {written}, which its extension does not suggest; use .vcf, .vcf.gz, .vcf.bgz or .bcf, or set --output-format to match"
         );
     }
     Ok(())

@@ -11,6 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) struct VcfSink {
     writer: Option<Box<dyn Write>>,
     bcf: Option<(TemporaryVcf, PathBuf)>,
+    /// The output file already created, to remove if the run ends before `finish`.
+    partial: Option<PathBuf>,
 }
 
 impl VcfSink {
@@ -20,6 +22,7 @@ impl VcfSink {
             return Ok(Self {
                 writer: Some(Box::new(BufWriter::new(std::io::stdout()))),
                 bcf: None,
+                partial: None,
             });
         }
         if name.ends_with(".bcf") {
@@ -27,6 +30,7 @@ impl VcfSink {
             return Ok(Self {
                 writer: Some(Box::new(BufWriter::new(file))),
                 bcf: Some((temp, path.to_path_buf())),
+                partial: None,
             });
         }
         if name.ends_with(".gz") || name.ends_with(".bgz") {
@@ -35,12 +39,14 @@ impl VcfSink {
             return Ok(Self {
                 writer: Some(Box::new(writer)),
                 bcf: None,
+                partial: Some(path.to_path_buf()),
             });
         }
         let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
         Ok(Self {
             writer: Some(Box::new(BufWriter::new(file))),
             bcf: None,
+            partial: Some(path.to_path_buf()),
         })
     }
 
@@ -52,7 +58,18 @@ impl VcfSink {
         if let Some((temp, output)) = self.bcf.take() {
             convert_vcf_to_bcf(&temp.0, &output)?;
         }
+        self.partial = None;
         Ok(())
+    }
+}
+
+impl Drop for VcfSink {
+    /// A run that fails before `finish` leaves no truncated VCF behind.
+    fn drop(&mut self) {
+        if let Some(path) = self.partial.take() {
+            drop(self.writer.take());
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 

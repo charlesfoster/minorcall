@@ -924,6 +924,18 @@ fn sample_name(bam: &std::path::Path) -> String {
     sanitize_sample_name(&raw)
 }
 
+/// Whether two paths name the same file, which need not exist yet.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let key = |p: &std::path::Path| {
+        let dir = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        Some((std::fs::canonicalize(dir).ok()?, p.file_name()?.to_owned()))
+    };
+    a == b || key(a).is_some_and(|x| Some(x) == key(b))
+}
+
 /// Strand test settings.
 fn artifact_settings(a: &minorcall::artifact::ArtifactConfig) -> serde_json::Value {
     serde_json::json!({
@@ -970,7 +982,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         })
         .unwrap_or_else(|| {
             let name = output.to_string_lossy();
-            if name.ends_with(".vcf.gz") {
+            if name.ends_with(".vcf.gz") || name.ends_with(".vcf.bgz") {
                 OutputFormat::VcfGz
             } else if name.ends_with(".bcf") {
                 OutputFormat::Bcf
@@ -979,6 +991,15 @@ fn run_call(args: CallArgs) -> Result<()> {
             }
         });
     minorcall::preflight::check_call_inputs(&reference, &bam, &output, output_format)?;
+    let audit_path = match args.audit {
+        Some(path) => Some(path),
+        None if stdout_output => None,
+        None => Some(PathBuf::from(format!("{}.audit.json", output.display()))),
+    };
+    // Before the run, and by directory and name: `./a.vcf` and `a.vcf` are one file.
+    if audit_path.as_deref().is_some_and(|a| !stdout_output && same_file(a, &output)) {
+        bail!("--audit must differ from --output");
+    }
     for control in &args.control {
         minorcall::preflight::check_bam(control, "control BAM")?;
         if std::fs::canonicalize(control).ok() == std::fs::canonicalize(&bam).ok() {
@@ -1130,15 +1151,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         eprint!("{}", report::CLEAR_LINE);
     }
 
-    let audit_path = match args.audit {
-        Some(path) => Some(path),
-        None if stdout_output => None,
-        None => Some(PathBuf::from(format!("{}.audit.json", output.display()))),
-    };
     if let Some(path) = &audit_path {
-        if path == &output {
-            bail!("--audit must differ from --output");
-        }
         let audit = serde_json::json!({
             "tool": "minorcall",
             "version": env!("CARGO_PKG_VERSION"),
