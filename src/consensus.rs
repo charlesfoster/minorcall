@@ -498,88 +498,196 @@ fn scan_contig_depth(
     cfg: &ConsensusConfig,
     primers: &crate::reference::Intervals,
 ) -> Result<ContigDepth> {
-    use bam::record::Cigar;
+    use crate::read_identity::{molecule_key, KeyMap};
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
     let mut depth = vec![0u32; ref_len];
     let mut bases = vec![[0u32; 4]; ref_len];
     let mut dels = vec![0u32; ref_len];
     if ref_len == 0 {
         return Ok(ContigDepth { depth, bases, dels });
     }
+    const OBS_DEL: u8 = 5;
+    const OBS_DISCORDANT: u8 = 6;
+    struct ActiveMol {
+        end: i64,
+        obs: Vec<(u32, u8)>,
+    }
+
     let primer_intervals = primers.of_contig(contig);
     bam.fetch((tid, 0i64, ref_len as i64))?;
-    let mut segments: Vec<(i64, i64, usize)> = Vec::new();
-    let mut raw_dels: Vec<(i64, i64, usize)> = Vec::new();
+    let mut scratch: Vec<u8> = Vec::new();
+    let mut active: KeyMap<ActiveMol> = KeyMap::default();
+    let mut expire: BinaryHeap<Reverse<(i64, u128)>> = BinaryHeap::new();
+    let mut obs_buf: Vec<(u32, u8)> = Vec::new();
+    let mut merge_buf: Vec<(u32, u8)> = Vec::new();
+
+    let flush_mol = |obs: &[(u32, u8)],
+                     depth: &mut [u32],
+                     bases: &mut [[u32; 4]],
+                     dels: &mut [u32]| {
+        for &(pos, state) in obs {
+            let p = pos as usize;
+            match state {
+                1..=4 => {
+                    bases[p][usize::from(state - 1)] += 1;
+                    depth[p] += 1;
+                }
+                OBS_DEL => {
+                    dels[p] += 1;
+                    depth[p] += 1;
+                }
+                _ => {}
+            }
+        }
+    };
+
     for result in bam.records() {
         let rec = result?;
         if crate::bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
             continue;
         }
-        segments.clear();
-        raw_dels.clear();
-        let (mut r, mut q) = (rec.pos(), 0usize);
-        for op in rec.cigar().iter() {
-            match *op {
-                Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
-                    segments.push((r, r + i64::from(n), q));
-                    r += i64::from(n);
-                    q += n as usize;
+        let rec_pos = rec.pos();
+        while let Some(&Reverse((mol_end, key))) = expire.peek() {
+            if mol_end > rec_pos {
+                break;
+            }
+            expire.pop();
+            if active.get(&key).is_some_and(|m| m.end == mol_end) {
+                if let Some(mol) = active.remove(&key) {
+                    flush_mol(&mol.obs, &mut depth, &mut bases, &mut dels);
                 }
-                Cigar::Ins(n) | Cigar::SoftClip(n) => q += n as usize,
-                Cigar::Del(n) => {
-                    raw_dels.push((r, r + i64::from(n), q));
-                    r += i64::from(n);
-                }
-                Cigar::RefSkip(n) => r += i64::from(n),
-                Cigar::HardClip(_) | Cigar::Pad(_) => {}
             }
         }
         let span = (!primer_intervals.is_empty()).then(|| crate::bam_io::aligned_span(&rec));
         let in_primer_at = |pos: i64| -> bool {
             pos >= 0
-                && span.is_some_and(|sp| crate::bam_io::in_primer_end(primer_intervals, sp, pos as u64))
+                && span.is_some_and(|sp| {
+                    crate::bam_io::in_primer_end(primer_intervals, sp, pos as u64)
+                })
         };
-        let beside_junction = crate::bam_io::junction_test(&rec);
+        let beside_junction = cfg.long_reads.then(|| crate::bam_io::junction_test(&rec));
         let seq = rec.seq();
-        let seq_bytes = seq.as_bytes();
         let qual = rec.qual();
-        for &(seg_s, seg_e, seg_qs) in &segments {
-            let start = seg_s.max(0);
-            let end = seg_e.min(ref_len as i64);
-            for pos in start..end {
-                if in_primer_at(pos) {
-                    continue;
+        let paired = rec.is_paired();
+        if paired {
+            obs_buf.clear();
+        }
+        let (mut r, mut q) = (rec_pos, 0usize);
+        for &op in rec.raw_cigar() {
+            let len = (op >> 4) as usize;
+            match op & 0xf {
+                0 | 7 | 8 => {
+                    let seg_s = r;
+                    let seg_e = r + len as i64;
+                    let start = seg_s.max(0);
+                    let end = seg_e.min(ref_len as i64);
+                    for pos in start..end {
+                        if in_primer_at(pos) {
+                            continue;
+                        }
+                        let qi = q + (pos - seg_s) as usize;
+                        let misaligned = beside_junction.as_ref().is_some_and(|f| f(qi));
+                        if misaligned
+                            || qi >= seq.len()
+                            || qi >= qual.len()
+                            || !crate::bam_io::usable_bq(qual[qi], cfg.min_baseq)
+                        {
+                            continue;
+                        }
+                        if let Some(slot) = base_slot(seq[qi].to_ascii_uppercase()) {
+                            let p = pos as usize;
+                            if paired {
+                                obs_buf.push((p as u32, slot as u8 + 1));
+                            } else {
+                                bases[p][slot] += 1;
+                                depth[p] += 1;
+                            }
+                        }
+                    }
+                    r = seg_e;
+                    q += len;
                 }
-                let qi = seg_qs + (pos - seg_s) as usize;
-                let misaligned = cfg.long_reads && beside_junction(qi);
-                if misaligned
-                    || qi >= seq_bytes.len()
-                    || qi >= qual.len()
-                    || !crate::bam_io::usable_bq(qual[qi], cfg.min_baseq)
-                {
-                    continue;
+                1 | 4 => q += len,
+                2 => {
+                    let del_s = r;
+                    let del_e = r + len as i64;
+                    if !beside_junction.as_ref().is_some_and(|f| f(q)) {
+                        let start = del_s.max(0);
+                        let end = del_e.min(ref_len as i64);
+                        for pos in start..end {
+                            if in_primer_at(pos) {
+                                continue;
+                            }
+                            let p = pos as usize;
+                            if paired {
+                                obs_buf.push((p as u32, OBS_DEL));
+                            } else {
+                                dels[p] += 1;
+                                depth[p] += 1;
+                            }
+                        }
+                    }
+                    r = del_e;
                 }
-                if let Some(slot) = base_slot(seq_bytes[qi].to_ascii_uppercase()) {
-                    let p = pos as usize;
-                    bases[p][slot] += 1;
-                    depth[p] += 1;
+                3 => r += len as i64,
+                _ => {}
+            }
+        }
+        if paired && !obs_buf.is_empty() {
+            let key = molecule_key(&mut scratch, &rec);
+            let mol_end = i64::from(obs_buf[obs_buf.len() - 1].0) + 1;
+            match active.get_mut(&key) {
+                None => {
+                    active.insert(
+                        key,
+                        ActiveMol {
+                            end: mol_end,
+                            obs: std::mem::take(&mut obs_buf),
+                        },
+                    );
+                    expire.push(Reverse((mol_end, key)));
+                }
+                Some(mol) => {
+                    merge_buf.clear();
+                    let (a, b) = (&mol.obs, &obs_buf);
+                    let (mut ia, mut ib) = (0usize, 0usize);
+                    while ia < a.len() && ib < b.len() {
+                        match a[ia].0.cmp(&b[ib].0) {
+                            std::cmp::Ordering::Less => {
+                                merge_buf.push(a[ia]);
+                                ia += 1;
+                            }
+                            std::cmp::Ordering::Greater => {
+                                merge_buf.push(b[ib]);
+                                ib += 1;
+                            }
+                            std::cmp::Ordering::Equal => {
+                                let s = if a[ia].1 == b[ib].1 {
+                                    a[ia].1
+                                } else {
+                                    OBS_DISCORDANT
+                                };
+                                merge_buf.push((a[ia].0, s));
+                                ia += 1;
+                                ib += 1;
+                            }
+                        }
+                    }
+                    merge_buf.extend_from_slice(&a[ia..]);
+                    merge_buf.extend_from_slice(&b[ib..]);
+                    std::mem::swap(&mut mol.obs, &mut merge_buf);
+                    if mol_end > mol.end {
+                        mol.end = mol_end;
+                        expire.push(Reverse((mol_end, key)));
+                    }
                 }
             }
         }
-        for &(del_s, del_e, del_q) in &raw_dels {
-            if cfg.long_reads && beside_junction(del_q) {
-                continue;
-            }
-            let start = del_s.max(0);
-            let end = del_e.min(ref_len as i64);
-            for pos in start..end {
-                if in_primer_at(pos) {
-                    continue;
-                }
-                let p = pos as usize;
-                dels[p] += 1;
-                depth[p] += 1;
-            }
-        }
+    }
+    for mol in active.into_values() {
+        flush_mol(&mol.obs, &mut depth, &mut bases, &mut dels);
     }
     Ok(ContigDepth { depth, bases, dels })
 }
