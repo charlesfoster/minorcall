@@ -477,7 +477,7 @@ fn write_header(
         ("NSEEN", "1", "Integer", "Replicates with any record for the allele; counts filtered candidates only for inputs made with --keep-filtered"),
         ("DP", "1", "Integer", "Usable molecule depth summed over replicates with a record"),
         ("AD", "R", "Integer", "Reference then alternate molecule depths summed over replicates with a record"),
-        ("AF", "A", "Float", "Pooled alternate fraction over replicates with a record"),
+        ("AF", "A", "Float", "Alternate molecules over the pooled DP of the replicates with a record"),
         ("PCORR", "A", "Float", "Largest Bonferroni-corrected error-test probability among the PASS replicates (the weakest evidence)"),
         ("REPHET", "1", "Float", "Smallest pairwise Fisher p-value of the allele-fraction difference between replicates, times the number of pairs. Informational; not used to filter, because template sampling makes true variants disagree"),
     ] {

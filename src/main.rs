@@ -509,7 +509,7 @@ struct CallArgs {
     /// Audit JSON path [default: OUTPUT.audit.json].
     #[arg(long, help_heading = "Input and output")]
     audit: Option<PathBuf>,
-    /// Sample name in the VCF [default: the BAM's read-group SM, else the BAM file name].
+    /// Sample name in the VCF: letters, digits, `_`, `.`, `-` [default: the BAM's read-group SM, else the BAM file name, with other characters replaced by `_`].
     #[arg(short, long, help_heading = "Input and output")]
     sample: Option<String>,
     /// BED of target intervals to call.
