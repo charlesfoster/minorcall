@@ -361,12 +361,19 @@ fn log_sum_exp(terms: &[f64]) -> f64 {
 }
 
 fn total_loglik(model: &Model, data: &Patterns) -> f64 {
+    total_loglik_with_counts(model, data, &data.counts)
+}
+
+fn total_loglik_with_counts(model: &Model, data: &Patterns, counts: &[f64]) -> f64 {
     let scorer = Scorer::new(model, data);
     let mut terms = vec![0.0; model.haps.len()];
-    (0..data.rows.len())
-        .map(|i| {
+    counts
+        .iter()
+        .enumerate()
+        .take(data.rows.len())
+        .map(|(i, &count)| {
             scorer.terms(data, i, &mut terms);
-            data.counts[i] * log_sum_exp(&terms)
+            count * log_sum_exp(&terms)
         })
         .sum()
 }
@@ -428,13 +435,12 @@ fn fit_with_counts(
 ) -> f64 {
     let (k, width) = (model.haps.len(), data.width);
     let mut previous = f64::NEG_INFINITY;
-    let mut loglik = previous;
     let mut terms = vec![0.0; k];
     for _ in 0..max_iter {
         let scorer = Scorer::new(model, data);
         let mut weight = vec![0.0; k];
         let mut votes = vec![[0.0f64; 2]; if fixed { 0 } else { k * width }];
-        loglik = 0.0;
+        let mut loglik = 0.0;
         for (i, &count) in counts.iter().enumerate().take(data.rows.len()) {
             scorer.terms(data, i, &mut terms);
             let lse = log_sum_exp(&terms);
@@ -513,7 +519,8 @@ fn fit_with_counts(
         }
         previous = loglik;
     }
-    loglik
+    // Each pass scores the model before its own update; the one returned is the fitted one.
+    total_loglik_with_counts(model, data, counts)
 }
 
 fn majority_haplotype(data: &Patterns) -> Vec<u8> {
