@@ -130,7 +130,12 @@ pub(crate) fn long_strand_bias(
     if count == 0 {
         return false;
     }
-    let one_strand_extreme = (forward == 0 || forward == count) && count >= 5 && strand.sor > sor_max;
+    let one_strand_extreme = (forward == 0 || forward == count)
+        && count >= 5
+        && strand.sor > sor_max
+        && (strand.site_balance < tuning.strand_min_share
+            || stats::binomial_two_sided(forward, count, strand.expected_fw) < tuning.strand_alpha
+            || other_p < tuning.strand_alpha);
     one_strand_extreme
         || ((strand.sor > tuning.strand_skew_sor || strand.site_balance < tuning.strand_min_share)
             && (stats::binomial_two_sided(forward, count, strand.expected_fw) < tuning.strand_alpha
