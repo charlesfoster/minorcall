@@ -4250,7 +4250,9 @@ fn write_haplotype_fasta(
                     }
                 }
             }
-            edits.sort_by_key(|e| (e.0, e.1));
+            // Insertions (start == end) first, then the longer span of those that start together,
+            // so a deletion goes in ahead of an SNV inside it.
+            edits.sort_by_key(|e| (e.0, e.0 != e.1, std::cmp::Reverse(e.1), !e.2.is_empty()));
             let mut kept_edits: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(edits.len());
             for (start, end, rep) in edits {
                 if let Some((ps, pe, _)) = kept_edits.last() {
