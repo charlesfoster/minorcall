@@ -355,27 +355,39 @@ fn load_transcripts(
             peptides: Vec::new(),
         });
     }
-    // Mature peptides hang off a CDS by Parent = its ID.
-    for f in features.iter().filter(|f| is_peptide(&f.kind)) {
+    // Mature peptides hang off a CDS by Parent = its ID. A peptide that spans a ribosomal
+    // slippage or splice is several rows sharing one ID: they are one peptide.
+    let mut peptides: BTreeMap<(&str, &str, Option<&str>, usize), Vec<&Feature>> = BTreeMap::new();
+    for (n, f) in features.iter().enumerate().filter(|(_, f)| is_peptide(&f.kind)) {
         let Some(parent) = f.attrs.get("Parent") else {
             continue;
         };
-        for t in transcripts.iter_mut().filter(|t| t.contig == f.contig) {
+        let id = f.attrs.get("ID").map(String::as_str);
+        peptides
+            .entry((&f.contig, parent, id, if id.is_some() { 0 } else { n }))
+            .or_default()
+            .push(f);
+    }
+    for ((contig, parent, _, _), rows) in peptides {
+        for t in transcripts.iter_mut().filter(|t| t.contig == contig) {
             let owns = features.iter().any(|c| {
                 c.kind == "CDS"
-                    && (cds_key(c) == *parent || c.attrs.get("ID") == Some(parent))
+                    && (cds_key(c) == parent || c.attrs.get("ID").map(String::as_str) == Some(parent))
                     && c.contig == t.contig
                     && t.segments.contains(&(c.start - 1, c.end))
             });
             if !owns {
                 continue;
             }
-            let lo = t.indices(f.start - 1).into_iter().min();
-            let hi = t.indices(f.end - 1).into_iter().max();
-            if let (Some(lo), Some(hi)) = (lo, hi) {
-                if lo >= t.phase && hi >= lo {
+            // On the minus strand the end of a feature has the lower coding-sequence index.
+            let indices: Vec<usize> = rows
+                .iter()
+                .flat_map(|f| t.indices(f.start - 1).into_iter().chain(t.indices(f.end - 1)))
+                .collect();
+            if let (Some(&lo), Some(&hi)) = (indices.iter().min(), indices.iter().max()) {
+                if lo >= t.phase {
                     t.peptides.push(Peptide {
-                        name: peptide_label(f),
+                        name: peptide_label(rows[0]),
                         start: (lo - t.phase) / 3,
                         end: (hi - t.phase) / 3 + 1,
                     });
@@ -680,14 +692,23 @@ fn effect_alleles(t: &Transcript, alleles: &[&Allele]) -> Option<Effect> {
             consequence = "inframe_deletion";
         }
         let alt_text = String::from_utf8_lossy(alt_mid).into_owned();
-        aa_change = if ref_mid.is_empty() && p >= 1 && p < refp.len() {
-            format!(
-                "{}{}_{}{}ins{alt_text}",
-                aa(refp[p - 1]),
-                p,
-                aa(refp[p]),
-                p + 1
-            )
+        aa_change = if ref_mid.is_empty() {
+            // An insertion has a residue on each side, except at either end of the protein.
+            if refp.is_empty() {
+                format!("ins{alt_text}")
+            } else if p == 0 {
+                format!("_{}1ins{alt_text}", aa(refp[0]))
+            } else if p >= refp.len() {
+                format!("{}{}_ins{alt_text}", aa(refp[refp.len() - 1]), refp.len())
+            } else {
+                format!(
+                    "{}{}_{}{}ins{alt_text}",
+                    aa(refp[p - 1]),
+                    p,
+                    aa(refp[p]),
+                    p + 1
+                )
+            }
         } else if alt_mid.is_empty() {
             format!("{}del", range(ref_mid))
         } else {
