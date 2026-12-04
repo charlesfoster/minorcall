@@ -14,7 +14,7 @@ pub(crate) const DEPTH_BIN: usize = 64;
 /// Maximum local depth retained during SNV error-model training.
 pub(crate) const TRAIN_MAX_DEPTH: usize = 20_000;
 
-/// Per-contig binned read depth for contigs dense enough to exceed training or calling limits.
+/// Per-contig binned fragment depth for contigs dense enough to exceed training or calling limits.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DepthProfile {
     bins: Vec<Vec<u32>>,
@@ -153,7 +153,7 @@ impl DepthProfile {
         }
     }
 
-    /// Binned read depths for `tid`, if scanned.
+    /// Binned fragment depths for `tid`, if scanned.
     pub(crate) fn covered_bins(&self, tid: u32) -> Option<&[u32]> {
         self.bins.get(tid as usize).filter(|b| !b.is_empty()).map(Vec::as_slice)
     }
@@ -192,9 +192,14 @@ fn scan_contig_bins(
         if rec.tid() < 0 || bam_io::is_unusable(&rec, min_mapq, exclude_duplicates) {
             continue;
         }
-        let (start_u64, end_u64) = bam_io::aligned_span(&rec);
-        let start = (start_u64 as usize).min(contig_len);
-        let end = (end_u64 as usize).min(contig_len);
+        // A fragment counts once, through its leftmost mate, over the span both mates decide on.
+        if has_mate_span(&rec)
+            && (rec.mpos() < rec.pos() || (rec.mpos() == rec.pos() && !rec.is_first_in_template()))
+        {
+            continue;
+        }
+        let (start, end) = record_span(&rec);
+        let (start, end) = (start.min(contig_len), end.min(contig_len));
         if end <= start {
             continue;
         }
@@ -215,6 +220,34 @@ fn scan_contig_bins(
     Ok((bins, peak))
 }
 
+/// A paired read whose mate is mapped to the same contig.
+#[inline]
+fn has_mate_span(rec: &bam::Record) -> bool {
+    rec.is_paired() && !rec.is_mate_unmapped() && rec.mtid() == rec.tid() && rec.mpos() >= 0
+}
+
+/// Reference span evaluated for [`DepthCap::keep_record`]: for paired alignments with a mapped
+/// same-contig mate, both mates evaluate the exact same fragment span so they always agree.
+#[inline]
+fn record_span(rec: &bam::Record) -> (usize, usize) {
+    let (start_u64, end_u64) = bam_io::aligned_span(rec);
+    let pos = start_u64 as usize;
+    let end = end_u64 as usize;
+    if has_mate_span(rec) {
+        let mpos = rec.mpos() as usize;
+        let tlen = rec.insert_size();
+        let lo = pos.min(mpos);
+        let hi = if tlen != 0 {
+            lo.saturating_add(tlen.unsigned_abs() as usize)
+        } else {
+            end.max(mpos.saturating_add(end.saturating_sub(pos)))
+        };
+        (lo, hi.max(lo))
+    } else {
+        (pos, end)
+    }
+}
+
 impl DepthCap {
     /// Deterministic hash decision on `rec`. Molecules spanning any uncapped bin keep 100% of
     /// reads (`max` over overlapped bins); paired mates share `molecule_key` across passes.
@@ -226,9 +259,7 @@ impl DepthCap {
         let Some(tbl) = self.thresholds.get(tid).filter(|t| !t.is_empty()) else {
             return true;
         };
-        let (start_u64, end_u64) = bam_io::aligned_span(rec);
-        let start = start_u64 as usize;
-        let end = end_u64 as usize;
+        let (start, end) = record_span(rec);
         let b0 = (start / DEPTH_BIN).min(tbl.len() - 1);
         let b1 = (end.saturating_sub(1).max(start) / DEPTH_BIN).min(tbl.len() - 1);
         let thresh = tbl[b0..=b1].iter().copied().max().unwrap_or(u64::MAX);
