@@ -128,6 +128,8 @@ struct EditCall {
 struct ContigVariants {
     snvs: Vec<SnvCall>,
     edits: Vec<EditCall>,
+    /// SNVs: the reference share of all molecules over the site, from AD, DP and SD, by position.
+    ref_af_by_pos: HashMap<usize, f64>,
 }
 
 struct VcfData {
@@ -352,6 +354,12 @@ fn genotype_af_at(record: &rust_htslib::bcf::Record, alt_idx: usize) -> Option<f
     }
 }
 
+fn int_at(record: &mut rust_htslib::bcf::Record, tag: &[u8], idx: usize) -> Option<i64> {
+    let vals = record.info(tag).integer().ok().flatten()?;
+    let v = *vals.get(idx)?;
+    (v >= 0).then_some(i64::from(v))
+}
+
 fn allele_fraction(record: &mut rust_htslib::bcf::Record, alt_idx: usize, is_snv: bool) -> f64 {
     if is_snv {
         if let Some(afall) = float_at(record, b"AFALL", alt_idx) {
@@ -445,6 +453,19 @@ fn load_vcf(
             }
             let af = allele_fraction(&mut record, alt_idx, is_snv).clamp(0.0, 1.0);
             if is_snv {
+                // The alternate AF can be over DP plus the spanning deletions (AFALL), so one
+                // minus it counts those deletions as reference.
+                if let (Some(ad0), Some(dp)) =
+                    (int_at(&mut record, b"AD", 0), int_at(&mut record, b"DP", 0))
+                {
+                    let all = dp + int_at(&mut record, b"SD", 0).unwrap_or(0);
+                    if all > 0 {
+                        entry
+                            .ref_af_by_pos
+                            .entry(start)
+                            .or_insert((ad0 as f64 / all as f64).clamp(0.0, 1.0));
+                    }
+                }
                 entry.snvs.push(SnvCall {
                     pos: start,
                     alt: rep[0],
@@ -773,7 +794,10 @@ fn assemble_contig(
             ambig_masked[e.start..e.end].fill(true);
         } else if ref_len > 0 {
             let anchor = e.start.saturating_sub(1).min(ref_len - 1);
-            ambig_masked[anchor] = true;
+            // An insertion too weak to apply does not hide a base that is called.
+            if !selected_snv_pos[anchor] {
+                ambig_masked[anchor] = true;
+            }
         }
     }
     selected_edits.sort_by_key(|e| (e.start, e.end));
@@ -829,8 +853,12 @@ fn assemble_contig(
 
         let mut called_here = false;
         let out_b = if let Some(sorted_alts) = snvs_by_pos.get(&p) {
-            let sum_alt: f64 = sorted_alts.iter().map(|(_, af)| *af).sum();
-            let ref_af = (1.0 - sum_alt).max(0.0);
+            let ref_af = variants
+                .and_then(|v| v.ref_af_by_pos.get(&p).copied())
+                .unwrap_or_else(|| {
+                    let sum_alt: f64 = sorted_alts.iter().map(|(_, af)| *af).sum();
+                    (1.0 - sum_alt).max(0.0)
+                });
 
             let mut iupac_base = None;
             if let Some(iupac_af) = cfg.iupac_min_af {
