@@ -344,8 +344,11 @@ fn with_q_values(
     indel_p: &[f64],
     indel_tests: u64,
 ) -> Vec<u8> {
+    // `PERR` is written to nine significant digits: rank the p-values as they were written, so
+    // a record never lands below its own entry.
+    let written = |x: f64| format!("{x:.8e}").parse::<f64>().unwrap_or(x);
     let family = |p: &[f64], tests: u64| {
-        let mut sorted = p.to_vec();
+        let mut sorted: Vec<f64> = p.iter().copied().map(written).collect();
         sorted.sort_by(f64::total_cmp);
         let adjusted = bh_adjusted(&sorted, tests);
         (sorted, adjusted)
@@ -368,7 +371,7 @@ fn with_q_values(
                 let is_snv = fields[3].len() == 1 && fields[4].len() == 1;
                 let (sorted, adjusted) = if is_snv { &snv } else { &indel };
                 let rank = sorted.partition_point(|&x| x <= p);
-                let q = if rank == 0 { p } else { adjusted[rank - 1] };
+                let q = adjusted.get(rank.max(1) - 1).copied().unwrap_or(p);
                 out.push_str(&fields[..7].join("\t"));
                 out.push('\t');
                 out.push_str(fields[7]);

@@ -401,14 +401,16 @@ pub fn combine(
             .filter(|a| a.pass)
             .map(|a| a.pcorr)
             .fold(0.0f64, f64::max);
+        // Fractions are of the usable depth, as in the caller's AF: molecules with another allele
+        // are in DP but in neither AD count.
         let counts: Vec<(u64, u64)> = present
             .iter()
             .flatten()
-            .map(|a| (a.ref_count, a.alt_count))
+            .map(|a| (a.depth.saturating_sub(a.alt_count), a.alt_count))
             .collect();
         let het = heterogeneity(&counts).map_or_else(String::new, |p| format!(";REPHET={p:.4e}"));
-        let af = if ref_sum + alt_sum > 0 {
-            alt_sum as f64 / (ref_sum + alt_sum) as f64
+        let af = if depth > 0 {
+            alt_sum as f64 / depth as f64
         } else {
             0.0
         };
@@ -420,8 +422,8 @@ pub fn combine(
                     a.depth,
                     a.ref_count,
                     a.alt_count,
-                    if a.ref_count + a.alt_count > 0 {
-                        a.alt_count as f64 / (a.ref_count + a.alt_count) as f64
+                    if a.depth > 0 {
+                        a.alt_count as f64 / a.depth as f64
                     } else {
                         0.0
                     },
