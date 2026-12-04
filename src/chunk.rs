@@ -98,7 +98,7 @@ pub(crate) fn process_chunk(
                 for control in controls.iter_mut() {
                     seen.push(control::snv_counts(
                         control,
-                        tid,
+                        id,
                         pos - 1,
                         alternate.as_bytes()[0],
                         primer,

@@ -134,6 +134,50 @@ impl IndelCandidate {
     }
 }
 
+/// Count the candidates at `indices` (sorted by allele) in the controls: a control that shows
+/// one adds IN_CONTROL, and where `held` is true a control too shallow to say adds
+/// SMALL_INDEL_NEEDS_CONTROL.
+fn assess_controls(
+    controls: &mut [bam::IndexedReader],
+    ctx: &ChunkContext,
+    candidates: &mut [Tested],
+    indices: &[usize],
+    summary: &mut CallSummary,
+    held: impl Fn(&IndelCandidate) -> bool,
+) -> Result<()> {
+    if indices.is_empty() {
+        return Ok(());
+    }
+    let events: Vec<(&Event, &[Vec<usize>])> = indices
+        .iter()
+        .map(|&i| (&candidates[i].0.event, candidates[i].1.as_slice()))
+        .collect();
+    let mut seen = vec![Vec::new(); indices.len()];
+    for control in controls.iter_mut() {
+        for (k, counts) in control_counts(control, ctx, ctx.indel_model, &events)?
+            .into_iter()
+            .enumerate()
+        {
+            seen[k].push(counts);
+        }
+    }
+    for (&i, seen) in indices.iter().zip(seen) {
+        let candidate = &mut candidates[i].0;
+        let evidence = control::assess(ctx.cfg, (candidate.depth, candidate.count), seen.into_iter());
+        summary.tally_control(evidence.finding);
+        match evidence.finding {
+            Finding::Present => candidate.filters.push("IN_CONTROL"),
+            // A held indel passes only where a control is deep enough to have shown it.
+            Finding::Unclear if held(candidate) => {
+                candidate.filters.push("SMALL_INDEL_NEEDS_CONTROL")
+            }
+            _ => {}
+        }
+        candidate.control = Some(evidence);
+    }
+    Ok(())
+}
+
 /// Apply the allele-fraction floor, the linkage rescue and the controls, and
 /// add a record for each reportable allele.
 pub(crate) fn finish_indels(
@@ -214,39 +258,11 @@ pub(crate) fn finish_indels(
         }
     }
     if !controls.is_empty() {
-        let model = ctx.indel_model;
         candidates.sort_by(|a, b| a.0.event.cmp(&b.0.event));
         let passing: Vec<usize> = (0..candidates.len())
             .filter(|&i| candidates[i].0.filters.is_empty())
             .collect();
-        let events: Vec<(&Event, &[Vec<usize>])> = passing
-            .iter()
-            .map(|&i| (&candidates[i].0.event, candidates[i].1.as_slice()))
-            .collect();
-        let mut seen = vec![Vec::new(); passing.len()];
-        for control in controls.iter_mut() {
-            for (k, counts) in control_counts(control, ctx, model, &events)?
-                .into_iter()
-                .enumerate()
-            {
-                seen[k].push(counts);
-            }
-        }
-        for (i, seen) in passing.into_iter().zip(seen) {
-            let candidate = &mut candidates[i].0;
-            let evidence =
-                control::assess(cfg, (candidate.depth, candidate.count), seen.into_iter());
-            summary.tally_control(evidence.finding);
-            match evidence.finding {
-                Finding::Present => candidate.filters.push("IN_CONTROL"),
-                // A held indel passes only where a control is deep enough to have shown it.
-                Finding::Unclear if held(candidate) => {
-                    candidate.filters.push("SMALL_INDEL_NEEDS_CONTROL")
-                }
-                _ => {}
-            }
-            candidate.control = Some(evidence);
-        }
+        assess_controls(controls, ctx, &mut candidates, &passing, summary, held)?;
     }
     // Long reads: held or error-filtered indels whose reads belong to one haplotype pass in one
     // batched BAM scan per chunk.
@@ -272,14 +288,21 @@ pub(crate) fn finish_indels(
             ctx.primers,
             cfg,
         )?;
+        let mut unchecked = Vec::new();
         for (idx, evidence) in hap_indices.into_iter().zip(evidences) {
             if let Some(evidence) = evidence {
                 let candidate = &mut candidates[idx].0;
                 candidate.filters.clear();
                 candidate.haplotype_link = Some(evidence);
                 summary.haplotype_linkage_rescued_indels += 1;
+                if !controls.is_empty() && candidate.control.is_none() {
+                    unchecked.push(idx);
+                }
             }
         }
+        // A candidate stopped before the control pass (ERROR_TEST, say) still has to clear the
+        // controls once linkage rescues it.
+        assess_controls(controls, ctx, &mut candidates, &unchecked, summary, |_| false)?;
     }
     for (candidate, _, _) in candidates {
         tally_artifact_filters(summary, &candidate.filters);

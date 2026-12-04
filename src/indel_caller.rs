@@ -14,7 +14,7 @@
 
 use crate::artifact::{self, ReadEvidence};
 use crate::bam_io;
-use crate::chunk::ChunkContext;
+use crate::chunk::{Chunk, ChunkContext};
 use crate::depth_cap::DepthCap;
 use crate::error_model;
 use crate::indel::{self, cigar_events, cigar_events_at, haplotype, left_aligned, mapping_error, Event};
@@ -1420,6 +1420,17 @@ pub(crate) fn control_counts(
     model: &IndelModel,
     events: &[(&Event, &[Vec<usize>])],
 ) -> Result<Vec<(usize, usize)>> {
+    // The control's contigs may be numbered differently from the sample's.
+    let Some(control_tid) = control.header().tid(ctx.chunk.id.as_bytes()) else {
+        return Ok(vec![(0, 0); events.len()]);
+    };
+    let control_ctx = ChunkContext {
+        chunk: Chunk {
+            tid: control_tid,
+            ..ctx.chunk
+        },
+        ..*ctx
+    };
     let all = model.candidates(ctx.chunk.tid);
     let caps = |positions: &[u32]| model.mismatch_caps(ctx.chunk.tid, positions, MISMATCH_CAP);
     let mut loci = Vec::with_capacity(events.len());
@@ -1438,9 +1449,9 @@ pub(crate) fn control_counts(
             slot.push(k);
         }
     }
-    observe_combinations(control, ctx, None, all, &mut loci, &caps, &extra)?;
+    observe_combinations(control, &control_ctx, None, all, &mut loci, &caps, &extra)?;
     let mut counts = vec![(0, 0); events.len()];
-    gather(control, ctx, None, &mut loci, |i, locus| {
+    gather(control, &control_ctx, None, &mut loci, |i, locus| {
         let molecules = std::mem::take(&mut locus.molecules);
         let shown = |what: Shows| molecules.values().filter(|m| m.shows == what).count();
         let count = shown(Shows::Allele);

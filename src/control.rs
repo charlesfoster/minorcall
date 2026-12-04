@@ -120,12 +120,16 @@ pub(crate) fn assess(
 /// split-read junction or beside an indel of the same long read are excluded as in the sample.
 pub(crate) fn snv_counts(
     control: &mut bam::IndexedReader,
-    tid: u32,
+    contig: &str,
     pos: u64,
     alt: u8,
     primer: Option<(u64, u64)>,
     cfg: &CallerConfig,
 ) -> Result<(usize, usize)> {
+    // The control's contigs may be numbered differently from the sample's.
+    let Some(tid) = control.header().tid(contig.as_bytes()) else {
+        return Ok((0, 0));
+    };
     control.fetch((tid, pos as i64, pos as i64 + 1))?;
     let mut bases: KeyMap<Option<u8>> = KeyMap::default();
     let mut record = bam::Record::new();

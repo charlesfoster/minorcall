@@ -985,6 +985,12 @@ fn run_call(args: CallArgs) -> Result<()> {
     let mut controls = Vec::new();
     for control in &args.control {
         let d = detect(&PlatformArg::Auto, control)?;
+        if d.qualities == BaseQualities::Missing {
+            bail!(
+                "control BAM {} carries no base qualities (`*` in SAM): minorcall needs them; align the reads from FASTQ",
+                control.display()
+            );
+        }
         controls.push(if constant(&d) { requalify(control)? } else { control.clone() });
     }
     // Only a courtesy warning: a BAM it cannot sample is not an error here.
