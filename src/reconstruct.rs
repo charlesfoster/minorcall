@@ -4417,7 +4417,7 @@ fn reconstruct_contig(
                     .0;
                     for (x, &a) in carried.iter().enumerate() {
                         for &k in &carried[x + 1..] {
-                            if !base_apart(a, k) && !base_apart(k, a) {
+                            if !base_apart(a, k) || !base_apart(k, a) {
                                 checked.push((a, k));
                             }
                         }
