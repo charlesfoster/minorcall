@@ -103,7 +103,7 @@ def _lofreq(job, name, orphan=False, viterbi=False, no_baq=False):
 
     default_vcf, all_vcf = out / f"{name}.default.vcf", out / f"{name}.all.vcf"
     timing, fell_back = call("", default_vcf, timed=True)
-    call("--keep-filtered ", all_vcf)
+    call("--no-default-filter ", all_vcf)   # LoFreq's flag, not minorcall's
     default = {(c, p, r, a) for c, p, r, alts, flt, _, _ in vcf_records(default_vcf)
                if flt == "PASS" for a in alts}
     rows = []
