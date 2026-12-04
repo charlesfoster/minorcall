@@ -77,6 +77,84 @@ pub(crate) fn fold_of(tid: u32, pos: u64, block_bp: u64) -> usize {
     ((tid as u64 * 7919 + pos / block_bp.max(1)) % FOLDS as u64) as usize
 }
 
+/// A contig's name and the `[start, end)` reference ranges its chunks cover.
+type ContigRanges<'a> = (&'a str, Vec<(u64, u64)>);
+
+/// Maps targeted reference coordinates to contiguous 0-based target offsets so `--targets`
+/// populates all folds and runs dispersion estimation even on small panels within large genomes.
+#[derive(Clone, Debug)]
+struct TargetFolds {
+    /// Per contig (`tid`), sorted non-overlapping `(start, end, cum_offset)`.
+    by_tid: Vec<Vec<(u64, u64, u64)>>,
+    total_bp: u64,
+}
+
+impl TargetFolds {
+    fn from_chunks(chunks: &[Chunk<'_>], targets: Option<&Intervals>) -> Option<Self> {
+        let targets = targets?;
+        let contigs = chunks.iter().map(|c| c.tid as usize + 1).max().unwrap_or(0);
+        let mut ranges_by_tid: Vec<Option<ContigRanges<'_>>> = vec![None; contigs];
+        for c in chunks {
+            let slot = &mut ranges_by_tid[c.tid as usize];
+            match slot {
+                Some((_, v)) => v.push((c.start, c.end)),
+                None => *slot = Some((c.id, vec![(c.start, c.end)])),
+            }
+        }
+        let mut by_tid = vec![Vec::new(); contigs];
+        let mut cum = 0u64;
+        for (tid, entry) in ranges_by_tid.into_iter().enumerate() {
+            let Some((id, mut chunk_ranges)) = entry else {
+                continue;
+            };
+            chunk_ranges.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::new();
+            for (s, e) in chunk_ranges {
+                if let Some(last) = merged.last_mut() {
+                    if s <= last.1 {
+                        last.1 = last.1.max(e);
+                        continue;
+                    }
+                }
+                merged.push((s, e));
+            }
+            for &(ts, te) in targets.of_contig(id) {
+                for &(cs, ce) in &merged {
+                    let s = ts.max(cs);
+                    let e = te.min(ce);
+                    if s < e {
+                        by_tid[tid].push((s, e, cum));
+                        cum += e - s;
+                    }
+                }
+            }
+        }
+        Some(Self {
+            by_tid,
+            total_bp: cum,
+        })
+    }
+
+    fn target_pos(&self, tid: u32, pos: u64) -> Option<u64> {
+        let spans = self.by_tid.get(tid as usize)?;
+        let i = spans.partition_point(|&(s, _, _)| s <= pos);
+        if i > 0 {
+            let (s, e, cum) = spans[i - 1];
+            if pos < e {
+                return Some(cum + (pos - s));
+            }
+        }
+        None
+    }
+
+    fn fold_of(&self, tid: u32, pos: u64, block_bp: u64) -> usize {
+        match self.target_pos(tid, pos) {
+            Some(tp) => ((tp / block_bp.max(1)) % FOLDS as u64) as usize,
+            None => fold_of(tid, pos, block_bp),
+        }
+    }
+}
+
 fn quality_bin(q: u8) -> usize {
     match q {
         0..=14 => 0,
@@ -126,18 +204,18 @@ pub(crate) struct SiteContext {
 }
 
 impl SiteContext {
-    pub(crate) fn new(seq: &[u8], tid: u32, pos: u64, block_bp: u64) -> Self {
-        Self::with_consensus(seq, &[], tid, pos, block_bp, at(seq, pos as i64))
+    #[cfg(test)]
+    fn new(seq: &[u8], tid: u32, pos: u64, block_bp: u64) -> Self {
+        Self::with_consensus_and_fold(seq, &[], pos, fold_of(tid, pos, block_bp), at(seq, pos as i64))
     }
 
     /// Context using the sample's majority bases at flanking positions (`pos ± 1, ± 2`) so a
     /// consensus substitution updates the k-mer context seen by neighbouring bases.
-    fn with_consensus(
+    fn with_consensus_and_fold(
         seq: &[u8],
         consensus: &[(u32, u8)],
-        tid: u32,
         pos: u64,
-        block_bp: u64,
+        fold: usize,
         center: usize,
     ) -> Self {
         let p = pos as i64;
@@ -150,7 +228,7 @@ impl SiteContext {
         );
         let pack = |a: usize, b: usize, c: usize, d: usize| (a * 64 + b * 16 + c * 4 + d) as u8;
         Self {
-            fold: fold_of(tid, pos, block_bp) as u8,
+            fold: fold as u8,
             reference: r as u8,
             forward: pack(m2, m1, r, n1),
             reverse: pack(3 - n2, 3 - n1, 3 - r, 3 - m1),
@@ -379,10 +457,12 @@ fn subtract_plain(total: &Counts, part: &Counts) -> Counts {
 type ConsensusBases = Vec<Vec<(u32, u8)>>;
 type WorkerCounts = (Vec<FoldCounts>, Vec<(u32, u32, u8)>);
 
+#[allow(clippy::too_many_arguments)]
 fn count_chunks(
     bam_path: &Path,
     chunks: &[Chunk<'_>],
     targets: Option<&Intervals>,
+    target_folds: Option<&TargetFolds>,
     primers: &Intervals,
     cfg: &CallerConfig,
     depth_cap: &DepthCap,
@@ -412,7 +492,17 @@ fn count_chunks(
                             cfg,
                             depth_cap,
                             &mut |pos, r, observed, variant_like| {
-                                let site = SiteContext::new(chunk.seq, chunk.tid, pos, block_bp);
+                                let fold_idx = target_folds.map_or_else(
+                                    || fold_of(chunk.tid, pos, block_bp),
+                                    |tf| tf.fold_of(chunk.tid, pos, block_bp),
+                                );
+                                let site = SiteContext::with_consensus_and_fold(
+                                    chunk.seq,
+                                    &[],
+                                    pos,
+                                    fold_idx,
+                                    at(chunk.seq, pos as i64),
+                                );
                                 let fold = &mut folds[site.fold as usize];
                                 if variant_like {
                                     fold.plain.excluded_sites += 1;
@@ -623,6 +713,7 @@ pub(crate) struct ContextModel {
     /// Per contig, sorted `(pos, base_index)` of non-reference majority bases (`>50%` of usable
     /// molecules) so flanking k-mer contexts reflect the sample's consensus sequence.
     consensus: ConsensusBases,
+    target_folds: Option<TargetFolds>,
 }
 
 const FACTOR_NAMES: [&str; FACTORS] = [
@@ -672,7 +763,11 @@ impl ContextModel {
 
     fn site_with_base(&self, seq: &[u8], tid: u32, pos: u64, center: usize) -> SiteContext {
         let consensus = self.consensus.get(tid as usize).map_or(&[][..], Vec::as_slice);
-        SiteContext::with_consensus(seq, consensus, tid, pos, self.block_bp, center)
+        let fold = self.target_folds.as_ref().map_or_else(
+            || fold_of(tid, pos, self.block_bp),
+            |tf| tf.fold_of(tid, pos, self.block_bp),
+        );
+        SiteContext::with_consensus_and_fold(seq, consensus, pos, fold, center)
     }
 
     fn base_rate(&self, site: &SiteContext, o: &ReadBase, alt: usize) -> f64 {
@@ -1099,10 +1194,21 @@ pub(crate) fn train(
     cfg: &CallerConfig,
     depth_cap: &DepthCap,
 ) -> Result<(ErrorModel, SnvCalibrationSummary, ContextSummary)> {
-    let total_bp: u64 = chunks.iter().map(|c| c.end - c.start).sum();
+    let target_folds = TargetFolds::from_chunks(chunks, targets);
+    let total_bp: u64 = target_folds
+        .as_ref()
+        .map_or_else(|| chunks.iter().map(|c| c.end - c.start).sum(), |tf| tf.total_bp);
     let block_bp = block_size(total_bp);
-    let (folds, consensus) =
-        count_chunks(bam_path, chunks, targets, primers, cfg, depth_cap, block_bp)?;
+    let (folds, consensus) = count_chunks(
+        bam_path,
+        chunks,
+        targets,
+        target_folds.as_ref(),
+        primers,
+        cfg,
+        depth_cap,
+        block_bp,
+    )?;
     let mut total = FoldCounts::new();
     for f in &folds {
         total.merge(f);
@@ -1183,6 +1289,7 @@ pub(crate) fn train(
         contextual: active[1..].iter().any(|&a| a),
         block_bp,
         consensus,
+        target_folds,
     };
 
     // Second pass: per-site counts against cross-fitted expectations give the
@@ -1221,7 +1328,11 @@ fn site_statistics(
 ) -> Result<Vec<(u32, f64)>> {
     let next = AtomicUsize::new(0);
     let workers = cfg.threads.min(chunks.len()).max(1);
-    let thin = chunks.iter().map(|c| c.end - c.start).sum::<u64>() >= 8 * BLOCK;
+    let thin_bp: u64 = model
+        .target_folds
+        .as_ref()
+        .map_or_else(|| chunks.iter().map(|c| c.end - c.start).sum(), |tf| tf.total_bp);
+    let thin = thin_bp >= 8 * BLOCK;
     let mut out = std::thread::scope(|scope| -> Result<Vec<Chunked>> {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -1244,7 +1355,13 @@ fn site_statistics(
                             depth_cap,
                             &mut |pos, r, observed, variant_like| {
                                 // On larger genomes alternate blocks suffice.
-                                if variant_like || (thin && (pos / model.block_bp) % 2 == 1) {
+                                let block_idx = model
+                                    .target_folds
+                                    .as_ref()
+                                    .and_then(|tf| tf.target_pos(chunk.tid, pos))
+                                    .unwrap_or(pos)
+                                    / model.block_bp;
+                                if variant_like || (thin && block_idx % 2 == 1) {
                                     return;
                                 }
                                 let site = model.site(chunk.seq, chunk.tid, pos);
@@ -1342,6 +1459,7 @@ mod tests {
             contextual: false,
             block_bp: BLOCK,
             consensus: Vec::new(),
+            target_folds: None,
         });
         // A count at or below its expectation is untouched.
         assert_eq!(model.widen(0.4, 2, 5.0, 5.0), 0.4);
@@ -1366,6 +1484,7 @@ mod tests {
             contextual: false,
             block_bp: BLOCK,
             consensus: Vec::new(),
+            target_folds: None,
         });
         assert_eq!(plain.widen(narrow, 12, 3.0, 3.0), narrow);
     }
@@ -1378,6 +1497,7 @@ mod tests {
             contextual: false,
             block_bp: BLOCK,
             consensus: Vec::new(),
+            target_folds: None,
         });
         // Above the floor the log score is the log of the decision tail.
         let narrow = ln_count_tail(12, 3.0, 0.0).exp();
@@ -1494,6 +1614,7 @@ mod tests {
             contextual: false,
             block_bp: BLOCK,
             consensus: Vec::new(),
+            target_folds: None,
         });
         let ln_ps: [f64; 8] = [-65.0, -68.0, -69.0, -69.07, -69.08, -70.0, -75.0, -90.0];
         let mut prev_p = 1.0;
@@ -1535,6 +1656,7 @@ mod tests {
             contextual: false,
             block_bp: BLOCK,
             consensus: Vec::new(),
+            target_folds: None,
         });
         let (count, total, scaled) = (2134usize, 1000.0, 1000.0);
         let (ln_wide, ln_narrow, _) = dispersion_tails(count, total, scaled, 0.46).unwrap();
