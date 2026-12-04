@@ -5,7 +5,9 @@
 //! `--platform ont-r10` or the basecall model in the header) a one- or two-base indel outside
 //! homopolymers needs 30% of the molecules to pass without a control, not 40%, and one in a run of
 //! seven to twelve bases is judged by the run-length estimate (at least 40% of the molecules at
-//! its length, likelihood ratio at least 10) instead of the read counts, which see only part of it. The high-depth SNV dispersion
+//! its length, likelihood ratio at least 10) instead of the read counts, which see only part of it.
+//! On PacBio HiFi the floor is 30%, and 20% outside homopolymers; PacBio reads with a legacy CCS
+//! indel rate (see `ReadDetection::hifi_legacy_indels`) take the CLR settings. The high-depth SNV dispersion
 //! censor is 8x the expected count for Nanopore reads (named by `--platform` or the header, or
 //! unnamed long reads with a Nanopore-like indel rate) and 2x elsewhere: Nanopore error hotspots
 //! reach several times the expected count, while on accurate reads a wider censor lets real
@@ -71,6 +73,10 @@ impl PlatformTuning {
         if reads == ReadKind::Long && platform == Platform::Nanopore {
             tuning.snv_dispersion_censor_multiplier = 8.0;
         }
+        if reads == ReadKind::Long && platform == Platform::HiFi {
+            tuning.small_indel_free_af = 0.3;
+            tuning.small_indel_free_af_non_hp = 0.2;
+        }
         if reads == ReadKind::Long && chemistry == Chemistry::R10 {
             tuning.small_indel_free_af_non_hp = 0.3;
             tuning.long_run_min_af = 0.4;
@@ -117,8 +123,11 @@ mod tests {
         let r10 = PlatformTuning::new(ReadKind::Long, Platform::Nanopore, Chemistry::R10);
         let r9 = PlatformTuning::new(ReadKind::Long, Platform::Nanopore, Chemistry::R9);
         let unknown = PlatformTuning::new(ReadKind::Long, Platform::Nanopore, Chemistry::Unspecified);
+        let hifi = PlatformTuning::new(ReadKind::Long, Platform::HiFi, Chemistry::Unspecified);
+        let clr = PlatformTuning::new(ReadKind::Long, Platform::Clr, Chemistry::Unspecified);
         assert_eq!((r10.small_indel_free_af, r10.small_indel_free_af_non_hp), (0.4, 0.3));
-        for t in [r9, unknown] {
+        assert_eq!((hifi.small_indel_free_af, hifi.small_indel_free_af_non_hp), (0.3, 0.2));
+        for t in [r9, unknown, clr] {
             assert_eq!((t.small_indel_free_af, t.small_indel_free_af_non_hp), (0.4, 0.4));
         }
     }

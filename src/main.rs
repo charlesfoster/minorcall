@@ -1220,6 +1220,7 @@ fn run_call(args: CallArgs) -> Result<()> {
                 small_indels_held: cfg.reads == ReadKind::Long
                     && cfg.call_indels
                     && cfg.controls.is_empty(),
+                small_indel_floors: (cfg.tuning.small_indel_free_af, cfg.tuning.small_indel_free_af_non_hp),
                 primers_in_reads: primer_signs
                     .filter(|s| s.primers_in_reads())
                     .map(|s| s.piled),

@@ -198,6 +198,9 @@ pub struct Report<'a> {
     pub hifi_legacy_indels: bool,
     /// Long reads without a control: indels of one or two bases are held back (filtered).
     pub small_indels_held: bool,
+    /// Long reads: the fractions below which those indels are held, in or next to homopolymers
+    /// and elsewhere.
+    pub small_indel_floors: (f64, f64),
     /// Without `--primers`: the share of alignment ends that pile up, when the
     /// reads look like amplicons and do not plainly have clipped primers.
     pub primers_in_reads: Option<f64>,
@@ -273,6 +276,15 @@ fn table(rows: &[[String; 3]], style: &Style) -> String {
 }
 
 /// The static report printed after a successful run.
+/// The small-indel floor as the report states it: "40%", or "30% (20% outside homopolymers)".
+fn floor_text((homopolymer, elsewhere): (f64, f64)) -> String {
+    if homopolymer == elsewhere {
+        format!("{:.0}%", homopolymer * 100.0)
+    } else {
+        format!("{:.0}% ({:.0}% outside homopolymers)", homopolymer * 100.0, elsewhere * 100.0)
+    }
+}
+
 pub fn render(report: &Report<'_>, style: &Style) -> String {
     let s = report.summary;
     let label = |text: &str| style.dim(&format!("{text:<8}"));
@@ -449,7 +461,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
         note(
             style.info(),
             if report.small_indels_held {
-                "Long reads: indels of one or two bases below 40% (30% on R10 outside homopolymers) need --control or haplotype linkage to PASS".to_owned()
+                format!("Long reads: indels of one or two bases below {} need --control or haplotype linkage to PASS", floor_text(report.small_indel_floors))
             } else {
                 "Long reads".to_owned()
             },
@@ -457,7 +469,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
                 "Bases beside the join of a split read are not used, no alignment-quality model is applied,".to_owned(),
                 "and the default --min-baseq is 20. --platform illumina overrides the detection.".to_owned(),
                 "Indels of one or two bases recur at the same sites at 5-20% (homopolymer slippage), too often to".to_owned(),
-                "call from one sample; below 40% (30% on R10 outside homopolymers) they are filtered".to_owned(),
+                format!("call from one sample; below {} they are filtered", floor_text(report.small_indel_floors)),
                 "SMALL_INDEL_NEEDS_CONTROL unless a --control is deep enough at the site to have shown the".to_owned(),
                 "allele at half its fraction (CTRL=absent), or the".to_owned(),
                 "reads carrying the indel are those of one haplotype, marked by a variant elsewhere on them (HLINK),".to_owned(),
@@ -859,6 +871,7 @@ mod tests {
             hifi: false,
             hifi_legacy_indels: false,
             small_indels_held: false,
+            small_indel_floors: (0.4, 0.4),
             primers_in_reads: None,
             log: None,
             detail: true,

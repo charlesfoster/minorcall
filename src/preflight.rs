@@ -355,10 +355,13 @@ impl ReadDetection {
     }
 
     /// The platform whose settings apply: long reads that no option or header names take the
-    /// Nanopore settings when their indel rate is Nanopore-like.
+    /// Nanopore settings when their indel rate is Nanopore-like, and PacBio reads with a legacy
+    /// CCS indel rate take the CLR settings.
     fn tuning_platform(&self) -> Platform {
         if self.platform == Platform::Unknown && self.reads == ReadKind::Long && self.indel_noise {
             Platform::Nanopore
+        } else if self.hifi_legacy_indels() {
+            Platform::Clr
         } else {
             self.platform
         }
