@@ -115,7 +115,12 @@ pub struct HaplotypeSummary {
 /// Shift an indel event as far left as the reference allows (both insertions and
 /// deletions rotate the event bases), so equivalent placements compare equal.
 pub(crate) fn normalize_event(reference: &[u8], mut p: i64, mut bases: Vec<u8>) -> (i64, Vec<u8>) {
-    while p > 0 && !bases.is_empty() && reference[(p - 1) as usize] == *bases.last().unwrap() {
+    // A read aligned past the end of the reference has nothing to shift against.
+    while p > 0
+        && p <= reference.len() as i64
+        && !bases.is_empty()
+        && reference[(p - 1) as usize] == *bases.last().unwrap()
+    {
         let last = bases.pop().unwrap();
         bases.insert(0, last);
         p -= 1;
