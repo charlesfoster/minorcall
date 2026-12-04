@@ -2700,11 +2700,7 @@ fn mask_deleted_sites(
         bam.fetch((tid, first as i64, (last + 1) as i64))?;
         for result in bam.records() {
             let record = result?;
-            let flags = record.flags();
-            if flags & 0x904 != 0
-                || record.mapq() < reads.min_mapq
-                || (reads.exclude_duplicates && flags & 0x400 != 0)
-            {
+            if crate::bam_io::is_unusable(&record, reads.min_mapq, reads.exclude_duplicates) {
                 continue;
             }
             let mut pos = record.pos().max(0) as usize;
