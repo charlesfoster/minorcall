@@ -2485,7 +2485,7 @@ fn split_joins(
     pos: &[i64],
     folded: &mut Vec<(usize, Vec<usize>, Vec<usize>)>,
 ) -> (usize, f64) {
-    let span = (pos[pos.len() - 1] - pos[0]).max(1) as f64;
+    let span = pos[pos.len() - 1] - pos[0];
     let n = block.rows.len();
     let mut add = vec![(0.0, 0.0, 0.0); n];
     let mut absorbed = std::mem::take(&mut block.absorbed);
@@ -2499,7 +2499,12 @@ fn split_joins(
             .chain(std::iter::once(pos[pos.len() - 1] as f64))
             .collect();
         for (j, &p) in parents.iter().enumerate() {
-            let share = if pos.len() > 1 { (cuts[j + 1] - cuts[j]) / span } else { 1.0 / parents.len() as f64 };
+            // With no span to cut (one site, or all at one position) the parents share equally.
+            let share = if pos.len() > 1 && span > 0 {
+                (cuts[j + 1] - cuts[j]) / span as f64
+            } else {
+                1.0 / parents.len() as f64
+            };
             add[p].0 += f * share;
             add[p].1 += lo * share;
             add[p].2 += hi * share;
@@ -2521,7 +2526,12 @@ fn split_joins(
         .enumerate()
         .filter(|(i, _)| rel[*i].join.is_none())
         .map(|(i, ((bits, f, lo, hi), took))| {
-            ((bits, f + add[i].0, lo + add[i].1, hi + add[i].2), told.get(i).copied(), ids[i], took)
+            (
+                (bits, f + add[i].0, (lo + add[i].1).clamp(0.0, 1.0), (hi + add[i].2).clamp(0.0, 1.0)),
+                told.get(i).copied(),
+                ids[i],
+                took,
+            )
         })
         .collect();
     kept.sort_by(|a, b| b.0 .1.partial_cmp(&a.0 .1).expect("finite"));
@@ -2576,15 +2586,18 @@ fn mosaic_label(parents: &[usize], breaks: &[usize], members: &[Site]) -> String
 fn split_block(block: &mut Block, members: &[Site]) -> (usize, f64, ReadRoutes) {
     let pos: Vec<i64> = members.iter().map(|s| s.pos0 + 1).collect();
     let rows = block.rows.len();
+    let first_freqs: Vec<f64> = block.rows.iter().map(|r| r.1).collect();
     let mut folded = Vec::new();
-    let (mut joins, mut freq) = (0, 0.0);
+    let mut joins = 0;
     let mut rel = relations(&block.rows);
     while rel.iter().any(|r| r.join.is_some()) {
-        let (j, f) = split_joins(block, &rel, &pos, &mut folded);
+        let (j, _) = split_joins(block, &rel, &pos, &mut folded);
         joins += j;
-        freq += f;
         rel = relations(&block.rows);
     }
+    // What the mosaics held before any round: a later round's share of one already took from an
+    // earlier join's, which `split_joins` would count again.
+    let freq: f64 = folded.iter().map(|(id, _, _)| first_freqs[*id]).sum();
     let routes = split_routes(block, rows, &folded, members);
     (joins, freq, routes)
 }
