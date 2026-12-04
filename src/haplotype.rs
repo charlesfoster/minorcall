@@ -144,7 +144,7 @@ fn conflicts(a: &Site, b: &Site) -> bool {
     if a.kind == Kind::Ins || b.kind == Kind::Ins {
         let (ins, other) = if a.kind == Kind::Ins { (a, b) } else { (b, a) };
         return other.kind == Kind::Del
-            && ins.event.0 > span(other).0
+            && ins.event.0 >= span(other).0
             && ins.event.0 <= span(other).1;
     }
     a0 <= b1 && b0 <= a1
@@ -452,7 +452,24 @@ pub(crate) fn read_states(
                         }))
         })
     };
+    // An indel in a repeat can sit anywhere along it: the read is REF only if the whole stretch
+    // the allele can occupy, and the base after it, aligns without an indel.
+    let stretch_end = |site: &Site| {
+        let (deleted, inserted) = match site.kind {
+            Kind::Del => (site.event.1.clone(), Vec::new()),
+            _ => (Vec::new(), site.event.1.clone()),
+        };
+        let event = crate::indel::Event {
+            start: site.event.0.max(0) as usize,
+            deleted,
+            inserted,
+        };
+        (event.span_end(reference) as i64)
+            .min(reference.len() as i64 - 1)
+            .max((site.event.0 - 1).max(0))
+    };
     for (slot, site) in out.iter_mut().zip(sites) {
+        let a = (site.event.0 - 1).max(0);
         let in_primer = primers
             .interval(&site.contig, site.pos0.max(0) as u64)
             .is_some_and(|p| crate::bam_io::from_primer(rec, p));
@@ -488,8 +505,8 @@ pub(crate) fn read_states(
                     if inserts.contains(&site.event) {
                         ALT
                     } else if clean_ref(
-                        site.pos0,
-                        site.pos0 + 1,
+                        a,
+                        stretch_end(site),
                         Kind::Ins,
                         site.event.1.len() as i64,
                     ) {
@@ -502,7 +519,7 @@ pub(crate) fn read_states(
                     let len = site.event.1.len() as i64;
                     if del_events.contains(&site.event) {
                         ALT
-                    } else if clean_ref(site.pos0, site.pos0 + len, Kind::Del, len) {
+                    } else if clean_ref(a, stretch_end(site), Kind::Del, len) {
                         REF
                     } else {
                         NA
