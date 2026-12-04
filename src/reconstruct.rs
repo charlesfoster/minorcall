@@ -2107,7 +2107,7 @@ fn absorb(
                 hap.update(f, index, h);
                 kept.push(hap);
             }
-            None if long_reads => {
+            None if long_reads || hap.windows >= 2 => {
                 hap.sealed = sealed.contains(&a);
                 chain.ended.push(hap);
             }
@@ -4585,24 +4585,48 @@ fn reconstruct_contig(
     }
     for chain in chains {
         if !long {
-            if chain.windows >= 2 {
-                out.chained += 1;
-            } else {
-                out.single += 1;
+            if !chain.haps.is_empty() {
+                if chain.windows >= 2 {
+                    out.chained += 1;
+                } else {
+                    out.single += 1;
+                }
+                out.blocks.push(Block {
+                    ids: Vec::new(),
+                    absorbed: Vec::new(),
+                    told: Vec::new(),
+                    contig: chain.contig.clone(),
+                    sites: chain.sites.clone(),
+                    total: chain.weight / chain.windows as f64,
+                    rows: chain
+                        .haps
+                        .into_iter()
+                        .map(|h| (h.bits, h.freq, h.lo, h.hi))
+                        .collect(),
+                });
             }
-            out.blocks.push(Block {
-                ids: Vec::new(),
-                absorbed: Vec::new(),
-                told: Vec::new(),
-                contig: chain.contig,
-                sites: chain.sites,
-                total: chain.weight / chain.windows as f64,
-                rows: chain
-                    .haps
-                    .into_iter()
-                    .map(|h| (h.bits, h.freq, h.lo, h.hi))
-                    .collect(),
-            });
+            // Haplotypes followed over several windows that a later window dropped keep the
+            // stretch they were followed over, one block per stretch.
+            let mut stretches: std::collections::BTreeMap<(usize, usize), Vec<ChainHap>> =
+                std::collections::BTreeMap::new();
+            for hap in chain.ended {
+                stretches.entry((hap.from, hap.end())).or_default().push(hap);
+            }
+            for ((from, end), mut haps) in stretches {
+                haps.sort_by(|a, b| b.freq.partial_cmp(&a.freq).expect("finite"));
+                out.rare += 1;
+                let total = haps.iter().map(|h| h.weight / h.windows as f64).sum::<f64>()
+                    / haps.len() as f64;
+                out.blocks.push(Block {
+                    ids: Vec::new(),
+                    absorbed: Vec::new(),
+                    told: Vec::new(),
+                    contig: chain.contig.clone(),
+                    sites: chain.sites[from..end].to_vec(),
+                    total,
+                    rows: haps.into_iter().map(|h| (h.bits, h.freq, h.lo, h.hi)).collect(),
+                });
+            }
             continue;
         }
         // Long reads: one block per stretch that haplotypes were followed over together.
