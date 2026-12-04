@@ -127,15 +127,12 @@ pub(crate) fn interval_in(intervals: &[(u64, u64)], pos: u64) -> Option<(u64, u6
     (i > 0 && pos < intervals[i - 1].1).then(|| intervals[i - 1])
 }
 
-/// A VCF contig ID: printable ASCII without `,`, `<`, `>` or `=`, not starting with `*` or `=`.
+/// A VCF contig ID (VCF 4.3 section 1.4.7): `[0-9A-Za-z!#$%&+./:;?@^_|~-][0-9A-Za-z!#$%&*+./:;=?@^_|~-]*`.
 /// GISAID, Influenza and ENA headers carry `/` and `|`.
 fn is_valid_contig_id(id: &str) -> bool {
+    let any = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&+./:;?@^_|~-".contains(&b);
     let bytes = id.as_bytes();
-    !bytes.is_empty()
-        && bytes[0] != b'*'
-        && bytes
-            .iter()
-            .all(|&b| (b'!'..=b'~').contains(&b) && !matches!(b, b',' | b'<' | b'>' | b'='))
+    !bytes.is_empty() && any(bytes[0]) && bytes[1..].iter().all(|&b| any(b) || b == b'*' || b == b'=')
 }
 
 pub(crate) fn read_fasta(path: &Path) -> Result<(Vec<String>, Reference)> {
@@ -149,7 +146,7 @@ pub(crate) fn read_fasta(path: &Path) -> Result<(Vec<String>, Reference)> {
             let id = h.split_whitespace().next().unwrap_or("");
             if !is_valid_contig_id(id) {
                 bail!(
-                    "{}:{}: FASTA contig ID must be printable ASCII without ',', '<', '>' or '=', and not start with '*'",
+                    "{}:{}: FASTA contig ID must be letters, digits and !#$%&+./:;?@^_|~- (and * or = after the first character), as VCF requires",
                     path.display(),
                     line_no + 1
                 );
