@@ -273,7 +273,9 @@ pub(crate) fn alignment_errors(
             copy.inner_mut() as *mut _,
             reference.as_ptr(),
             reference_len as i64,
-            2,
+            // Extended (2) and recomputed (4): without the second bit a BQ tag already in the
+            // file, from another BAQ model, is used as it is.
+            6,
         )
     };
     if rc != 0 && rc != -3 {
