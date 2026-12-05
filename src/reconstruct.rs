@@ -419,11 +419,86 @@ fn resolve_siblings(
     }
 }
 
+/// One E-step of `fit_with_counts` on `threads` threads: each pattern's responsibilities in
+/// parallel, then each haplotype's weight and allele votes, and the log-likelihood, summed in
+/// pattern order as the sequential loop sums them, so the fit is the same at any thread count.
+fn em_step_parallel(
+    scorer: &Scorer,
+    data: &Patterns,
+    counts: &[f64],
+    threads: usize,
+    (resp, lse_rows): (&mut [f64], &mut [f64]),
+    (weight, votes): (&mut [f64], &mut [[f64; 2]]),
+    loglik: &mut f64,
+) {
+    let (k, rows, width) = (weight.len(), lse_rows.len(), data.width);
+    let chunk = rows.div_ceil(threads);
+    std::thread::scope(|s| {
+        let row_chunks = resp.chunks_mut(chunk * k).zip(lse_rows.chunks_mut(chunk));
+        for (c, (resp_c, lse_c)) in row_chunks.enumerate() {
+            s.spawn(move || {
+                let mut terms = vec![0.0; k];
+                for (j, lse) in lse_c.iter_mut().enumerate() {
+                    let i = c * chunk + j;
+                    scorer.terms(data, i, &mut terms);
+                    *lse = log_sum_exp(&terms);
+                    for h in 0..k {
+                        resp_c[j * k + h] = counts[i] * (terms[h] - *lse).exp();
+                    }
+                }
+            });
+        }
+    });
+    for (i, lse) in lse_rows.iter().enumerate() {
+        *loglik += counts[i] * lse;
+    }
+    let per = k.div_ceil(threads);
+    let resp: &[f64] = resp;
+    // With fixed haplotypes there are no votes: each worker gets an empty slice.
+    let vote_chunks: Vec<&mut [[f64; 2]]> = if votes.is_empty() {
+        weight.chunks(per).map(|_| &mut [][..]).collect()
+    } else {
+        votes.chunks_mut(per * width).collect()
+    };
+    std::thread::scope(|s| {
+        for (c, (weight_c, votes_c)) in weight.chunks_mut(per).zip(vote_chunks).enumerate() {
+            s.spawn(move || {
+                for (j, w) in weight_c.iter_mut().enumerate() {
+                    let h = c * per + j;
+                    for i in 0..rows {
+                        let r = resp[i * k + h];
+                        if r < 1e-6 {
+                            continue;
+                        }
+                        *w += r;
+                        if !votes_c.is_empty() {
+                            let own = &mut votes_c[j * width..(j + 1) * width];
+                            for wd in 0..data.words {
+                                let (mut seen, alt) =
+                                    (data.obs[i * data.words + wd], data.alt[i * data.words + wd]);
+                                while seen != 0 {
+                                    let bit = seen.trailing_zeros() as usize;
+                                    seen &= seen - 1;
+                                    own[wd * 64 + bit][usize::from((alt >> bit) & 1 == 1)] += r;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
 /// Expectation-maximisation from the model's current values; returns the log-likelihood.
 /// With `fixed` the haplotypes stay as they are and only the weights are refitted; `eps` is never fitted.
-fn fit(model: &mut Model, data: &Patterns, fixed: bool, max_iter: usize) -> f64 {
-    fit_with_counts(model, data, &data.counts, data.total, fixed, max_iter)
+/// Each step is split over `threads` threads when there are enough patterns; the result is the same.
+fn fit(model: &mut Model, data: &Patterns, fixed: bool, max_iter: usize, threads: usize) -> f64 {
+    fit_with_counts(model, data, &data.counts, data.total, fixed, max_iter, threads)
 }
+
+/// Fewest patterns for which an EM step is split across threads.
+const PARALLEL_FIT_MIN_ROWS: usize = 4096;
 
 fn fit_with_counts(
     model: &mut Model,
@@ -432,34 +507,54 @@ fn fit_with_counts(
     total: f64,
     fixed: bool,
     max_iter: usize,
+    threads: usize,
 ) -> f64 {
     let (k, width) = (model.haps.len(), data.width);
+    let rows = data.rows.len().min(counts.len());
+    let parallel = threads > 1 && k > 1 && rows >= PARALLEL_FIT_MIN_ROWS;
     let mut previous = f64::NEG_INFINITY;
     let mut terms = vec![0.0; k];
+    let (mut resp, mut lse_rows) = if parallel {
+        (vec![0.0; rows * k], vec![0.0; rows])
+    } else {
+        (Vec::new(), Vec::new())
+    };
     for _ in 0..max_iter {
         let scorer = Scorer::new(model, data);
         let mut weight = vec![0.0; k];
         let mut votes = vec![[0.0f64; 2]; if fixed { 0 } else { k * width }];
         let mut loglik = 0.0;
-        for (i, &count) in counts.iter().enumerate().take(data.rows.len()) {
-            scorer.terms(data, i, &mut terms);
-            let lse = log_sum_exp(&terms);
-            loglik += count * lse;
-            for h in 0..k {
-                let r = count * (terms[h] - lse).exp();
-                if r < 1e-6 {
-                    continue;
-                }
-                weight[h] += r;
-                if !fixed {
-                    for w in 0..data.words {
-                        let (mut seen, alt) =
-                            (data.obs[i * data.words + w], data.alt[i * data.words + w]);
-                        while seen != 0 {
-                            let bit = seen.trailing_zeros() as usize;
-                            seen &= seen - 1;
-                            votes[h * width + w * 64 + bit][usize::from((alt >> bit) & 1 == 1)] +=
-                                r;
+        if parallel {
+            em_step_parallel(
+                &scorer,
+                data,
+                counts,
+                threads,
+                (&mut resp, &mut lse_rows),
+                (&mut weight, &mut votes),
+                &mut loglik,
+            );
+        } else {
+            for (i, &count) in counts.iter().enumerate().take(rows) {
+                scorer.terms(data, i, &mut terms);
+                let lse = log_sum_exp(&terms);
+                loglik += count * lse;
+                for h in 0..k {
+                    let r = count * (terms[h] - lse).exp();
+                    if r < 1e-6 {
+                        continue;
+                    }
+                    weight[h] += r;
+                    if !fixed {
+                        for w in 0..data.words {
+                            let (mut seen, alt) =
+                                (data.obs[i * data.words + w], data.alt[i * data.words + w]);
+                            while seen != 0 {
+                                let bit = seen.trailing_zeros() as usize;
+                                seen &= seen - 1;
+                                votes[h * width + w * 64 + bit]
+                                    [usize::from((alt >> bit) & 1 == 1)] += r;
+                            }
                         }
                     }
                 }
@@ -791,9 +886,13 @@ fn merge_pairs_with_threads(
             .collect();
         let cur_ll = *loglik;
         let model_haps = &model.haps;
-        let eval_cand = |a: usize, b: usize, mut candidate: Model| -> Option<(f64, Model)> {
+        let eval_cand = |a: usize,
+                         b: usize,
+                         mut candidate: Model,
+                         fit_threads: usize|
+         -> Option<(f64, Model)> {
             let apart = hamming(&model_haps[a], &model_haps[b]);
-            let ll = fit(&mut candidate, data, false, 200);
+            let ll = fit(&mut candidate, data, false, 200, fit_threads);
             let margin = ll + 0.5 * (1 + apart) as f64 * ln_n - cur_ll;
             (closest_pair(&candidate.haps) > 0 && margin > 0.0).then_some((margin, candidate))
         };
@@ -816,7 +915,7 @@ fn merge_pairs_with_threads(
                         s.spawn(move || {
                             let mut local_best: Option<(f64, Model)> = None;
                             for (a, b, candidate) in chunk {
-                                if let Some((margin, candidate)) = eval_ref(a, b, candidate) {
+                                if let Some((margin, candidate)) = eval_ref(a, b, candidate, 1) {
                                     if local_best.as_ref().is_none_or(|(m, _)| margin > *m) {
                                         local_best = Some((margin, candidate));
                                     }
@@ -838,7 +937,7 @@ fn merge_pairs_with_threads(
             }
         } else {
             for (a, b, candidate) in top {
-                if let Some((margin, candidate)) = eval_cand(a, b, candidate) {
+                if let Some((margin, candidate)) = eval_cand(a, b, candidate, threads) {
                     if best.as_ref().is_none_or(|(m, _)| margin > *m) {
                         best = Some((margin, candidate));
                     }
@@ -860,10 +959,10 @@ fn merge_pairs_with_threads(
 /// haplotypes with a rate per site lost real rare ones (it takes their alleles for errors before any
 /// haplotype carries them); judging the finished set with it removes the ones that only stand for an
 /// error that recurs at one site, whatever its frequency. Seeded haplotypes stay: a chain owns them.
-fn prune_site_errors(model: &mut Model, loglik: &mut f64, data: &Patterns, ln_n: f64) {
+fn prune_site_errors(model: &mut Model, loglik: &mut f64, data: &Patterns, ln_n: f64, threads: usize) {
     let mut full = model.clone();
     full.learn_sites = true;
-    let mut ll_full = fit(&mut full, data, false, 200);
+    let mut ll_full = fit(&mut full, data, false, 200, threads);
     while full.haps.len() > 1 {
         let k = full.haps.len();
         let mut best: Option<(f64, Model, f64)> = None;
@@ -883,7 +982,7 @@ fn prune_site_errors(model: &mut Model, loglik: &mut f64, data: &Patterns, ln_n:
             without.ids.remove(h);
             let norm: f64 = without.pi.iter().sum();
             without.pi.iter_mut().for_each(|p| *p /= norm);
-            let ll = fit(&mut without, data, false, 200);
+            let ll = fit(&mut without, data, false, 200, threads);
             let margin = ll_full - ll - price;
             if margin <= 0.0 && best.as_ref().is_none_or(|b| margin < b.0) {
                 best = Some((margin, without, ll));
@@ -936,7 +1035,7 @@ fn recombination_switches(cand: &[u8], a: &[u8], b: &[u8]) -> Option<usize> {
 /// residual 1-breakpoint recombinants of two heavier undropped parents are also removed, and
 /// parent frequencies are refitted with fixed haplotypes. A clean biological sample with at most
 /// one true recombinant triggers zero pruning.
-fn prune_pcr_chimeras(model: &mut Model, loglik: &mut f64, data: &Patterns) {
+fn prune_pcr_chimeras(model: &mut Model, loglik: &mut f64, data: &Patterns, threads: usize) {
     const MIN_SHOWER_HAMMING: usize = 4;
     const MIN_PAIR_HAMMING: usize = 3;
     let mut shower_seen = false;
@@ -1040,7 +1139,7 @@ fn prune_pcr_chimeras(model: &mut Model, loglik: &mut f64, data: &Patterns) {
         if norm > 0.0 {
             model.pi.iter_mut().for_each(|p| *p /= norm);
         }
-        *loglik = fit(model, data, true, 200);
+        *loglik = fit(model, data, true, 200, threads);
     }
 }
 
@@ -1098,14 +1197,15 @@ fn admit(
     share: f64,
     data: &Patterns,
     cfg: &ReconstructConfig,
-    ln_n: f64,
+    threads: usize,
 ) -> AdmitOutcome {
+    let ln_n = data.total.max(2.0).ln();
     let mut candidate = model.clone();
     candidate.pi.iter_mut().for_each(|p| *p *= 1.0 - share);
     candidate.haps.push(hap.to_vec());
     candidate.pi.push(share);
     candidate.ids.push(None);
-    let candidate_loglik = fit(&mut candidate, data, false, 200);
+    let candidate_loglik = fit(&mut candidate, data, false, 200, threads);
     let last_idx = candidate.haps.len() - 1;
     let new = &candidate.haps[last_idx];
     let others = &candidate.haps[..last_idx];
@@ -1221,7 +1321,7 @@ fn rescue_alleles(
     loglik: &mut f64,
     data: &Patterns,
     cfg: &ReconstructConfig,
-    ln_n: f64,
+    threads: usize,
 ) {
     const TRIED: usize = 8;
     while model.haps.len() < cfg.max_haplotypes {
@@ -1396,7 +1496,7 @@ fn rescue_alleles(
             };
             let share = (e / data.total).clamp(0.0005, 0.5);
             if let AdmitOutcome::Accepted(m, ll) =
-                admit(model, *loglik, &cand, share, data, cfg, ln_n)
+                admit(model, *loglik, &cand, share, data, cfg, threads)
             {
                 let margin = ll - *loglik;
                 if best.as_ref().is_none_or(|b| margin > b.2) {
@@ -1493,7 +1593,7 @@ fn reconstruct_with_threads(
             seed_bits: seeds.iter().map(|s| s.0.clone()).collect(),
         }
     };
-    let mut loglik = fit(&mut model, data, false, 200);
+    let mut loglik = fit(&mut model, data, false, 200, threads);
     // Drop seeds the window does not support, weakest first.
     while model.haps.len() > 1 {
         let weakest = (0..model.haps.len())
@@ -1509,7 +1609,7 @@ fn reconstruct_with_threads(
         model.ids.remove(weakest);
         let norm: f64 = model.pi.iter().sum();
         model.pi.iter_mut().for_each(|p| *p /= norm);
-        loglik = fit(&mut model, data, false, 200);
+        loglik = fit(&mut model, data, false, 200, threads);
     }
     let ln_n = data.total.max(2.0).ln();
     while model.haps.len() < cfg.max_haplotypes {
@@ -1586,7 +1686,7 @@ fn reconstruct_with_threads(
                 continue;
             }
             let share = (better / data.total).clamp(0.01, 0.5);
-            match admit(&model, loglik, hap, share, data, cfg, ln_n) {
+            match admit(&model, loglik, hap, share, data, cfg, threads) {
                 AdmitOutcome::Accepted(candidate, candidate_loglik) => {
                     accepted = Some((candidate, candidate_loglik));
                     break;
@@ -1606,11 +1706,11 @@ fn reconstruct_with_threads(
         model = candidate;
         loglik = candidate_loglik;
     }
-    rescue_alleles(&mut model, &mut loglik, data, cfg, ln_n);
+    rescue_alleles(&mut model, &mut loglik, data, cfg, threads);
     merge_pairs_with_threads(&mut model, &mut loglik, data, threads);
     if !model.robust {
-        prune_site_errors(&mut model, &mut loglik, data, ln_n);
-        prune_pcr_chimeras(&mut model, &mut loglik, data);
+        prune_site_errors(&mut model, &mut loglik, data, ln_n, threads);
+        prune_pcr_chimeras(&mut model, &mut loglik, data, threads);
     }
     model
 }
@@ -1704,7 +1804,7 @@ fn frequency_intervals(
     }
     let eval_sample = |counts: &[f64], total: f64| -> Vec<f64> {
         let mut replicate = model.clone();
-        fit_with_counts(&mut replicate, data, counts, total, true, 60);
+        fit_with_counts(&mut replicate, data, counts, total, true, 60, 1);
         site_weighted_pi_with_counts(&replicate, data, counts, total)
     };
     let mut draws: Vec<Vec<f64>> = vec![Vec::with_capacity(samples.len()); model.haps.len()];
