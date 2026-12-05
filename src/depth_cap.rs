@@ -237,10 +237,12 @@ fn record_span(rec: &bam::Record) -> (usize, usize) {
         let mpos = rec.mpos() as usize;
         let tlen = rec.insert_size();
         let lo = pos.min(mpos);
+        // Without TLEN each mate could only guess the other's end from its own length, and the
+        // two guesses differ: decide on the leftmost position, which both mates know.
         let hi = if tlen != 0 {
             lo.saturating_add(tlen.unsigned_abs() as usize)
         } else {
-            end.max(mpos.saturating_add(end.saturating_sub(pos)))
+            lo.saturating_add(1)
         };
         (lo, hi.max(lo))
     } else {

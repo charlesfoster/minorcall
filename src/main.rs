@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use minorcall::artifact::StrandTest;
 use minorcall::noise_floor;
@@ -8,7 +8,7 @@ use minorcall::ReadKind;
 use minorcall::{call_to_vcf_with_progress, CallerConfig, OutputFormat, ProgressEvent, Stage};
 use std::fs::File;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -1000,6 +1000,12 @@ fn run_call(args: CallArgs) -> Result<()> {
     if audit_path.as_deref().is_some_and(|a| !stdout_output && same_file(a, &output)) {
         bail!("--audit must differ from --output");
     }
+    // The audit is written after the run: a directory that is not there should stop it now.
+    if let Some(dir) = audit_path.as_deref().and_then(Path::parent) {
+        if !dir.as_os_str().is_empty() && !dir.is_dir() {
+            bail!("--audit directory {} does not exist", dir.display());
+        }
+    }
     for control in &args.control {
         minorcall::preflight::check_bam(control, "control BAM")?;
         if std::fs::canonicalize(control).ok() == std::fs::canonicalize(&bam).ok() {
@@ -1199,7 +1205,9 @@ fn run_call(args: CallArgs) -> Result<()> {
             "significant_calls_by_af": noise_floor::audit_json(
                 &summary.af_bands, summary.callable_reference_bases, cfg.min_af, cfg.min_af_indel),
         });
-        serde_json::to_writer_pretty(File::create(path)?, &audit)?;
+        let file =
+            File::create(path).with_context(|| format!("writing audit {}", path.display()))?;
+        serde_json::to_writer_pretty(file, &audit)?;
     }
     // The full report goes beside the output; the terminal shows the headlines.
     let log_path = (!stdout_output).then(|| PathBuf::from(format!("{}.log", output.display())));

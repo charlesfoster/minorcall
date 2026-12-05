@@ -179,8 +179,16 @@ def validate(path, reference):
             significant = float(info["SBP"][0]) < float(settings["minorcall_strand_alpha"])
             large = float(info["SOR"][0]) > float(settings.get("minorcall_sor_max", "inf"))
             strand_test = settings.get("minorcall_strand_test", "both")
-            if {"fisher": significant, "sor": large, "both": significant and large}[strand_test]:
+            one_strand = {"fisher": significant, "sor": large, "both": significant and large}[strand_test]
+            # Overlapping mates: most pairs disagreeing marks a one-mate error; agreeing pairs can
+            # confirm the allele, which lifts the one-strand test's call (not decidable from INFO).
+            mpa, mpd = int(info.get("MPA", ["0"])[0]), int(info.get("MPD", ["0"])[0])
+            if mpd >= 3 and mpd > mpa:
                 expected.add("STRAND_BIAS")
+            elif one_strand:
+                expected.add("STRAND_BIAS")
+                if mpa >= 3 and mpa > mpd and "STRAND_BIAS" not in site_filters:
+                    expected.discard("STRAND_BIAS")
             if (not indel_record and "ENDP" in info and float(info["ENDP"][0]) <= 0.001
                     and float(info["ENDD"][0]) < 0.5 * float(info["ENDB"][0])):
                 expected.add("READ_END")
