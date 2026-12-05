@@ -102,6 +102,12 @@ pub(crate) enum Shows {
 struct Molecule {
     shows: Shows,
     reverse: bool,
+    /// Read 2 of a pair.
+    second: bool,
+    /// Both mates cover the locus and agree, one on each strand (see `SiteMolecules::add`).
+    both_strands: bool,
+    /// The mates disagree on opposite strands, one showing the allele.
+    disagree_allele: bool,
     mapq: u8,
     /// Probability that a read counted for the allele fits it only through base errors.
     doubt: f32,
@@ -956,12 +962,20 @@ fn judge(
         .iter()
         .filter(|m| m.shows == Shows::Reference)
         .count();
-    let forward = support.iter().filter(|m| !m.reverse).count();
-    let reverse = count - forward;
+    let forward = support.iter().filter(|m| m.both_strands || !m.reverse).count();
+    let reverse = support.iter().filter(|m| m.both_strands || m.reverse).count();
+    // As for SNVs: molecules seen on one strand go to the strand test, overlapping mates to the
+    // mate-pair test.
     let mut strands = artifact::StrandTable::default();
+    let mut pairs = artifact::MatePairs::default();
     for m in &molecules {
-        strands.add(m.evidence.stratum, m.reverse, m.shows == Shows::Allele);
+        let allele = m.shows == Shows::Allele;
+        pairs.add(m.evidence.stratum, m.both_strands, allele);
+        if !m.both_strands {
+            strands.add(m.evidence.stratum, m.reverse, allele);
+        }
     }
+    pairs.disagree = gathered.values().filter(|m| m.disagree_allele).count();
     let strand = strands.test();
     let (strand_p, sor) = (strand.p, strand.sor);
     // Any molecule may show the allele through an indel error of its class or
@@ -997,6 +1011,13 @@ fn judge(
         strand_p
     };
     let mut filters = statistical_filters(cfg, depth, count, method, corrected, test_p, sor);
+    if pairs.artefact() {
+        if !filters.contains(&"STRAND_BIAS") {
+            filters.push("STRAND_BIAS");
+        }
+    } else if pairs.confirms() {
+        filters.retain(|f| *f != "STRAND_BIAS");
+    }
     // Long reads: molecules that lean heavily to one strand relative to the site's reads are a
     // systematic error of the pore.
     if cfg.reads == crate::config::ReadKind::Long
@@ -1010,6 +1031,7 @@ fn judge(
         filters.push("MESSY_LOCUS");
     }
     let pos0 = locus.vcf.pos as u64 - 1;
+    let (mate_agree, mate_disagree) = (pairs.agree(), pairs.disagree);
     let artifact_info = artifact_info(summary, sor, &filters, || {
         let alt: Vec<_> = support.iter().map(|m| &m.evidence).collect();
         let pool: Vec<_> = molecules
@@ -1019,6 +1041,7 @@ fn judge(
             .collect();
         artifact::assess(chunk.id, pos0, &locus.vcf.alternate, &alt, &pool).info()
     });
+    let artifact_info = format!("MPA={mate_agree};MPD={mate_disagree};{artifact_info}");
     let realigned = support.iter().filter(|m| m.realigned).count();
     summary.indel_realigned_support += realigned as u64;
     let tested = IndelCandidate {
@@ -1206,6 +1229,9 @@ fn gather(
             let molecule = Molecule {
                 shows: verdict.shows,
                 reverse: record.is_reverse(),
+                second: record.is_last_in_template(),
+                both_strands: false,
+                disagree_allele: false,
                 mapq: record.mapq(),
                 doubt: verdict.doubt,
                 realigned,
@@ -1224,10 +1250,19 @@ fn gather(
                     let old = slot.get_mut();
                     let realigned = old.realigned && molecule.realigned;
                     if old.shows != molecule.shows {
+                        old.disagree_allele = old.disagree_allele
+                            || ((old.shows == Shows::Allele || molecule.shows == Shows::Allele)
+                                && old.second != molecule.second
+                                && old.reverse != molecule.reverse);
                         old.shows = Shows::Discordant;
-                    } else if (molecule.mapq, old.doubt) > (old.mapq, molecule.doubt) {
-                        // Mates that agree count once, through the better mate.
-                        *old = molecule;
+                    } else {
+                        let both_strands = old.both_strands
+                            || (old.second != molecule.second && old.reverse != molecule.reverse);
+                        if (molecule.mapq, old.doubt) > (old.mapq, molecule.doubt) {
+                            // Mates that agree count once, through the better mate.
+                            *old = molecule;
+                        }
+                        old.both_strands = both_strands;
                     }
                     old.realigned = realigned;
                 }

@@ -245,7 +245,7 @@ pub(crate) fn exemption_eligible(
     cfg: &CallerConfig,
     filters: &[&str],
     count: usize,
-    forward: usize,
+    (forward, reverse): (usize, usize),
     depth: usize,
     strand_balance: f64,
 ) -> bool {
@@ -263,7 +263,6 @@ pub(crate) fn exemption_eligible(
     {
         return true;
     }
-    let reverse = count.saturating_sub(forward);
     forward >= 2
         && reverse >= 2
         && filters

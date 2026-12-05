@@ -360,6 +360,67 @@ impl StrandTable {
     }
 }
 
+/// What overlapping mate pairs say about an allele. Paired reads whose mates
+/// both cover a base, one on each strand, see it twice: an error of one strand
+/// makes the mates disagree, so a one-strand artefact has disagreeing pairs and
+/// almost no agreeing ones, whatever the fragment lengths. Molecules seen on
+/// one strand are left to the strand test.
+#[derive(Default)]
+pub(crate) struct MatePairs {
+    /// Per stratum: other molecules seen on one strand, on both; alternate
+    /// molecules seen on one strand, on both.
+    strata: Vec<(u32, [usize; 4])>,
+    /// Pairs on opposite strands whose mates disagree, one showing the allele.
+    pub(crate) disagree: usize,
+}
+
+/// Fewest pairs that judge an allele either way.
+const MIN_MATE_PAIRS: usize = 3;
+
+impl MatePairs {
+    pub(crate) fn add(&mut self, stratum: u32, both_strands: bool, alternate: bool) {
+        let cell = usize::from(alternate) * 2 + usize::from(both_strands);
+        match self.strata.iter_mut().find(|(s, _)| *s == stratum) {
+            Some((_, t)) => t[cell] += 1,
+            None => {
+                let mut t = [0usize; 4];
+                t[cell] = 1;
+                self.strata.push((stratum, t));
+            }
+        }
+    }
+
+    /// Alternate molecules whose mates agree on opposite strands.
+    pub(crate) fn agree(&self) -> usize {
+        self.strata.iter().map(|(_, t)| t[3]).sum()
+    }
+
+    /// Most of the allele's overlapping pairs disagree: it is one mate's error.
+    pub(crate) fn artefact(&self) -> bool {
+        self.disagree >= MIN_MATE_PAIRS && self.disagree > self.agree()
+    }
+
+    /// Most of the allele's molecules behave as real ones: its agreeing pairs
+    /// outnumber the disagreeing ones, and it is seen on both strands at least
+    /// half as often as the other molecules of its strata are (artefact
+    /// molecules, never seen on both strands, dilute that share). A strand
+    /// imbalance of its molecules seen on one strand is then not an artefact.
+    pub(crate) fn confirms(&self) -> bool {
+        let agree = self.agree();
+        if agree < MIN_MATE_PAIRS || agree <= self.disagree {
+            return false;
+        }
+        let alt: usize = self.strata.iter().map(|(_, t)| t[2] + t[3]).sum();
+        let expected: f64 = self
+            .strata
+            .iter()
+            .filter(|(_, t)| t[0] + t[1] > 0)
+            .map(|(_, t)| (t[2] + t[3]) as f64 / alt as f64 * t[1] as f64 / (t[0] + t[1]) as f64)
+            .sum();
+        agree as f64 / alt as f64 >= 0.5 * expected
+    }
+}
+
 /// The stratified strand test of one allele.
 #[derive(Clone, Copy)]
 pub(crate) struct StrandResult {

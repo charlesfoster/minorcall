@@ -33,6 +33,9 @@ pub(crate) struct Observation {
     pub(crate) cycle: u16,
     /// Read 2 of a pair.
     pub(crate) second: bool,
+    /// Both mates of the pair cover the base and agree, one on each strand: the molecule was seen
+    /// on both strands, so its strand says nothing about a one-strand artefact.
+    pub(crate) both_strands: bool,
     pub(crate) evidence: artifact::ReadEvidence,
 }
 
@@ -335,6 +338,8 @@ pub(crate) struct SnvCaller {
     cache: AlignmentCache,
     sites: SiteMolecules,
     observations: Vec<Observation>,
+    /// The two bases of each molecule whose mates disagree on opposite strands.
+    disagreeing: Vec<[u8; 2]>,
     probs: Vec<f64>,
     /// Molecules that delete the current base: they have no base to count, but they
     /// are part of the population the alternate fraction should be read against.
@@ -609,12 +614,13 @@ impl SnvCaller {
                     })
                     .min(u16::MAX as usize) as u16,
                     second: rec.is_last_in_template(),
+                    both_strands: false,
                     evidence: alignment.geometry.at(qpos),
                 },
                 &mut summary.discordant_overlaps,
             );
         }
-        self.sites.collect(&mut self.observations);
+        self.sites.collect(&mut self.observations, &mut self.disagreeing);
         Ok(())
     }
 
@@ -632,11 +638,12 @@ impl SnvCaller {
         let cfg = ctx.cfg;
         let (id, pos, ref_base, depth, ref_count) = (s.id, s.pos, s.ref_base, s.depth, s.ref_count);
         let observations = &self.observations;
-        let (mut count, mut forward) = (0usize, 0usize);
+        let (mut count, mut forward, mut reverse) = (0usize, 0usize, 0usize);
         let (mut sum_bq, mut sum_mq, mut sum_aq) = (0f64, 0f64, 0f64);
         for o in observations.iter().filter(|o| o.base == alt) {
             count += 1;
-            forward += !o.reverse as usize;
+            forward += usize::from(o.both_strands || !o.reverse);
+            reverse += usize::from(o.both_strands || o.reverse);
             sum_bq += o.bq as f64;
             sum_mq += o.mq as f64;
             sum_aq += o.alignment_phred();
@@ -645,7 +652,6 @@ impl SnvCaller {
             return None;
         }
         summary.candidate_alleles += 1;
-        let reverse = count - forward;
         let alt_index = base_index(alt);
         let has_dominant_other =
             s.dom_base != ref_base && s.dom_base != alt && s.dom_count * 2 > depth;
@@ -668,12 +674,22 @@ impl SnvCaller {
         summary.snv_pvalues.push(p);
         let lperr = lperr_from_ln(ln_p, p);
         let corrected = (p * ctx.ntests as f64).min(1.0);
+        // A molecule seen on both strands counts once on each: a one-strand artefact makes the
+        // mates disagree, and that molecule is dropped.
+        // Molecules seen on one strand go to the strand test; those whose mates agree on opposite
+        // strands, and those whose mates disagree, to the mate-pair test.
         let mut strands = artifact::StrandTable::default();
+        let mut pairs = artifact::MatePairs::default();
         for o in observations.iter().filter(|o| {
             o.base == alt || o.base == ref_base || (has_dominant_other && o.base == s.dom_base)
         }) {
-            strands.add(o.evidence.stratum, o.reverse, o.base == alt);
+            pairs.add(o.evidence.stratum, o.both_strands, o.base == alt);
+            if !o.both_strands {
+                strands.add(o.evidence.stratum, o.reverse, o.base == alt);
+            }
         }
+        pairs.disagree = self.disagreeing.iter().filter(|b| b.contains(&alt)).count();
+        let (mate_agree, mate_disagree) = (pairs.agree(), pairs.disagree);
         let strand = strands.test();
         let (strand_p, sor) = (strand.p, strand.sor);
         let other_depth = depth - ref_count - count;
@@ -690,6 +706,13 @@ impl SnvCaller {
             strand_p
         };
         let mut filters = statistical_filters(cfg, depth, count, method, corrected, test_p, sor);
+        if pairs.artefact() {
+            if !filters.contains(&"STRAND_BIAS") {
+                filters.push("STRAND_BIAS");
+            }
+        } else if pairs.confirms() {
+            filters.retain(|f| *f != "STRAND_BIAS");
+        }
         if cfg.reads == ReadKind::Long && !filters.contains(&"STRAND_BIAS") {
             let long_strand = if other_depth > 0 {
                 let mut all_strands = artifact::StrandTable::default();
@@ -736,7 +759,7 @@ impl SnvCaller {
         // A haplotype's own read geometry is not an artefact: an allele whose
         // molecules carry another minor allele nearby is exempt.
         let mut exemption = String::new();
-        if linkage::exemption_eligible(cfg, &filters, count, forward, depth, strand.balance) {
+        if linkage::exemption_eligible(cfg, &filters, count, (forward, reverse), depth, strand.balance) {
             let need_both_strands = filters.contains(&"ERROR_TEST");
             if let Some(link) = linkage::snv_linkage(pileup, ctx, pos, alt, need_both_strands) {
                 exemption = format!(";LINKX={};LINKXF={}", link.info(), filters.join("&"));
@@ -778,7 +801,7 @@ impl SnvCaller {
             String::new()
         };
         let info_prefix = format!(
-            "DP={depth};AD={ref_count},{count};OD={other_depth};AF={allele_fraction};PERR={p:.8e};PCORR={corrected:.8e};LPERR={lperr:.4};PMETHOD={method};SBP={strand_p:.8e};SAF={forward};SAR={reverse};MBQ={:.2};MMQ={:.2};MAQ={:.2};{artifact_info}{span_info}",
+            "DP={depth};AD={ref_count},{count};OD={other_depth};AF={allele_fraction};PERR={p:.8e};PCORR={corrected:.8e};LPERR={lperr:.4};PMETHOD={method};SBP={strand_p:.8e};SAF={forward};SAR={reverse};MPA={mate_agree};MPD={mate_disagree};MBQ={:.2};MMQ={:.2};MAQ={:.2};{artifact_info}{span_info}",
             sum_bq / count as f64,
             sum_mq / count as f64,
             sum_aq / count as f64,

@@ -126,6 +126,8 @@ pub(crate) type KeyMap<V> = HashMap<u128, V, BuildHasherDefault<KeyHasher>>;
 struct Slot {
     stamp: u32,
     conflict: bool,
+    /// The disagreeing mate's base when the mates lie on opposite strands, else 0.
+    other: u8,
     observation: Observation,
 }
 
@@ -153,14 +155,17 @@ impl SiteMolecules {
     }
 
     /// Record `observation` for `molecule`. Mates that show different bases
-    /// are discordant and the molecule is dropped for this site; mates that
-    /// agree keep the observation with the lower error probability.
+    /// are discordant and the molecule is dropped for this site (when they lie
+    /// on opposite strands, both bases are kept for the mate-pair test); mates
+    /// that agree keep the observation with the lower error probability, marked
+    /// as seen on both strands when the mates lie on opposite strands.
     pub(crate) fn add(&mut self, molecule: u32, observation: Observation, discordant: &mut u64) {
         let index = molecule as usize;
         if index >= self.slots.len() {
             let empty = Slot {
                 stamp: 0,
                 conflict: false,
+                other: 0,
                 observation,
             };
             self.slots.resize(index + 1, empty);
@@ -170,24 +175,43 @@ impl SiteMolecules {
             *slot = Slot {
                 stamp: self.stamp,
                 conflict: false,
+                other: 0,
                 observation,
             };
             self.order.push(molecule);
         } else if slot.conflict {
         } else if slot.observation.base != observation.base {
             slot.conflict = true;
+            if observation.second != slot.observation.second
+                && observation.reverse != slot.observation.reverse
+            {
+                slot.other = observation.base;
+            }
             *discordant += 1;
-        } else if observation.error_probability() < slot.observation.error_probability() {
-            slot.observation = observation;
+        } else {
+            let both_strands = slot.observation.both_strands
+                || (observation.second != slot.observation.second
+                    && observation.reverse != slot.observation.reverse);
+            if observation.error_probability() < slot.observation.error_probability() {
+                slot.observation = observation;
+            }
+            slot.observation.both_strands = both_strands;
         }
     }
 
-    pub(crate) fn collect(&self, out: &mut Vec<Observation>) {
+    /// The site's molecules, and in `disagreeing` the two bases of each
+    /// molecule whose mates disagree on opposite strands.
+    pub(crate) fn collect(&self, out: &mut Vec<Observation>, disagreeing: &mut Vec<[u8; 2]>) {
         out.clear();
-        out.extend(self.order.iter().filter_map(|&m| {
+        disagreeing.clear();
+        for &m in &self.order {
             let slot = &self.slots[m as usize];
-            (!slot.conflict).then_some(slot.observation)
-        }));
+            if !slot.conflict {
+                out.push(slot.observation);
+            } else if slot.other != 0 {
+                disagreeing.push([slot.observation.base, slot.other]);
+            }
+        }
     }
 }
 
@@ -205,6 +229,7 @@ mod tests {
             reverse: false,
             cycle: 0,
             second: false,
+            both_strands: false,
             evidence: ReadEvidence {
                 frag: (0, 0),
                 end_distance: 0,
@@ -249,14 +274,14 @@ mod tests {
         site.add(0, obs(b'C', 20), &mut discordant);
         site.add(0, obs(b'G', 20), &mut discordant);
         site.add(0, obs(b'C', 20), &mut discordant);
-        site.collect(&mut out);
+        site.collect(&mut out, &mut Vec::new());
         assert_eq!(discordant, 1);
         assert_eq!(out.len(), 1);
         assert_eq!((out[0].base, out[0].bq), (b'A', 30));
         // A new site starts clean.
         site.begin();
         site.add(0, obs(b'T', 11), &mut discordant);
-        site.collect(&mut out);
+        site.collect(&mut out, &mut Vec::new());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].base, b'T');
     }
