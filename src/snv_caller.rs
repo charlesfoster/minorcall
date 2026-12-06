@@ -679,13 +679,19 @@ impl SnvCaller {
         // Molecules seen on one strand go to the strand test; those whose mates agree on opposite
         // strands, and those whose mates disagree, to the mate-pair test.
         let mut strands = artifact::StrandTable::default();
+        // Every molecule on the strands it was read on, for the linkage exemption's balance.
+        let mut all_strands = artifact::StrandTable::default();
         let mut pairs = artifact::MatePairs::default();
         for o in observations.iter().filter(|o| {
             o.base == alt || o.base == ref_base || (has_dominant_other && o.base == s.dom_base)
         }) {
             pairs.add(o.evidence.stratum, o.both_strands, o.base == alt);
-            if !o.both_strands {
+            if o.both_strands {
+                all_strands.add(o.evidence.stratum, false, o.base == alt);
+                all_strands.add(o.evidence.stratum, true, o.base == alt);
+            } else {
                 strands.add(o.evidence.stratum, o.reverse, o.base == alt);
+                all_strands.add(o.evidence.stratum, o.reverse, o.base == alt);
             }
         }
         pairs.disagree = self.disagreeing.iter().filter(|b| b.contains(&alt)).count();
@@ -759,7 +765,15 @@ impl SnvCaller {
         // A haplotype's own read geometry is not an artefact: an allele whose
         // molecules carry another minor allele nearby is exempt.
         let mut exemption = String::new();
-        if linkage::exemption_eligible(cfg, &filters, count, (forward, reverse), depth, strand.balance) {
+        // A haplotype seen in agreeing mates is on both strands even when its molecules seen on one
+        // strand lean to one side (the test above leaves the pairs out). Not for an error-test
+        // lift: an amplicon template error is read in overlapping mates too.
+        let eligible =
+            |balance| linkage::exemption_eligible(cfg, &filters, count, (forward, reverse), depth, balance);
+        let pairs_count = !filters.contains(&"ERROR_TEST");
+        if eligible(strand.balance)
+            || (pairs_count && eligible(1.0) && eligible(all_strands.test().balance))
+        {
             let need_both_strands = filters.contains(&"ERROR_TEST");
             if let Some(link) = linkage::snv_linkage(pileup, ctx, pos, alt, need_both_strands) {
                 exemption = format!(";LINKX={};LINKXF={}", link.info(), filters.join("&"));
