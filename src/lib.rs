@@ -54,7 +54,7 @@ pub use summary::{CallSummary, DepthCapSummary};
 
 use anyhow::{anyhow, bail, Context, Result};
 use chunk::{process_chunk, Chunk, ChunkContext};
-use depth_cap::{DepthCap, DepthProfile, DEEP_DEPTH, DEPTH_BIN};
+use depth_cap::{DepthCap, DepthProfile, DEPTH_BIN, TRAIN_MAX_DEPTH};
 use error_model::ErrorModel;
 use header::write_header;
 use indel_model::IndelModel;
@@ -234,7 +234,7 @@ fn plan_chunks<'a>(
                 let s = (f * DEPTH_BIN).min(len);
                 let e = ((last + 1) * DEPTH_BIN).min(len);
                 covered_bp += nonzero * DEPTH_BIN;
-                let deep = peak as usize > DEEP_DEPTH;
+                let deep = peak as usize > TRAIN_MAX_DEPTH;
                 has_ultra_deep |= deep;
                 contig_spans.push((s, e, deep));
             } else {
@@ -553,10 +553,10 @@ pub fn call_to_vcf_with_progress(
     let stdout = output_path == Path::new("-");
     let (mut out, temporary_bcf) = open_output(output_path, cfg)?;
     let depth_profile = DepthProfile::build(bam_path, &order, &reference, &header, cfg)?;
-    // The error models learn from the same reads the calls use; `--max-depth 0` keeps them all.
-    let call_cap = match cfg.max_depth {
-        0 => DepthCap::default(),
-        cap => depth_profile.cap(cap),
+    // `--max-depth 0`: every read, in training too.
+    let (train_cap, call_cap) = match cfg.max_depth {
+        0 => (DepthCap::default(), DepthCap::default()),
+        cap => (depth_profile.cap(TRAIN_MAX_DEPTH.min(cap)), depth_profile.cap(cap)),
     };
     if call_cap.capped_bins > 0 {
         summary.depth_capping = Some(DepthCapSummary {
@@ -570,7 +570,7 @@ pub fn call_to_vcf_with_progress(
         report(ProgressEvent::stage(Stage::CalibratingBaseQualities));
     }
     let (snv_model, calibration, context) =
-        error_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg, &call_cap)?;
+        error_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg, &train_cap)?;
     summary.snv_calibration = Some(calibration);
     summary.snv_context_model = Some(context);
     // The indels the alignments show are needed even when none is called: they
