@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Reference bin size (bp) for local depth tracking and capping.
 pub(crate) const DEPTH_BIN: usize = 64;
-/// Maximum local depth retained during SNV error-model training.
-pub(crate) const TRAIN_MAX_DEPTH: usize = 20_000;
+/// Depth above which a contig's local depth is profiled (for the cap) and its chunks are planned by depth.
+pub(crate) const DEEP_DEPTH: usize = 20_000;
 
 /// Per-contig binned fragment depth for contigs dense enough to exceed training or calling limits.
 #[derive(Clone, Debug, Default)]
@@ -31,8 +31,8 @@ pub(crate) struct DepthCap {
 }
 
 impl DepthProfile {
-    /// Profiles contigs whose mapped-read count exceeds `TRAIN_MAX_DEPTH.min(cfg.max_depth)`
-    /// (`TRAIN_MAX_DEPTH` when `max_depth` is 0, no cap: the profile still plans the chunks).
+    /// Profiles contigs whose mapped-read count exceeds `DEEP_DEPTH.min(cfg.max_depth)`
+    /// (`DEEP_DEPTH` when `max_depth` is 0, no cap: the profile still plans the chunks).
     /// Contigs at normal depth skip scanning completely and leave empty bin vectors.
     pub(crate) fn build(
         bam_path: &Path,
@@ -44,8 +44,8 @@ impl DepthProfile {
         let n_tids = header.target_count() as usize;
         let mut bins = vec![Vec::new(); n_tids];
         let trigger = match cfg.max_depth {
-            0 => TRAIN_MAX_DEPTH,
-            cap => TRAIN_MAX_DEPTH.min(cap),
+            0 => DEEP_DEPTH,
+            cap => DEEP_DEPTH.min(cap),
         } as u64;
         let mut reader = bam::IndexedReader::from_path(bam_path)
             .with_context(|| format!("opening indexed BAM {}", bam_path.display()))?;
