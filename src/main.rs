@@ -49,7 +49,7 @@ const ADVANCED: &str = "Advanced (defaults from validation)";
 
 #[derive(Clone, Copy, ValueEnum)]
 enum PhaseModeArg {
-    /// Local read-backed blocks (`minorcall haplotype`)
+    /// Local read-backed phase blocks (`minorcall haplotype`)
     Haplotype,
     /// Mixture-model extended haplotypes (`minorcall reconstruct`)
     Reconstruct,
@@ -83,19 +83,21 @@ enum Command {
     /// Biological replicates differ in their real variants, so requiring concordance would
     /// delete true differences.
     Replicates(ReplicatesArgs),
-    /// Phase PASS alleles into local haplotype blocks covered end-to-end by molecules.
+    /// Phase PASS alleles into local phase blocks covered end-to-end by molecules.
     ///
-    /// Joins alleles into blocks while enough molecules cover all of them and counts the
-    /// haplotypes those molecules show. Blocks are not joined to each other.
+    /// Joins alleles into a phase block while enough molecules cover all of them and counts the
+    /// haplotypes those molecules show. Phase blocks are not joined to each other.
     Haplotype(HaplotypeArgs),
     /// Reconstruct extended local haplotypes and frequencies from PASS alleles.
     ///
     /// Fits a mixture of haplotypes to what molecules show, including molecules that cover only part
-    /// of a group of linked alleles; reports each haplotype with a bootstrap frequency interval.
+    /// of a phase block (a stretch of the genome over which reads link the alleles); reports each
+    /// haplotype of each phase block with a bootstrap frequency interval.
     /// Windows of --max-span overlap by half and are joined into longer haplotypes where the major
     /// ones can be told apart; a join stops where two major haplotypes agree over a stretch longer
-    /// than a fragment. A rare haplotype too unlike any of the chain's (a minor strain first found
-    /// part-way along) is followed across windows as a block of its own. Other columns as in
+    /// than a fragment, and the next phase block starts. A rare haplotype too unlike any of the
+    /// chain's (a minor strain first found part-way along) is followed across windows as a phase
+    /// block of its own. Other columns as in
     /// `haplotype`.
     Reconstruct(ReconstructArgs),
     /// Add amino-acid consequences (INFO/MCSQ) from a GFF3 annotation.
@@ -220,9 +222,9 @@ struct HaplotypeArgs {
     /// Include reads marked as duplicates.
     #[arg(long)]
     include_duplicates: bool,
-    /// Maximum block span in bp [default: 500 short reads; 4x median length (2000-5000) long reads].
+    /// Maximum phase block span in bp [default: 500 short reads; 4x median length (2000-5000) long reads].
     ///
-    /// The widest stretch of reference one block may cover; at most what a fragment spans. For
+    /// The widest stretch of reference one phase block may cover; at most what a fragment spans. For
     /// long reads the default is four times the median aligned read length, clamped to 2000-5000.
     #[arg(long)]
     max_span: Option<i64>,
@@ -237,7 +239,7 @@ struct HaplotypeArgs {
     /// primer, not the template, and are not used.
     #[arg(long)]
     primers: Option<PathBuf>,
-    /// Minimum molecules informative at every allele of a block.
+    /// Minimum molecules informative at every allele of a phase block.
     #[arg(long, default_value_t = 10)]
     min_molecules: usize,
     /// Minimum molecules supporting a reported haplotype.
@@ -308,9 +310,13 @@ struct ReconstructArgs {
     /// Fraction of the molecules a haplotype needs to be reported.
     #[arg(long)]
     min_haplotype_fraction: Option<f64>,
-    /// At most this many haplotypes per linked allele group [default: no limit; the data decide].
+    /// At most this many haplotypes in each phase block [default: no limit; the data decide].
+    ///
+    /// A phase block is a stretch of the genome over which reads link the alleles; reads do not
+    /// tell which haplotype of one block continues as which in another, so there is no limit
+    /// across blocks. Where one block covers the genome, this is the limit for the sample.
     #[arg(long)]
-    max_haplotypes: Option<usize>,
+    max_haplotypes_per_block: Option<usize>,
     /// Per-allele error rate (0 < rate < 1); recurrent errors can resemble rare haplotypes.
     ///
     /// Chance that a molecule shows the wrong base at an allele it informs, from sequencing and
@@ -334,7 +340,7 @@ struct ReconstructArgs {
     fasta: Option<PathBuf>,
     /// How --fasta builds sequences [default: sites short reads; consensus long reads].
     ///
-    /// `sites` splices the called alleles into the reference over each block's site span.
+    /// `sites` splices the called alleles into the reference over each phase block's site span.
     /// `consensus` extends across the reads assigned to each haplotype and writes N where depth or
     /// agreement is low, so it is the default for long reads, whose reads reach beyond the called
     /// sites.
@@ -364,7 +370,7 @@ enum ChimerasArg {
 
 #[derive(Copy, Clone, ValueEnum)]
 enum FastaModeArg {
-    /// Splice called alleles into the reference over the block's site span
+    /// Splice called alleles into the reference over the phase block's site span
     Sites,
     /// Extend across reads assigned to each haplotype; emit N where depth or agreement is low
     Consensus,
@@ -755,7 +761,7 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
             primers: args.primers,
             tuning: detection.tuning(),
         },
-        max_haplotypes: args.max_haplotypes.unwrap_or(usize::MAX),
+        max_haplotypes: args.max_haplotypes_per_block.unwrap_or(usize::MAX),
         error_rate: args.error_rate,
         keep_local: args.keep_local,
         read_assignments: args.read_assignments,

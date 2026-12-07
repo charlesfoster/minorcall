@@ -122,11 +122,11 @@ minorcall reconstruct --reference ref.fa --bam sample.bam --vcf calls.vcf \
   -t 4
 ```
 
-`-t` / `--threads` speeds up `reconstruct` across contigs, candidate scoring, bootstrap intervals, and BGZF BAM decompression with deterministic output order (matching `-t 1`). `--fasta` defaults to read-backed consensus on long reads and called-site sequences on short reads. Select either explicitly with `--fasta-mode consensus|sites`. Consensus uses the reads assigned in each block and marks weakly supported bases `N`; the assignment table has a row for every block a read informs, with `primary` = `1` on one row per read (the assigned row with the most informative sites).
+`-t` / `--threads` speeds up `reconstruct` across contigs, candidate scoring, bootstrap intervals, and BGZF BAM decompression with deterministic output order (matching `-t 1`). `--fasta` defaults to read-backed consensus on long reads and called-site sequences on short reads. Select either explicitly with `--fasta-mode consensus|sites`. Consensus uses the reads assigned in each phase block and marks weakly supported bases `N`; the assignment table has a row for every phase block a read informs, with `primary` = `1` on one row per read (the assigned row with the most informative sites).
 
 Long-read consensus also uses sample-trained run-length kernels to resolve uncertain short homopolymers, with strong likelihood and context guards. This adds one training pass over the BAM when exporting consensus FASTA. It improves sequence accuracy after assignment; it does not discover additional haplotypes. See [output fields](docs/output-fields.md#minorcall-reconstruct) for the correction rules.
 
-`haplotype` is the model-free alternative for direct physical linkage: it joins PASS alleles into blocks only while enough single molecules span all of them end-to-end (`--min-molecules`, `--max-span`) and counts those exact spanning patterns with 95% Wilson intervals (pooling rare patterns and errors into `other`, without window chaining). Use it to inspect raw molecule support, *cis* vs. *trans* evidence without mixture-model assumptions, or local noise enrichment (`other`).
+`haplotype` is the model-free alternative for direct physical linkage: it joins PASS alleles into phase blocks only while enough single molecules span all of them end-to-end (`--min-molecules`, `--max-span`) and counts those exact spanning patterns with 95% Wilson intervals (pooling rare patterns and errors into `other`, without window chaining). Use it to inspect raw molecule support, *cis* vs. *trans* evidence without mixture-model assumptions, or local noise enrichment (`other`).
 
 ```sh
 minorcall haplotype --reference ref.fa --bam sample.bam --vcf calls.vcf -o local_haplotypes.tsv

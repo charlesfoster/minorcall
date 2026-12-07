@@ -128,7 +128,9 @@ pub struct ReconstructSummary {
     pub small_indels: usize,
     pub assigned_reads: usize,
     pub unassigned_reads: usize,
-    /// Blocks that reached `--max-haplotypes`, and that limit.
+    /// Fewest and most haplotypes written for one phase block.
+    pub per_block: (usize, usize),
+    /// Windows whose search for haplotypes stopped at `--max-haplotypes-per-block`, and that limit.
     pub capped: usize,
     pub max_haplotypes: usize,
     /// Haplotypes that join more frequent ones, and their molecules summed over blocks; whether
@@ -231,6 +233,8 @@ struct Model {
     ids: Vec<Option<usize>>,
     /// The seeds' known alleles (2 where unknown); a haplotype that descends from a seed keeps them.
     seed_bits: Vec<Vec<u8>>,
+    /// Whether a search for haplotypes stopped at `--max-haplotypes-per-block`.
+    at_limit: bool,
 }
 
 fn mismatches(row: &[u8], hap: &[u8]) -> (usize, usize) {
@@ -420,74 +424,114 @@ fn resolve_siblings(
 }
 
 /// One E-step of `fit_with_counts` on `threads` threads: each pattern's responsibilities in
-/// parallel, then each haplotype's weight and allele votes, and the log-likelihood, summed in
-/// pattern order as the sequential loop sums them, so the fit is the same at any thread count.
+/// parallel over patterns, keeping those the step counts (at least 1e-6) in pattern order; then
+/// each haplotype's weight, and its allele votes in parallel over sites. Every weight, vote and
+/// the log-likelihood is summed in pattern order as the sequential loop sums it, so the fit is the
+/// same at any thread count.
+#[allow(clippy::too_many_arguments)]
 fn em_step_parallel(
-    scorer: &Scorer,
+    ln_pi: &[f64],
+    ln_pat: &[f64],
+    cuts: &[f64],
     data: &Patterns,
     counts: &[f64],
     threads: usize,
-    (resp, lse_rows): (&mut [f64], &mut [f64]),
+    lse_rows: &mut [f64],
     (weight, votes): (&mut [f64], &mut [[f64; 2]]),
     loglik: &mut f64,
 ) {
     let (k, rows, width) = (weight.len(), lse_rows.len(), data.width);
     let chunk = rows.div_ceil(threads);
-    std::thread::scope(|s| {
-        let row_chunks = resp.chunks_mut(chunk * k).zip(lse_rows.chunks_mut(chunk));
-        for (c, (resp_c, lse_c)) in row_chunks.enumerate() {
-            s.spawn(move || {
-                let mut terms = vec![0.0; k];
-                for (j, lse) in lse_c.iter_mut().enumerate() {
-                    let i = c * chunk + j;
-                    scorer.terms(data, i, &mut terms);
-                    *lse = log_sum_exp(&terms);
-                    for h in 0..k {
-                        resp_c[j * k + h] = counts[i] * (terms[h] - *lse).exp();
+    // (pattern, haplotype, responsibility) of every responsibility counted, in pattern order.
+    let kept: Vec<Vec<(u32, u32, f64)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = lse_rows
+            .chunks_mut(chunk)
+            .enumerate()
+            .map(|(c, lse_c)| {
+                s.spawn(move || {
+                    let mut terms = vec![0.0; k];
+                    let mut out = Vec::new();
+                    for (j, lse) in lse_c.iter_mut().enumerate() {
+                        let i = c * chunk + j;
+                        for h in 0..k {
+                            terms[h] = ln_pi[h] + ln_pat[i * k + h];
+                        }
+                        *lse = log_sum_exp(&terms);
+                        for h in 0..k {
+                            let d = terms[h] - *lse;
+                            if d < cuts[i] {
+                                continue;
+                            }
+                            let r = counts[i] * d.exp();
+                            if r >= 1e-6 {
+                                out.push((i as u32, h as u32, r));
+                            }
+                        }
                     }
-                }
-            });
-        }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("E-step worker"))
+            .collect()
     });
     for (i, lse) in lse_rows.iter().enumerate() {
         *loglik += counts[i] * lse;
     }
-    let per = k.div_ceil(threads);
-    let resp: &[f64] = resp;
-    // With fixed haplotypes there are no votes: each worker gets an empty slice.
-    let vote_chunks: Vec<&mut [[f64; 2]]> = if votes.is_empty() {
-        weight.chunks(per).map(|_| &mut [][..]).collect()
-    } else {
-        votes.chunks_mut(per * width).collect()
-    };
-    std::thread::scope(|s| {
-        for (c, (weight_c, votes_c)) in weight.chunks_mut(per).zip(vote_chunks).enumerate() {
-            s.spawn(move || {
-                for (j, w) in weight_c.iter_mut().enumerate() {
-                    let h = c * per + j;
-                    for i in 0..rows {
-                        let r = resp[i * k + h];
-                        if r < 1e-6 {
-                            continue;
-                        }
-                        *w += r;
-                        if !votes_c.is_empty() {
-                            let own = &mut votes_c[j * width..(j + 1) * width];
-                            for wd in 0..data.words {
-                                let (mut seen, alt) =
-                                    (data.obs[i * data.words + wd], data.alt[i * data.words + wd]);
-                                while seen != 0 {
-                                    let bit = seen.trailing_zeros() as usize;
-                                    seen &= seen - 1;
-                                    own[wd * 64 + bit][usize::from((alt >> bit) & 1 == 1)] += r;
-                                }
+    for &(_, h, r) in kept.iter().flatten() {
+        weight[h as usize] += r;
+    }
+    if votes.is_empty() {
+        return;
+    }
+    let kept = &kept;
+    let per = width.div_ceil(threads);
+    let parts: Vec<(usize, Vec<[f64; 2]>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..width)
+            .step_by(per)
+            .map(|first| {
+                s.spawn(move || {
+                    let end = (first + per).min(width);
+                    let n = end - first;
+                    let mut local = vec![[0.0f64; 2]; k * n];
+                    let words: Vec<(usize, u64)> = (first / 64..=(end - 1) / 64)
+                        .map(|wd| {
+                            let lo = first.max(wd * 64) - wd * 64;
+                            let hi = end.min(wd * 64 + 64) - wd * 64;
+                            let span = if hi - lo == 64 { u64::MAX } else { ((1u64 << (hi - lo)) - 1) << lo };
+                            (wd, span)
+                        })
+                        .collect();
+                    for &(i, h, r) in kept.iter().flatten() {
+                        let (i, h) = (i as usize, h as usize);
+                        let own = &mut local[h * n..(h + 1) * n];
+                        for &(wd, span) in &words {
+                            let (mut seen, alt) =
+                                (data.obs[i * data.words + wd] & span, data.alt[i * data.words + wd]);
+                            while seen != 0 {
+                                let bit = seen.trailing_zeros() as usize;
+                                seen &= seen - 1;
+                                own[wd * 64 + bit - first][usize::from((alt >> bit) & 1 == 1)] += r;
                             }
                         }
                     }
-                }
-            });
-        }
+                    (first, local)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("vote worker"))
+            .collect()
     });
+    for (first, local) in parts {
+        let n = local.len() / k;
+        for h in 0..k {
+            votes[h * width + first..h * width + first + n].copy_from_slice(&local[h * n..(h + 1) * n]);
+        }
+    }
 }
 
 /// Expectation-maximisation from the model's current values; returns the log-likelihood.
@@ -514,33 +558,46 @@ fn fit_with_counts(
     let parallel = threads > 1 && k > 1 && rows >= PARALLEL_FIT_MIN_ROWS;
     let mut previous = f64::NEG_INFINITY;
     let mut terms = vec![0.0; k];
-    let (mut resp, mut lse_rows) = if parallel {
-        (vec![0.0; rows * k], vec![0.0; rows])
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let mut lse_rows = if parallel { vec![0.0; rows] } else { Vec::new() };
+    // `ln P(pattern | haplotype)` for every pattern and haplotype (row-major), kept from step to
+    // step for each haplotype that has not changed while the error rates have not either; the
+    // values are those the scorer gives, so the fit is the same.
+    let mut ln_pat = vec![0.0f64; rows * k];
+    let mut scored: Vec<Option<Vec<u8>>> = vec![None; k];
+    // A responsibility `count * exp(d)` below 1e-6 is ignored; below each pattern's cut-off for
+    // `d` (with a margin far above rounding) it is certainly below, and is not computed.
+    let cuts: Vec<f64> = counts[..rows].iter().map(|&c| (1e-6 / c).ln() - 1e-6).collect();
     for _ in 0..max_iter {
         let scorer = Scorer::new(model, data);
+        refresh_ln_patterns(&scorer, model, data, rows, &mut scored, &mut ln_pat, threads);
         let mut weight = vec![0.0; k];
         let mut votes = vec![[0.0f64; 2]; if fixed { 0 } else { k * width }];
         let mut loglik = 0.0;
         if parallel {
             em_step_parallel(
-                &scorer,
+                &scorer.ln_pi,
+                &ln_pat,
+                &cuts,
                 data,
                 counts,
                 threads,
-                (&mut resp, &mut lse_rows),
+                &mut lse_rows,
                 (&mut weight, &mut votes),
                 &mut loglik,
             );
         } else {
             for (i, &count) in counts.iter().enumerate().take(rows) {
-                scorer.terms(data, i, &mut terms);
+                for h in 0..k {
+                    terms[h] = scorer.ln_pi[h] + ln_pat[i * k + h];
+                }
                 let lse = log_sum_exp(&terms);
                 loglik += count * lse;
                 for h in 0..k {
-                    let r = count * (terms[h] - lse).exp();
+                    let d = terms[h] - lse;
+                    if d < cuts[i] {
+                        continue;
+                    }
+                    let r = count * d.exp();
                     if r < 1e-6 {
                         continue;
                     }
@@ -606,6 +663,8 @@ fn fit_with_counts(
                     ((bad + 1.0) / (seen + 1.0 / eps0)).max(eps0).min(ceiling)
                 })
                 .collect();
+            // New error rates: every haplotype's scores are out of date.
+            scored.iter_mut().for_each(|h| *h = None);
         }
         let norm: f64 = model.pi.iter().sum();
         model.pi.iter_mut().for_each(|p| *p /= norm);
@@ -614,8 +673,63 @@ fn fit_with_counts(
         }
         previous = loglik;
     }
-    // Each pass scores the model before its own update; the one returned is the fitted one.
-    total_loglik_with_counts(model, data, counts)
+    // Each pass scores the model before its own update; the one returned is the fitted one
+    // (as `total_loglik_with_counts` scores it, from the kept scores).
+    let scorer = Scorer::new(model, data);
+    refresh_ln_patterns(&scorer, model, data, rows, &mut scored, &mut ln_pat, threads);
+    counts
+        .iter()
+        .enumerate()
+        .take(rows)
+        .map(|(i, &count)| {
+            for h in 0..k {
+                terms[h] = scorer.ln_pi[h] + ln_pat[i * k + h];
+            }
+            count * log_sum_exp(&terms)
+        })
+        .sum()
+}
+
+/// Recomputes the columns of `ln_pat` (`rows` x haplotypes, row-major) of the haplotypes that
+/// differ from the one each column was scored for (`scored`), on `threads` threads when there are
+/// enough patterns; each value is `scorer.ln_pattern`, whichever thread computes it.
+fn refresh_ln_patterns(
+    scorer: &Scorer,
+    model: &Model,
+    data: &Patterns,
+    rows: usize,
+    scored: &mut [Option<Vec<u8>>],
+    ln_pat: &mut [f64],
+    threads: usize,
+) {
+    let k = model.haps.len();
+    let stale: Vec<usize> = (0..k)
+        .filter(|&h| scored[h].as_deref() != Some(model.haps[h].as_slice()))
+        .collect();
+    if stale.is_empty() {
+        return;
+    }
+    let fill = |first: usize, block: &mut [f64]| {
+        for (j, row) in block.chunks_mut(k).enumerate() {
+            for &h in &stale {
+                row[h] = scorer.ln_pattern(data, first + j, &scorer.masks[h]);
+            }
+        }
+    };
+    if threads > 1 && rows >= PARALLEL_FIT_MIN_ROWS {
+        let chunk = rows.div_ceil(threads);
+        std::thread::scope(|s| {
+            for (c, block) in ln_pat[..rows * k].chunks_mut(chunk * k).enumerate() {
+                let fill = &fill;
+                s.spawn(move || fill(c * chunk, block));
+            }
+        });
+    } else {
+        fill(0, &mut ln_pat[..rows * k]);
+    }
+    for &h in &stale {
+        scored[h] = Some(model.haps[h].clone());
+    }
 }
 
 fn majority_haplotype(data: &Patterns) -> Vec<u8> {
@@ -834,17 +948,39 @@ fn merge_pairs_with_threads(
     let ln_n = data.total.max(2.0).ln();
     loop {
         // Rank the pairs by the likelihood of the merged model before refitting it, and refit only
-        // the most promising few.
-        let mut pairs: Vec<(f64, usize, usize, Model)> = Vec::new();
-        for a in 0..model.haps.len() {
-            for b in a + 1..model.haps.len() {
+        // the most promising few. A merge changes a pattern's likelihood only through the two
+        // haplotypes it joins, so every pair is ranked from each pattern's current posteriors (one
+        // scoring of the model, not one per pair); the pairs that rounding could place among the
+        // best three are then scored in full, so the three are those a full scoring of every pair
+        // would pick.
+        let k = model.haps.len();
+        let rows = data.rows.len();
+        let scorer = Scorer::new(model, data);
+        let mut row_ll = vec![0.0f64; rows];
+        let mut post = vec![0.0f64; rows * k];
+        let mut terms = vec![0.0f64; k];
+        let (mut current, mut magnitude) = (0.0f64, 0.0f64);
+        for i in 0..rows {
+            scorer.terms(data, i, &mut terms);
+            let l = log_sum_exp(&terms);
+            row_ll[i] = l;
+            for (p, t) in post[i * k..(i + 1) * k].iter_mut().zip(&terms) {
+                *p = (t - l).exp();
+            }
+            current += data.counts[i] * l;
+            magnitude += (data.counts[i] * l).abs() + data.counts[i];
+        }
+        let mut cand_terms = vec![0.0f64; k];
+        // (lower bound, upper bound, a, b, merged haplotype) of each pair's ranking score.
+        let mut ranked: Vec<(f64, f64, usize, usize, Vec<u8>)> = Vec::new();
+        for a in 0..k {
+            for b in a + 1..k {
                 // Two haplotypes carried from earlier windows were told apart there; a window that cannot tell them apart
                 // does not make them one.
                 if model.robust && model.ids[a].is_some() && model.ids[b].is_some() {
                     continue;
                 }
                 let apart = hamming(&model.haps[a], &model.haps[b]);
-                let mut candidate = model.clone();
                 let merged: Vec<u8> = if model.robust {
                     if model.pi[a] >= model.pi[b] {
                         model.haps[a].clone()
@@ -867,6 +1003,64 @@ fn merge_pairs_with_threads(
                     }
                     v
                 };
+                let ln_merged_pi = (model.pi[a] + model.pi[b]).max(1e-300).ln();
+                let mask = hap_mask(&merged, data.words);
+                let dom = if model.pi[a] >= model.pi[b] { a } else { b };
+                // The merged haplotype is often the more frequent one, whose posteriors are known.
+                let dom_scale = (merged == model.haps[dom]).then(|| (ln_merged_pi - scorer.ln_pi[dom]).exp());
+                let (mut gain, mut spread) = (0.0f64, 0.0f64);
+                for i in 0..rows {
+                    let row = &post[i * k..(i + 1) * k];
+                    let (wa, wb) = (row[a], row[b]);
+                    let wm = match dom_scale {
+                        Some(scale) => row[dom] * scale,
+                        None => (ln_merged_pi + scorer.ln_pattern(data, i, &mask) - row_ll[i]).exp(),
+                    };
+                    let delta = if wa + wb <= 0.5 {
+                        let x = wm - wa - wb;
+                        if x.abs() < 1e-12 { x } else { x.ln_1p() }
+                    } else {
+                        // The pair holds most of this pattern: sum the others' posteriors directly.
+                        let rest: f64 = row
+                            .iter()
+                            .enumerate()
+                            .filter(|&(h, _)| h != a && h != b)
+                            .map(|(_, &w)| w)
+                            .sum();
+                        if rest + wm > 1e-250 {
+                            (rest + wm).ln()
+                        } else {
+                            scorer.terms(data, i, &mut terms);
+                            let mut n = 0;
+                            for h in (0..k).filter(|&h| h != b) {
+                                cand_terms[n] = if h == a {
+                                    ln_merged_pi + scorer.ln_pattern(data, i, &mask)
+                                } else {
+                                    terms[h]
+                                };
+                                n += 1;
+                            }
+                            log_sum_exp(&cand_terms[..n]) - row_ll[i]
+                        }
+                    };
+                    gain += data.counts[i] * delta;
+                    spread += (data.counts[i] * delta).abs();
+                }
+                let rough = current + gain + 0.5 * (1 + apart) as f64 * ln_n - *loglik;
+                // Rounding of this sum and of the full scoring's, with room to spare.
+                let err = 8.0 * (rows + k) as f64 * f64::EPSILON * (magnitude + spread) + 1e-9;
+                ranked.push((rough - err, rough + err, a, b, merged));
+            }
+        }
+        let mut lows: Vec<f64> = ranked.iter().map(|r| r.0).collect();
+        lows.sort_by(|x, y| y.partial_cmp(x).expect("finite"));
+        let bar = lows.get(2).copied().unwrap_or(f64::NEG_INFINITY);
+        let mut pairs: Vec<(f64, usize, usize, Model)> = ranked
+            .into_iter()
+            .filter(|r| r.1 >= bar)
+            .map(|(_, _, a, b, merged)| {
+                let apart = hamming(&model.haps[a], &model.haps[b]);
+                let mut candidate = model.clone();
                 candidate.haps[a] = merged;
                 candidate.pi[a] = model.pi[a] + model.pi[b];
                 candidate.ids[a] = model.ids[a].or(model.ids[b]);
@@ -875,9 +1069,9 @@ fn merge_pairs_with_threads(
                 candidate.ids.remove(b);
                 let rough =
                     total_loglik(&candidate, data) + 0.5 * (1 + apart) as f64 * ln_n - *loglik;
-                pairs.push((rough, a, b, candidate));
-            }
-        }
+                (rough, a, b, candidate)
+            })
+            .collect();
         pairs.sort_by(|x, y| y.0.partial_cmp(&x.0).expect("finite"));
         let mut top: Vec<(usize, usize, Model)> = pairs
             .into_iter()
@@ -1508,6 +1702,7 @@ fn rescue_alleles(
         *model = m;
         *loglik = ll;
     }
+    model.at_limit |= model.haps.len() >= cfg.max_haplotypes;
 }
 
 /// Grows the mixture from one haplotype while a new one pays for itself.
@@ -1535,6 +1730,7 @@ fn reconstruct_with_threads(
             learn_sites: false,
             ids: vec![None],
             seed_bits: Vec::new(),
+            at_limit: false,
         }
     } else {
         let fallback = majority_haplotype(data);
@@ -1591,6 +1787,7 @@ fn reconstruct_with_threads(
             learn_sites: false,
             ids: (0..seeds.len()).map(Some).collect(),
             seed_bits: seeds.iter().map(|s| s.0.clone()).collect(),
+            at_limit: unseeded.at_limit,
         }
     };
     let mut loglik = fit(&mut model, data, false, 200, threads);
@@ -1706,6 +1903,7 @@ fn reconstruct_with_threads(
         model = candidate;
         loglik = candidate_loglik;
     }
+    model.at_limit |= model.haps.len() >= cfg.max_haplotypes;
     rescue_alleles(&mut model, &mut loglik, data, cfg, threads);
     merge_pairs_with_threads(&mut model, &mut loglik, data, threads);
     if !model.robust {
@@ -4396,6 +4594,8 @@ fn write_haplotype_fasta(
 struct ContigOutput {
     blocks: Vec<Block>,
     windows: usize,
+    /// Windows whose search for haplotypes stopped at `--max-haplotypes-per-block`.
+    limited: usize,
     chained: usize,
     single: usize,
     local: usize,
@@ -4418,6 +4618,7 @@ fn reconstruct_contig(
     let mut out = ContigOutput {
         blocks: Vec::new(),
         windows: 0,
+        limited: 0,
         chained: 0,
         single: 0,
         local: 0,
@@ -4643,6 +4844,7 @@ fn reconstruct_contig(
                     start = 0;
                 }
             };
+            out.limited += usize::from(model.at_limit);
             if let Some(c) = chain {
                 // Major haplotypes left behind could not be told from another one.
                 sealed.extend(
@@ -5018,6 +5220,7 @@ pub fn run(
         }
         for res in ordered.into_iter().flatten() {
             summary.windows += res.windows;
+            summary.capped += res.limited;
             summary.chained += res.chained;
             summary.single += res.single;
             summary.local += res.local;
@@ -5038,6 +5241,7 @@ pub fn run(
                 threads,
             )?;
             summary.windows += res.windows;
+            summary.capped += res.limited;
             summary.chained += res.chained;
             summary.single += res.single;
             summary.local += res.local;
@@ -5075,7 +5279,7 @@ pub fn run(
             linked[s] = true;
         }
         summary.components += 1;
-        summary.capped += usize::from(block.rows.len() >= cfg.max_haplotypes);
+        let written_before = summary.haplotypes;
         let mut rel = relations(&block.rows);
         if cfg.chimeras == ChimeraMode::Split {
             summary.joins_split = true;
@@ -5143,6 +5347,12 @@ pub fn run(
             )?;
             summary.haplotypes += 1;
         }
+        let written = summary.haplotypes - written_before;
+        summary.per_block = if summary.components == 1 {
+            (written, written)
+        } else {
+            (summary.per_block.0.min(written), summary.per_block.1.max(written))
+        };
     }
     summary.unlinked_sites = linked.iter().filter(|&&l| !l).count();
     out.flush()?;
@@ -5195,6 +5405,11 @@ pub fn render_summary(s: &ReconstructSummary) -> String {
     } else {
         format!(" ({})", notes.join(", "))
     };
+    let per_block = match (s.components, s.per_block) {
+        (0 | 1, _) => String::new(),
+        (n, (lo, hi)) if lo == hi => format!(" in {n} phase blocks ({lo} per block)"),
+        (n, (lo, hi)) => format!(" in {n} phase blocks ({lo}-{hi} per block)"),
+    };
     let reads_line = if s.assigned_reads + s.unassigned_reads > 0 {
         format!(
             "  Reads assigned: {} ({} unassigned)\n",
@@ -5204,10 +5419,11 @@ pub fn render_summary(s: &ReconstructSummary) -> String {
         String::new()
     };
     format!(
-        "  Alleles read: {}{excluded}; {} linked into {} blocks (widest {} bp), {} unlinked\n  Blocks: {} joined from several windows, {} from one window, {} of rare haplotypes followed across windows; {} rare haplotypes below 5% seen in one window only{}\n  Haplotypes reconstructed: {}\n{reads_line}  i Joins stop where two major haplotypes agree over a stretch longer than a fragment; haplotypes rarer\n    than the error rate of the alleles they combine cannot be told from errors (--error-rate).\n",
+        "  Alleles read: {}{excluded}; {} linked into {} {} (widest {} bp), {} unlinked\n  Phase blocks (stretches over which reads link the alleles; reads do not tell which haplotype of one\n    block continues as which in another): {} joined from several windows, {} from one window, {} of rare\n    haplotypes followed across windows; {} rare haplotypes below 5% seen in one window only{}\n  Haplotypes reconstructed: {}{per_block}\n{reads_line}  i Joins stop where two major haplotypes agree over a stretch longer than a fragment; haplotypes rarer\n    than the error rate of the alleles they combine cannot be told from errors (--error-rate).\n",
         s.sites,
         s.sites - s.unlinked_sites,
         s.components,
+        if s.components == 1 { "phase block" } else { "phase blocks" },
         s.widest,
         s.unlinked_sites,
         s.chained,
@@ -5232,10 +5448,10 @@ pub fn render_summary(s: &ReconstructSummary) -> String {
         String::new()
     } + &if s.capped > 0 {
         format!(
-            "  ! {} {} the {} haplotypes allowed by --max-haplotypes: the reads of any further haplotype went to\n    these, so their frequencies include them (clade_frequency is less affected).\n",
+            "  ! The limit of {} haplotypes per phase block (--max-haplotypes-per-block) was reached in {} of {}\n    windows: the reads of any further haplotype went to those found, so their frequencies include\n    them (clade_frequency is less affected).\n",
+            s.max_haplotypes,
             s.capped,
-            if s.capped == 1 { "block holds" } else { "blocks hold" },
-            s.max_haplotypes
+            s.windows
         )
     } else {
         String::new()
@@ -5602,6 +5818,7 @@ mod tests {
             learn_sites: false,
             ids: vec![None, None],
             seed_bits: Vec::new(),
+            at_limit: false,
         };
         let short_w = site_weighted_pi(&model_short, &d);
         assert!((short_w[0] - 0.5).abs() < 1e-6);
@@ -5627,6 +5844,7 @@ mod tests {
             learn_sites: false,
             ids: vec![None, None],
             seed_bits: Vec::new(),
+            at_limit: false,
         };
         let mut ll = total_loglik(&model, &d);
         merge_pairs(&mut model, &mut ll, &d);
@@ -6379,6 +6597,7 @@ mod tests {
             learn_sites: false,
             ids: vec![None, None],
             seed_bits: Vec::new(),
+            at_limit: false,
         };
         let mut ll = total_loglik(&model, &md);
         merge_pairs(&mut model, &mut ll, &md);
