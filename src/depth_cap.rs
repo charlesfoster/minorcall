@@ -31,7 +31,8 @@ pub(crate) struct DepthCap {
 }
 
 impl DepthProfile {
-    /// Profiles contigs whose mapped-read count exceeds `TRAIN_MAX_DEPTH.min(cfg.max_depth)`.
+    /// Profiles contigs whose mapped-read count exceeds `TRAIN_MAX_DEPTH.min(cfg.max_depth)`
+    /// (`TRAIN_MAX_DEPTH` when `max_depth` is 0, no cap: the profile still plans the chunks).
     /// Contigs at normal depth skip scanning completely and leave empty bin vectors.
     pub(crate) fn build(
         bam_path: &Path,
@@ -42,7 +43,10 @@ impl DepthProfile {
     ) -> Result<Self> {
         let n_tids = header.target_count() as usize;
         let mut bins = vec![Vec::new(); n_tids];
-        let trigger = TRAIN_MAX_DEPTH.min(cfg.max_depth) as u64;
+        let trigger = match cfg.max_depth {
+            0 => TRAIN_MAX_DEPTH,
+            cap => TRAIN_MAX_DEPTH.min(cap),
+        } as u64;
         let mut reader = bam::IndexedReader::from_path(bam_path)
             .with_context(|| format!("opening indexed BAM {}", bam_path.display()))?;
         let stats_ok = reader.index_stats().ok();
@@ -192,10 +196,10 @@ fn scan_contig_bins(
         if rec.tid() < 0 || bam_io::is_unusable(&rec, min_mapq, exclude_duplicates) {
             continue;
         }
-        // A fragment counts once, through its leftmost mate, over the span both mates decide on.
-        if has_mate_span(&rec)
-            && (rec.mpos() < rec.pos() || (rec.mpos() == rec.pos() && !rec.is_first_in_template()))
-        {
+        // A fragment counts once, through its first read, over the span both mates decide on.
+        // (Not through its leftmost one: positions can predate primer clipping, and then each
+        // mate may think the other is leftmost.)
+        if has_mate_span(&rec) && rec.is_last_in_template() && !rec.is_first_in_template() {
             continue;
         }
         let (start, end) = record_span(&rec);
@@ -227,9 +231,14 @@ fn has_mate_span(rec: &bam::Record) -> bool {
 }
 
 /// Reference span evaluated for [`DepthCap::keep_record`]: for paired alignments with a mapped
-/// same-contig mate, both mates evaluate the exact same fragment span so they always agree.
+/// same-contig mate, both mates evaluate the exact same fragment span so they always agree (from
+/// the two sequenced 5' ends with the mate's CIGAR, else from the leftmost position and TLEN).
 #[inline]
 fn record_span(rec: &bam::Record) -> (usize, usize) {
+    if let Some((lo, hi)) = bam_io::fragment_span(rec) {
+        let lo = lo.max(0) as usize;
+        return (lo, (hi.max(0) as usize).max(lo + 1));
+    }
     let (start_u64, end_u64) = bam_io::aligned_span(rec);
     let pos = start_u64 as usize;
     let end = end_u64 as usize;

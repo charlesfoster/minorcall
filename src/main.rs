@@ -578,7 +578,8 @@ struct CallArgs {
     /// Longest indel called (bp).
     #[arg(long, default_value_t = 50, help_heading = "Indels")]
     max_indel_len: usize,
-    /// Maximum local read depth before deterministic molecule subsampling.
+    /// Maximum local read depth before deterministic molecule subsampling; 0 uses every read,
+    /// also when learning error rates (slower on very deep data).
     #[arg(
         long,
         default_value_t = 100_000,

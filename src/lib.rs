@@ -89,7 +89,7 @@ fn validate_config(sample: &str, cfg: &CallerConfig) -> Result<()> {
     if !(cfg.alpha > 0.0 && cfg.alpha <= 1.0 && cfg.strand_alpha > 0.0 && cfg.strand_alpha <= 1.0)
         || cfg.min_depth == 0
         || cfg.min_alt_count == 0
-        || cfg.max_depth < 2
+        || cfg.max_depth == 1
         || cfg.max_depth > u32::MAX as usize
         || cfg.threads == 0
         || cfg.threads > 256
@@ -553,8 +553,11 @@ pub fn call_to_vcf_with_progress(
     let stdout = output_path == Path::new("-");
     let (mut out, temporary_bcf) = open_output(output_path, cfg)?;
     let depth_profile = DepthProfile::build(bam_path, &order, &reference, &header, cfg)?;
-    let train_cap = depth_profile.cap(TRAIN_MAX_DEPTH.min(cfg.max_depth));
-    let call_cap = depth_profile.cap(cfg.max_depth);
+    // `--max-depth 0`: every read, in training too.
+    let (train_cap, call_cap) = match cfg.max_depth {
+        0 => (DepthCap::default(), DepthCap::default()),
+        cap => (depth_profile.cap(TRAIN_MAX_DEPTH.min(cap)), depth_profile.cap(cap)),
+    };
     if call_cap.capped_bins > 0 {
         summary.depth_capping = Some(DepthCapSummary {
             cap: call_cap.target_depth,

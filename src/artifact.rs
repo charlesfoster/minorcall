@@ -149,8 +149,12 @@ fn frag_and_stratum(
     let stratum = if primers.is_empty() {
         0
     } else {
+        // The amplicon is where the fragment's two sequenced ends lie. Primer clipping after
+        // alignment can leave TLEN as it was while the read's own alignment moves, and TLEN
+        // would then put the mates of one fragment in different amplicons, one per strand.
+        let span = crate::bam_io::fragment_span(rec).unwrap_or(frag);
         let n = primers.len() as u32 + 1;
-        primer_index(primers, frag.0) * n + primer_index(primers, frag.1 - 1)
+        primer_index(primers, span.0) * n + primer_index(primers, span.1 - 1)
     };
     (frag, stratum)
 }

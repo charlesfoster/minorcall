@@ -203,6 +203,75 @@ pub(crate) fn aligned_span(record: &Record) -> (u64, u64) {
     (start, start + aligned)
 }
 
+/// Clipped bases before the aligned part, reference bases, and clipped bases after it, of a CIGAR
+/// given as BAM operation codes and lengths.
+fn cigar_extent(ops: impl Iterator<Item = (u32, i64)>) -> (i64, i64, i64) {
+    let (mut lead, mut len, mut trail, mut inside) = (0, 0, 0, false);
+    for (op, n) in ops {
+        match op {
+            4 | 5 if inside => trail += n,
+            4 | 5 => lead += n,
+            _ => {
+                inside = true;
+                trail = 0;
+                if matches!(op, 0 | 2 | 3 | 7 | 8) {
+                    len += n;
+                }
+            }
+        }
+    }
+    (lead, len, trail)
+}
+
+/// [`cigar_extent`] of a CIGAR string such as the `MC` tag's; `None` if it does not parse or
+/// covers no reference.
+fn text_cigar_extent(cigar: &str) -> Option<(i64, i64, i64)> {
+    let mut ops = Vec::new();
+    let mut n = 0i64;
+    for c in cigar.bytes() {
+        if c.is_ascii_digit() {
+            n = n.checked_mul(10)?.checked_add(i64::from(c - b'0'))?;
+        } else {
+            let code = b"MIDNSHP=X".iter().position(|&o| o == c)? as u32;
+            ops.push((code, n));
+            n = 0;
+        }
+    }
+    let extent = cigar_extent(ops.into_iter());
+    (extent.1 > 0).then_some(extent)
+}
+
+/// The base a read was sequenced from, clipped bases included: the first of a forward read, the
+/// last of a reverse one. Clipping a read after alignment moves its position, not this base.
+fn five_prime(pos: i64, reverse: bool, (lead, len, trail): (i64, i64, i64)) -> i64 {
+    if reverse {
+        pos + len + trail - 1
+    } else {
+        pos - lead
+    }
+}
+
+/// The fragment of a paired read whose mate is mapped to the same contig: from one mate's
+/// sequenced 5' end to the other's (zero-based, half-open). Primer clipping after alignment can
+/// leave TLEN and the mate's position and CIGAR (`MC`) as they were, but the two 5' ends stay
+/// put, so both mates give the same span either way. `None` without an `MC` tag.
+pub(crate) fn fragment_span(record: &Record) -> Option<(i64, i64)> {
+    if !record.is_paired() || record.is_mate_unmapped() || record.mtid() != record.tid() {
+        return None;
+    }
+    let Ok(rust_htslib::bam::record::Aux::String(mc)) = record.aux(b"MC") else {
+        return None;
+    };
+    let mate = text_cigar_extent(mc)?;
+    let own = cigar_extent(record.raw_cigar().iter().map(|&op| (op & 0xf, i64::from(op >> 4))));
+    if own.1 == 0 {
+        return None;
+    }
+    let a = five_prime(record.pos(), record.is_reverse(), own);
+    let b = five_prime(record.mpos(), record.is_mate_reverse(), mate);
+    Some((a.min(b), a.max(b) + 1))
+}
+
 /// Whether bases at `pos` of a read spanning `span` lie in a primer at its ends.
 #[inline]
 pub(crate) fn in_primer_end(primers: &[(u64, u64)], span: (u64, u64), pos: u64) -> bool {
