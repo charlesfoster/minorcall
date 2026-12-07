@@ -603,6 +603,11 @@ impl Assessment {
             && self.mean_end_distance < READ_END_SHARE * self.pool_end_distance
     }
 
+    /// A molecule this near its read end counts as near it, on the scale `read_end_bias` uses.
+    pub(crate) fn near_end(&self, end_distance: u16) -> bool {
+        (end_distance as f64) < READ_END_SHARE * self.pool_end_distance
+    }
+
     /// INFO text for the evidence.
     pub fn info(&self) -> String {
         format!(

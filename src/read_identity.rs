@@ -192,10 +192,15 @@ impl SiteMolecules {
             let both_strands = slot.observation.both_strands
                 || (observation.second != slot.observation.second
                     && observation.reverse != slot.observation.reverse);
+            let pair_end_distance = slot
+                .observation
+                .pair_end_distance
+                .max(observation.pair_end_distance);
             if observation.error_probability() < slot.observation.error_probability() {
                 slot.observation = observation;
             }
             slot.observation.both_strands = both_strands;
+            slot.observation.pair_end_distance = pair_end_distance;
         }
     }
 
@@ -230,6 +235,7 @@ mod tests {
             cycle: 0,
             second: false,
             both_strands: false,
+            pair_end_distance: 0,
             evidence: ReadEvidence {
                 frag: (0, 0),
                 end_distance: 0,

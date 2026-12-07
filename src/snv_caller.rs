@@ -36,6 +36,9 @@ pub(crate) struct Observation {
     /// Both mates of the pair cover the base and agree, one on each strand: the molecule was seen
     /// on both strands, so its strand says nothing about a one-strand artefact.
     pub(crate) both_strands: bool,
+    /// The larger of the mates' distances from their read ends: an allele near the end of both
+    /// mates of an agreeing pair is at the end of the fragment, which both copy.
+    pub(crate) pair_end_distance: u16,
     pub(crate) evidence: artifact::ReadEvidence,
 }
 
@@ -599,6 +602,7 @@ impl SnvCaller {
                 continue;
             };
             let molecule = alignment.molecule;
+            let evidence = alignment.geometry.at(qpos);
             self.sites.add(
                 molecule,
                 Observation {
@@ -615,7 +619,8 @@ impl SnvCaller {
                     .min(u16::MAX as usize) as u16,
                     second: rec.is_last_in_template(),
                     both_strands: false,
-                    evidence: alignment.geometry.at(qpos),
+                    pair_end_distance: evidence.end_distance,
+                    evidence,
                 },
                 &mut summary.discordant_overlaps,
             );
@@ -744,6 +749,7 @@ impl SnvCaller {
             }
         }
         let mut read_end = false;
+        let mut fragment_end = false;
         let artifact_info = artifact_info(summary, sor, &filters, || {
             let alt_evidence: Vec<_> = observations
                 .iter()
@@ -757,6 +763,13 @@ impl SnvCaller {
                 .collect();
             let assessment = artifact::assess(id, pos, &[alt], &alt_evidence, &pool);
             read_end = assessment.read_end_bias();
+            // Mostly agreeing pairs with the allele near both mates' ends: a fragment end, which a
+            // haplotype's read geometry does not explain.
+            let at_end = observations
+                .iter()
+                .filter(|o| o.base == alt && o.both_strands && assessment.near_end(o.pair_end_distance))
+                .count();
+            fragment_end = read_end && 2 * at_end >= alt_evidence.len();
             assessment.info()
         });
         if read_end {
@@ -771,8 +784,9 @@ impl SnvCaller {
         let eligible =
             |balance| linkage::exemption_eligible(cfg, &filters, count, (forward, reverse), depth, balance);
         let pairs_count = !filters.contains(&"ERROR_TEST");
-        if eligible(strand.balance)
-            || (pairs_count && eligible(1.0) && eligible(all_strands.test().balance))
+        if !fragment_end
+            && (eligible(strand.balance)
+                || (pairs_count && eligible(1.0) && eligible(all_strands.test().balance)))
         {
             let need_both_strands = filters.contains(&"ERROR_TEST");
             if let Some(link) = linkage::snv_linkage(pileup, ctx, pos, alt, need_both_strands) {
