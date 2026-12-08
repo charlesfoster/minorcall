@@ -50,6 +50,9 @@ pub struct PlatformTuning {
     pub candidates: usize,
     /// Lowest base quality used when `--min-baseq` is not given.
     pub min_baseq: u8,
+    /// SNV linkage may pass an allele below 1% (short reads, HiFi and CLR). Nanopore errors
+    /// recur together on the same reads, so linkage there is weaker evidence.
+    pub snv_linkage_below_floor: bool,
 }
 
 impl PlatformTuning {
@@ -64,6 +67,8 @@ impl PlatformTuning {
             },
             ReadKind::Long => Self::long(),
         };
+        tuning.snv_linkage_below_floor =
+            reads == ReadKind::Short || matches!(platform, Platform::HiFi | Platform::Clr);
         if reads == ReadKind::Long && platform == Platform::HiFi {
             tuning.small_indel_free_af = 0.3;
             tuning.small_indel_free_af_non_hp = 0.2;
@@ -98,6 +103,7 @@ impl PlatformTuning {
             near_copy_floor: 0.02,
             candidates: 64,
             min_baseq: 20,
+            snv_linkage_below_floor: false,
         }
     }
 }

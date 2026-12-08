@@ -639,8 +639,9 @@ struct CallArgs {
     /// 2000-4000, long reads].
     #[arg(long, hide_short_help = true, help_heading = ADVANCED)]
     chunk_size: Option<usize>,
-    /// Do not rescue indels that fail the error test when their reads also carry nearby
-    /// confident SNVs. Short reads with --primers never use the rescue.
+    /// Do not rescue indels that fail the error test, or SNVs below 1% that only the error test
+    /// stops, when their reads also carry nearby alleles. Short reads with --primers never use
+    /// these rescues.
     #[arg(long, hide_short_help = true, help_heading = ADVANCED)]
     disable_linkage_rescue: bool,
     /// Local read depth the SNV error model learns from (never above --max-depth); 0 learns

@@ -958,19 +958,54 @@ impl ErrorModel {
         scaled: f64,
         depth: usize,
     ) -> (f64, f64) {
-        let mixing = &self.0.site_mixing;
-        if mixing.is_empty() || count as f64 <= total || total <= 0.0 {
-            return (p, ln_p);
-        }
-        let depth = depth as f64;
-        let rel_var = mixing.variance(scaled, depth) / total.powi(2);
-        if rel_var < 1e-9 {
-            return (p, ln_p);
-        }
-        let ln_wide = mixing.ln_tail(count, total - scaled, scaled, depth);
-        let ln_narrow = ln_count_tail(count, total, 0.0);
-        combine_widened(ln_p, total, ln_wide, ln_narrow, rel_var)
+        widen_with(&self.0.site_mixing, p, ln_p, count, total, scaled, depth)
     }
+
+    /// [`ErrorModel::widen_scored`] under the sequencing-error null alone: the gamma spread of
+    /// the site's rate without the learned site-level excess, which a sample's own minor strain
+    /// can make up.
+    pub(crate) fn widen_scored_without_excess(
+        &self,
+        p: f64,
+        ln_p: f64,
+        count: usize,
+        total: f64,
+        scaled: f64,
+        depth: usize,
+    ) -> (f64, f64) {
+        let mixing = &self.0.site_mixing;
+        if mixing.is_empty() {
+            return (p, ln_p);
+        }
+        let spread = SiteMixing {
+            phi: mixing.phi,
+            excess: vec![(0.0, 1.0)],
+            set_aside: 0.0,
+        };
+        widen_with(&spread, p, ln_p, count, total, scaled, depth)
+    }
+}
+
+fn widen_with(
+    mixing: &SiteMixing,
+    p: f64,
+    ln_p: f64,
+    count: usize,
+    total: f64,
+    scaled: f64,
+    depth: usize,
+) -> (f64, f64) {
+    if mixing.is_empty() || count as f64 <= total || total <= 0.0 {
+        return (p, ln_p);
+    }
+    let depth = depth as f64;
+    let rel_var = mixing.variance(scaled, depth) / total.powi(2);
+    if rel_var < 1e-9 {
+        return (p, ln_p);
+    }
+    let ln_wide = mixing.ln_tail(count, total - scaled, scaled, depth);
+    let ln_narrow = ln_count_tail(count, total, 0.0);
+    combine_widened(ln_p, total, ln_wide, ln_narrow, rel_var)
 }
 
 /// [`ErrorModel::widen_scored`] for a given gamma variance `phi` of the

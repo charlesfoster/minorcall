@@ -327,13 +327,14 @@ impl WindowMolecule {
 /// examined and the SNV tests in the genome. The best passes when its corrected p is below
 /// `alpha`, at least half of the SNV's molecules over it carry it, and the others carry it at
 /// most a fifth as often: two artefacts that merely share damaged reads, or a strand, do not
-/// travel together that closely.
+/// travel together that closely. At least `min_partners` must pass (see [`enough_partners`]).
 pub(crate) fn snv_linkage(
     pileup: &ColumnPileup,
     ctx: &ChunkContext,
     pos: u64,
     alt: u8,
     require_two_stranded_partner: bool,
+    min_partners: usize,
 ) -> Option<SiteLink> {
     let (cfg, chunk) = (ctx.cfg, ctx.chunk);
     let seq = chunk.seq;
@@ -461,7 +462,7 @@ pub(crate) fn snv_linkage(
         })
     };
     let mut examined = 0u64;
-    let mut best: Option<SiteLink> = None;
+    let mut passing: Vec<SiteLink> = Vec::new();
     for d in candidates {
         if require_two_stranded_partner && (d.0 - site).unsigned_abs() < HAP_MIN_DISTANCE as u64 {
             continue;
@@ -488,18 +489,55 @@ pub(crate) fn snv_linkage(
             continue;
         }
         let p = fisher((with.0, with.1), (without.0, without.1));
-        if best.as_ref().is_none_or(|b| p < b.corrected) {
-            best = Some(SiteLink {
-                partner: d,
-                with,
-                without,
-                corrected: p,
-            });
+        passing.push(SiteLink {
+            partner: d,
+            with,
+            without,
+            corrected: p,
+        });
+    }
+    enough_partners(passing, examined, ctx.ntests as f64, cfg.alpha, min_partners)
+}
+
+/// Partners an SNV below [`LINKAGE_MIN_AF`] needs: one pair of linked alleles can be a single
+/// event (an early amplification error copied with its neighbour, or one misaligned stretch); a
+/// strain's alleles are linked to many.
+pub(crate) const BELOW_FLOOR_PARTNERS: usize = 2;
+
+/// The best partner (smallest p, the first of equals), its p corrected for the `examined`
+/// partners and the `ntests` tests, when it is at most `alpha` and at least `min_partners`
+/// partners pass that correction at positions [`HAP_MIN_DISTANCE`] or more apart, so that one
+/// cluster of differences counts once. `passing` holds the partners that met the other rules, with
+/// their uncorrected p in `corrected`.
+fn enough_partners(
+    mut passing: Vec<SiteLink>,
+    examined: u64,
+    ntests: f64,
+    alpha: f64,
+    min_partners: usize,
+) -> Option<SiteLink> {
+    passing.sort_by(|a, b| a.corrected.total_cmp(&b.corrected));
+    let mut chosen: Vec<i64> = Vec::new();
+    let mut best = None;
+    for mut link in passing {
+        link.corrected = (link.corrected * examined as f64 * ntests).min(1.0);
+        if link.corrected > alpha {
+            break;
+        }
+        if chosen
+            .iter()
+            .all(|&p| (p - link.partner.0).unsigned_abs() >= HAP_MIN_DISTANCE as u64)
+        {
+            chosen.push(link.partner.0);
+            if best.is_none() {
+                best = Some(link);
+            }
+            if chosen.len() >= min_partners {
+                break;
+            }
         }
     }
-    let mut best = best?;
-    best.corrected = (best.corrected * examined as f64 * ctx.ntests as f64).min(1.0);
-    (best.corrected <= cfg.alpha).then_some(best)
+    best.filter(|_| chosen.len() >= min_partners)
 }
 
 /// Long reads: a partner allele needs this many reads, and so do the other reads at its position.
@@ -1003,12 +1041,38 @@ pub(crate) fn long_snv_linkage_eligible(
         && count as f64 >= LINKAGE_MIN_AF * depth as f64
 }
 
+/// An SNV below [`LINKAGE_MIN_AF`] that only the error test stops, with the molecules and strand
+/// guards of the linkage above it, on a platform where linkage below the floor is used (short
+/// reads, HiFi, CLR) and with linkage rescue on (not short-read amplicons). The caller also
+/// requires that the sequencing-error null without the learned site-level excess rejects it: only
+/// that excess, which the sample's own strain can make up, stops it. It then needs
+/// [`BELOW_FLOOR_PARTNERS`] partners.
+pub(crate) fn below_floor_linkage_eligible(
+    cfg: &CallerConfig,
+    filters: &[&str],
+    count: usize,
+    (forward, reverse): (usize, usize),
+    depth: usize,
+    strand_balance: f64,
+) -> bool {
+    cfg.linkage_rescue
+        && cfg.tuning.snv_linkage_below_floor
+        && filters == ["ERROR_TEST"]
+        && count >= EXEMPT_MIN_COUNT
+        && (count as f64) < LINKAGE_MIN_AF * depth as f64
+        && forward >= 2
+        && reverse >= 2
+        && strand_balance >= EXEMPT_MIN_BALANCE
+}
+
 /// Query passed into [`snv_haplotype_linkage_batch`].
 pub(crate) struct SnvLinkQuery {
     pub(crate) pos: u64,
     pub(crate) alt: u8,
     pub(crate) count: usize,
     pub(crate) depth: usize,
+    /// Passing partners needed: 1, or [`BELOW_FLOOR_PARTNERS`] below [`LINKAGE_MIN_AF`].
+    pub(crate) min_partners: usize,
 }
 
 /// Long reads: batch distant (`>= HAP_MIN_DISTANCE`, up to `HAP_MAX_REACH`) two-stranded SNV
@@ -1195,7 +1259,7 @@ pub(crate) fn snv_haplotype_linkage_batch(
 
         for slot in &slots {
             let mut examined = 0u64;
-            let mut best: Option<SiteLink> = None;
+            let mut passing: Vec<SiteLink> = Vec::new();
             for (&p, t) in positions.iter().zip(&slot.tally) {
                 if p < slot.lo || p >= slot.hi || p.abs_diff(slot.pos) < HAP_MIN_DISTANCE {
                     continue;
@@ -1239,22 +1303,21 @@ pub(crate) fn snv_haplotype_linkage_batch(
                         continue;
                     }
                     let p_val = fisher((with_alt, with_tot), (without_alt, without_tot));
-                    if best.as_ref().is_none_or(|cur| p_val < cur.corrected) {
-                        best = Some(SiteLink {
-                            partner: (p as i64, b"ACGT"[b]),
-                            with: (with_alt, with_tot),
-                            without: (without_alt, without_tot),
-                            corrected: p_val,
-                        });
-                    }
+                    passing.push(SiteLink {
+                        partner: (p as i64, b"ACGT"[b]),
+                        with: (with_alt, with_tot),
+                        without: (without_alt, without_tot),
+                        corrected: p_val,
+                    });
                 }
             }
-            if let Some(mut link) = best {
-                link.corrected = (link.corrected * examined as f64 * ctx.ntests as f64).min(1.0);
-                if link.corrected <= cfg.alpha {
-                    results[slot.out_idx] = Some(link);
-                }
-            }
+            results[slot.out_idx] = enough_partners(
+                passing,
+                examined,
+                ctx.ntests as f64,
+                cfg.alpha,
+                items[slot.out_idx].min_partners,
+            );
         }
     }
     Ok(results)

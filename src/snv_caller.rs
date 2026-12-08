@@ -676,7 +676,16 @@ impl SnvCaller {
         );
         let (p, method, ln_p) = candidate_test(&self.probs, count);
         let total: f64 = self.probs.iter().sum();
-        let (p, ln_p) = model.widen_scored(p, ln_p, count, total, site_scaled, self.probs.len());
+        let molecules = self.probs.len();
+        // Below the linkage floor an allele may pass by linkage only when the sequencing-error null
+        // alone, without the learned site-level excess (which the sample's own strain can make
+        // up), rejects it.
+        let beyond_error = || {
+            let (p_spread, _) =
+                model.widen_scored_without_excess(p, ln_p, count, total, site_scaled, molecules);
+            method != "CHERNOFF_UPPER" && (p_spread * ctx.ntests as f64).min(1.0) <= cfg.alpha
+        };
+        let (p, ln_p) = model.widen_scored(p, ln_p, count, total, site_scaled, molecules);
         summary.snv_pvalues.push(p);
         let lperr = lperr_from_ln(ln_p, p);
         let corrected = (p * ctx.ntests as f64).min(1.0);
@@ -785,12 +794,32 @@ impl SnvCaller {
         let eligible =
             |balance| linkage::exemption_eligible(cfg, &filters, count, (forward, reverse), depth, balance);
         let pairs_count = !filters.contains(&"ERROR_TEST");
-        if !fragment_end
+        let min_partners = if !fragment_end
             && (eligible(strand.balance)
                 || (pairs_count && eligible(1.0) && eligible(all_strands.test().balance)))
         {
+            1
+        } else if cfg.reads == ReadKind::Short
+            && !fragment_end
+            && linkage::below_floor_linkage_eligible(
+                cfg,
+                &filters,
+                count,
+                (forward, reverse),
+                depth,
+                strand.balance,
+            )
+            && beyond_error()
+        {
+            linkage::BELOW_FLOOR_PARTNERS
+        } else {
+            0
+        };
+        if min_partners > 0 {
             let need_both_strands = filters.contains(&"ERROR_TEST");
-            if let Some(link) = linkage::snv_linkage(pileup, ctx, pos, alt, need_both_strands) {
+            if let Some(link) =
+                linkage::snv_linkage(pileup, ctx, pos, alt, need_both_strands, min_partners)
+            {
                 exemption = format!(";LINKX={};LINKXF={}", link.info(), filters.join("&"));
                 filters.clear();
             }
@@ -835,14 +864,32 @@ impl SnvCaller {
             sum_mq / count as f64,
             sum_aq / count as f64,
         );
-        if linkage::long_snv_linkage_eligible(cfg, &filters, count, forward, depth, strand.balance)
-        {
+        let min_partners =
+            if linkage::long_snv_linkage_eligible(cfg, &filters, count, forward, depth, strand.balance) {
+                1
+            } else if cfg.reads == ReadKind::Long
+                && linkage::below_floor_linkage_eligible(
+                    cfg,
+                    &filters,
+                    count,
+                    (forward, count - forward),
+                    depth,
+                    strand.balance,
+                )
+                && beyond_error()
+            {
+                linkage::BELOW_FLOOR_PARTNERS
+            } else {
+                0
+            };
+        if min_partners > 0 {
             self.pending_long_link.push(PendingLongSnv {
                 query: linkage::SnvLinkQuery {
                     pos,
                     alt,
                     count,
                     depth,
+                    min_partners,
                 },
                 ref_base,
                 ref_count,
@@ -935,6 +982,7 @@ impl SnvCaller {
                 alt: p.query.alt,
                 count: p.query.count,
                 depth: p.query.depth,
+                min_partners: p.query.min_partners,
             })
             .collect();
         let links = linkage::snv_haplotype_linkage_batch(bam, ctx, &queries)?;
