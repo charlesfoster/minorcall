@@ -1,4 +1,4 @@
-//! Deterministic local depth estimation and molecule subsampling for ultra-deep BAMs.
+//! Deterministic local depth estimation, and molecule subsampling for BAMs deeper than `--max-depth`.
 
 use crate::bam_io;
 use crate::config::CallerConfig;
@@ -14,7 +14,7 @@ pub(crate) const DEPTH_BIN: usize = 64;
 /// Maximum local depth retained during SNV error-model training.
 pub(crate) const TRAIN_MAX_DEPTH: usize = 20_000;
 
-/// Per-contig binned fragment depth for contigs dense enough to exceed training or calling limits.
+/// Per-contig binned fragment depth, for the depth cap and for planning chunks on the covered span.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DepthProfile {
     bins: Vec<Vec<u32>>,
@@ -31,9 +31,10 @@ pub(crate) struct DepthCap {
 }
 
 impl DepthProfile {
-    /// Profiles contigs whose mapped-read count exceeds `TRAIN_MAX_DEPTH.min(cfg.max_depth)`
-    /// (`TRAIN_MAX_DEPTH` when `max_depth` is 0, no cap: the profile still plans the chunks).
-    /// Contigs at normal depth skip scanning completely and leave empty bin vectors.
+    /// Profiles every contig with mapped reads; contigs without leave empty bin vectors. On six
+    /// development samples, profiling every contig and splitting any covered span (see
+    /// `plan_chunks`) was within 1% of the fastest of that, a 20,000-read threshold, and never
+    /// splitting, which was up to 87% slower.
     pub(crate) fn build(
         bam_path: &Path,
         order: &[String],
@@ -43,10 +44,6 @@ impl DepthProfile {
     ) -> Result<Self> {
         let n_tids = header.target_count() as usize;
         let mut bins = vec![Vec::new(); n_tids];
-        let trigger = match cfg.max_depth {
-            0 => TRAIN_MAX_DEPTH,
-            cap => TRAIN_MAX_DEPTH.min(cap),
-        } as u64;
         let mut reader = bam::IndexedReader::from_path(bam_path)
             .with_context(|| format!("opening indexed BAM {}", bam_path.display()))?;
         let stats_ok = reader.index_stats().ok();
@@ -68,7 +65,7 @@ impl DepthProfile {
                 continue;
             };
             let t = tid as usize;
-            if mapped_by_tid[t] > trigger {
+            if mapped_by_tid[t] > 0 {
                 let len = reference[id].len();
                 if len > 0 && !deep_tids.iter().any(|&(existing, _)| existing == tid) {
                     deep_tids.push((tid, len));

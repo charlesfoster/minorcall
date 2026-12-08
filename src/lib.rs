@@ -193,8 +193,8 @@ fn open_output(
 }
 
 /// One task per `chunk_size` reference positions of every contig the BAM has.
-/// On multi-threaded ultra-deep short-read BAMs whose total covered span fits in fewer than
-/// `cfg.threads` default chunks, covered regions on deep contigs are split into sub-chunks so
+/// On multi-threaded short-read BAMs whose total covered span fits in fewer than `cfg.threads`
+/// default chunks (amplicons, small genomes), each contig's covered region is split into sub-chunks so
 /// workers parallelize across threads while keeping `[0, seq.len())` contiguous.
 fn plan_chunks<'a>(
     order: &'a [String],
@@ -204,7 +204,8 @@ fn plan_chunks<'a>(
     profile: &DepthProfile,
 ) -> Vec<Chunk<'a>> {
     let mut covered_bp = 0usize;
-    let mut has_ultra_deep = false;
+    let mut any_covered = false;
+    // (start, end, covered) of each contig's covered span.
     let mut contig_spans: Vec<(usize, usize, bool)> = Vec::with_capacity(order.len());
     for id in order {
         let len = reference[id].len();
@@ -216,22 +217,19 @@ fn plan_chunks<'a>(
             let mut first = None;
             let mut last = 0usize;
             let mut nonzero = 0usize;
-            let mut peak = 0u32;
             for (bi, &d) in bins.iter().enumerate() {
                 if d > 0 {
                     first.get_or_insert(bi);
                     last = bi;
                     nonzero += 1;
-                    peak = peak.max(d);
                 }
             }
             if let Some(f) = first {
                 let s = (f * DEPTH_BIN).min(len);
                 let e = ((last + 1) * DEPTH_BIN).min(len);
                 covered_bp += nonzero * DEPTH_BIN;
-                let deep = peak as usize > TRAIN_MAX_DEPTH;
-                has_ultra_deep |= deep;
-                contig_spans.push((s, e, deep));
+                any_covered = true;
+                contig_spans.push((s, e, true));
             } else {
                 contig_spans.push((0, 0, false));
             }
@@ -246,7 +244,7 @@ fn plan_chunks<'a>(
         .sum();
     let split_short_amplicon = cfg.reads == ReadKind::Short
         && cfg.threads > 1
-        && has_ultra_deep
+        && any_covered
         && covered_bp.div_ceil(cfg.chunk_size) < cfg.threads;
     let split_small_genome = cfg.threads > 1 && default_chunks < cfg.threads;
 
@@ -256,10 +254,10 @@ fn plan_chunks<'a>(
             continue;
         };
         let seq = &reference[id];
-        let (cov_start, cov_end, deep) = contig_spans[ci];
+        let (cov_start, cov_end, covered) = contig_spans[ci];
         let cov_len = cov_end.saturating_sub(cov_start);
         let (split_lo, split_hi, n_sub) = if (split_short_amplicon || split_small_genome)
-            && deep
+            && covered
             && cov_len >= 250
         {
             (cov_start, cov_end, cfg.threads.min((cov_len / 250).max(1)))
