@@ -9,12 +9,11 @@ use crate::indel_candidate::finish_indels;
 use crate::indel_model::IndelModel;
 use crate::pileup::ColumnPileup;
 use crate::reference::{is_acgt, Intervals};
-use crate::snv_caller::{RecordLine, SnvCaller};
+use crate::snv_caller::{DeferredLinkage, RecordLine, SnvCaller};
 use crate::summary::CallSummary;
 use anyhow::{bail, Context, Result};
 use rust_htslib::bam;
 use std::ffi::CString;
-use std::io::Write;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Chunk<'a> {
@@ -40,12 +39,23 @@ pub(crate) struct ChunkContext<'a> {
     pub(crate) depth_cap: &'a DepthCap,
 }
 
+/// A chunk's records, sorted, its summary, and the linkage it leaves to the end of the run.
+pub(crate) struct ChunkOutput {
+    pub(crate) records: Vec<RecordLine>,
+    pub(crate) summary: CallSummary,
+    pub(crate) linkage: DeferredLinkage,
+}
+
+pub(crate) fn sort_records(records: &mut [RecordLine]) {
+    records.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+}
+
 pub(crate) fn process_chunk(
     bam: &mut bam::IndexedReader,
     controls: &mut [bam::IndexedReader],
     ctx: &ChunkContext,
     snv_model: &ErrorModel,
-) -> Result<(Vec<u8>, CallSummary)> {
+) -> Result<ChunkOutput> {
     let ChunkContext {
         chunk,
         targets,
@@ -87,53 +97,64 @@ pub(crate) fn process_chunk(
         )?;
     }
     drop(pileups);
-    snv.finish_chunk(bam, ctx, &mut summary, &mut records)?;
-    if !controls.is_empty() {
-        // Each SNV that passes in the sample is counted in the controls.
-        let mut kept = Vec::with_capacity(records.len());
-        for (pos, reference, alternate, mut line) in records {
-            if line.split('\t').nth(6) == Some("PASS") {
-                let primer = ctx.primers.interval(id, pos - 1);
-                let mut seen = Vec::with_capacity(controls.len());
-                for control in controls.iter_mut() {
-                    seen.push(control::snv_counts(
-                        control,
-                        id,
-                        pos - 1,
-                        alternate.as_bytes()[0],
-                        primer,
-                        cfg,
-                    )?);
-                }
-                let field = |name: &str| -> usize {
-                    line.split('\t')
-                        .nth(7)
-                        .and_then(|info| info.split(';').find_map(|f| f.strip_prefix(name)))
-                        .and_then(|v| v.rsplit(',').next()?.parse().ok())
-                        .unwrap_or(0)
-                };
-                let evidence = control::assess(cfg, (field("DP="), field("AD=")), seen.into_iter());
-                summary.tally_control(evidence.finding);
-                control::annotate(&mut line, &evidence);
-                if evidence.finding == Finding::Present {
-                    summary.pass_alleles -= 1;
-                    if !cfg.emit_filtered {
-                        continue;
-                    }
-                }
-            }
-            kept.push((pos, reference, alternate, line));
-        }
-        records = kept;
-    }
+    let linkage = snv.finish_chunk(bam, ctx, &mut summary, &mut records)?;
+    let mut records = check_controls(records, controls, ctx, &mut summary)?;
     if cfg.call_indels {
         let tested = call_indels(bam, ctx, ctx.indel_model, &mut summary)?;
         finish_indels(bam, controls, ctx, tested, &mut summary, &mut records)?;
     }
-    records.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
-    let mut out = Vec::new();
-    for (_, _, _, line) in records {
-        writeln!(out, "{line}")?;
+    sort_records(&mut records);
+    Ok(ChunkOutput {
+        records,
+        summary,
+        linkage,
+    })
+}
+
+/// Each SNV that passes in the sample is counted in the controls.
+pub(crate) fn check_controls(
+    records: Vec<RecordLine>,
+    controls: &mut [bam::IndexedReader],
+    ctx: &ChunkContext,
+    summary: &mut CallSummary,
+) -> Result<Vec<RecordLine>> {
+    if controls.is_empty() {
+        return Ok(records);
     }
-    Ok((out, summary))
+    let (id, cfg) = (ctx.chunk.id, ctx.cfg);
+    let mut kept = Vec::with_capacity(records.len());
+    for (pos, reference, alternate, mut line) in records {
+        if line.split('\t').nth(6) == Some("PASS") {
+            let primer = ctx.primers.interval(id, pos - 1);
+            let mut seen = Vec::with_capacity(controls.len());
+            for control in controls.iter_mut() {
+                seen.push(control::snv_counts(
+                    control,
+                    id,
+                    pos - 1,
+                    alternate.as_bytes()[0],
+                    primer,
+                    cfg,
+                )?);
+            }
+            let field = |name: &str| -> usize {
+                line.split('\t')
+                    .nth(7)
+                    .and_then(|info| info.split(';').find_map(|f| f.strip_prefix(name)))
+                    .and_then(|v| v.rsplit(',').next()?.parse().ok())
+                    .unwrap_or(0)
+            };
+            let evidence = control::assess(cfg, (field("DP="), field("AD=")), seen.into_iter());
+            summary.tally_control(evidence.finding);
+            control::annotate(&mut line, &evidence);
+            if evidence.finding == Finding::Present {
+                summary.pass_alleles -= 1;
+                if !cfg.emit_filtered {
+                    continue;
+                }
+            }
+        }
+        kept.push((pos, reference, alternate, line));
+    }
+    Ok(kept)
 }

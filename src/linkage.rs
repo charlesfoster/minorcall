@@ -563,7 +563,7 @@ const HAP_CONTEXT_ALPHA: f64 = 1e-3;
 /// haplotype has another run there, with its own error rate).
 const HAP_CONTEXT_MIN_CARRIED: f64 = 0.8;
 /// Long reads: no partner is sought farther than this from the indel.
-const HAP_MAX_REACH: usize = 50_000;
+pub(crate) const HAP_MAX_REACH: usize = 50_000;
 /// Long reads: a read must cover this many bases on each side of a partner indel to say whether
 /// it carries it (the aligner leaves out indels beside a clip or the read end).
 const HAP_INDEL_MARGIN: i64 = 10;
@@ -1079,10 +1079,13 @@ pub(crate) struct SnvLinkQuery {
 /// haplotype linkage across all eligible SNVs in a chunk in one bounded-memory BAM pass per batch.
 /// Requires both the partner allele and the double-carrier molecules to appear on both strands,
 /// preventing strand-specific pore errors from rescuing one another.
+/// The partner sites are the common substitutions, the batch's own queries and `partners`
+/// (sorted).
 pub(crate) fn snv_haplotype_linkage_batch(
     bam: &mut bam::IndexedReader,
     ctx: &ChunkContext,
     items: &[SnvLinkQuery],
+    partners: &[u64],
 ) -> Result<Vec<Option<SiteLink>>> {
     let mut results: Vec<Option<SiteLink>> = (0..items.len()).map(|_| None).collect();
     if items.is_empty() {
@@ -1130,6 +1133,13 @@ pub(crate) fn snv_haplotype_linkage_batch(
         for &idx in batch {
             positions.push(items[idx].pos as usize);
         }
+        let from = partners.partition_point(|&p| (p as usize) < partner_lo);
+        positions.extend(
+            partners[from..]
+                .iter()
+                .map(|&p| p as usize)
+                .take_while(|&p| p < partner_hi),
+        );
         positions.sort_unstable();
         positions.dedup();
         if positions.len() <= 1 {

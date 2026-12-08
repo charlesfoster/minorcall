@@ -53,7 +53,7 @@ pub use snv_model::{SnvCalibrationSummary, SnvErrorModel};
 pub use summary::{CallSummary, DepthCapSummary};
 
 use anyhow::{anyhow, bail, Context, Result};
-use chunk::{process_chunk, Chunk, ChunkContext};
+use chunk::{process_chunk, Chunk, ChunkContext, ChunkOutput};
 use depth_cap::{DepthCap, DepthProfile, DEPTH_BIN};
 use error_model::ErrorModel;
 use header::write_header;
@@ -78,6 +78,21 @@ struct Run<'a> {
     snv_model: &'a ErrorModel,
     indel_model: &'a IndelModel,
     depth_cap: &'a DepthCap,
+}
+
+impl<'a> Run<'a> {
+    fn context(&self, chunk: Chunk<'a>) -> ChunkContext<'a> {
+        ChunkContext {
+            chunk,
+            targets: self.targets,
+            primers: self.primers,
+            cfg: self.cfg,
+            ntests: self.ntests,
+            indel_model: self.indel_model,
+            indel_tests: self.ntests / 3 * indel_model::FAMILIES_PER_SITE,
+            depth_cap: self.depth_cap,
+        }
+    }
 }
 
 fn validate_config(sample: &str, cfg: &CallerConfig) -> Result<()> {
@@ -400,7 +415,7 @@ fn run_workers(
         let (job_tx, job_rx) = mpsc::channel::<usize>();
         let job_rx = Arc::new(Mutex::new(job_rx));
         let (result_tx, result_rx) =
-            mpsc::sync_channel::<(usize, Result<(Vec<u8>, CallSummary)>)>(window.max(1));
+            mpsc::sync_channel::<(usize, Result<ChunkOutput>)>(window.max(1));
         for _ in 0..workers {
             let rx = Arc::clone(&job_rx);
             let tx = result_tx.clone();
@@ -428,16 +443,7 @@ fn run_workers(
                     let Ok(index) = job else {
                         break;
                     };
-                    let ctx = ChunkContext {
-                        chunk: chunks[index],
-                        targets: run.targets,
-                        primers: run.primers,
-                        cfg: run.cfg,
-                        ntests: run.ntests,
-                        indel_model: run.indel_model,
-                        indel_tests: run.ntests / 3 * indel_model::FAMILIES_PER_SITE,
-                        depth_cap: run.depth_cap,
-                    };
+                    let ctx = run.context(chunks[index]);
                     let result = process_chunk(&mut reader, &mut controls, &ctx, run.snv_model);
                     let failed = result.is_err();
                     if tx.send((index, result)).is_err() || failed {
@@ -453,18 +459,21 @@ fn run_workers(
                 job_tx.send(enqueued).context("dispatching BAM chunk")?;
                 enqueued += 1;
             }
-            let mut pending: BTreeMap<usize, (Vec<u8>, CallSummary)> = BTreeMap::new();
-            // The records are held until every allele is tested: a q-value needs all the p-values.
-            let mut buffered: Vec<u8> = Vec::new();
+            let mut pending: BTreeMap<usize, ChunkOutput> = BTreeMap::new();
+            // The records are held until every allele is tested: a q-value needs all the
+            // p-values, and a long-read SNV below the linkage floor its whole contig.
+            let mut held: Vec<Vec<snv_caller::RecordLine>> = Vec::with_capacity(chunks.len());
+            let mut deferred: Vec<snv_caller::DeferredLinkage> = Vec::with_capacity(chunks.len());
             let mut next = 0;
             while next < chunks.len() {
                 let (index, result) = result_rx
                     .recv()
                     .context("BAM worker stopped unexpectedly")?;
                 pending.insert(index, result?);
-                while let Some((records, chunk_summary)) = pending.remove(&next) {
-                    buffered.extend_from_slice(&records);
-                    summary.absorb(&chunk_summary);
+                while let Some(output) = pending.remove(&next) {
+                    held.push(output.records);
+                    deferred.push(output.linkage);
+                    summary.absorb(&output.summary);
                     next += 1;
                     if let Some(report) = progress {
                         report(ProgressEvent {
@@ -483,6 +492,11 @@ fn run_workers(
                     }
                 }
             }
+            resolve_deferred_linkage(run, &mut held, deferred, summary)?;
+            let mut buffered: Vec<u8> = Vec::new();
+            for (_, _, _, line) in held.into_iter().flatten() {
+                writeln!(buffered, "{line}")?;
+            }
             out.write_all(&with_q_values(
                 &buffered,
                 &summary.snv_pvalues,
@@ -496,6 +510,66 @@ fn run_workers(
         drop(result_rx);
         result
     })
+}
+
+/// Resolve the long-read SNVs below the linkage floor contig by contig, once every chunk is
+/// called, and add each record to its chunk's records.
+fn resolve_deferred_linkage(
+    run: &Run,
+    held: &mut [Vec<snv_caller::RecordLine>],
+    mut deferred: Vec<snv_caller::DeferredLinkage>,
+    summary: &mut CallSummary,
+) -> Result<()> {
+    if deferred.iter().all(|d| d.pending.is_empty()) {
+        return Ok(());
+    }
+    let chunks = run.chunks;
+    let mut bam = bam::IndexedReader::from_path(run.bam_path)?;
+    let mut controls = run
+        .cfg
+        .controls
+        .iter()
+        .map(bam::IndexedReader::from_path)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    // A contig's chunks are consecutive and tile it.
+    let mut first = 0;
+    while first < chunks.len() {
+        let tid = chunks[first].tid;
+        let last = first + chunks[first..].iter().take_while(|c| c.tid == tid).count();
+        let mut pending = Vec::new();
+        let mut partners = Vec::new();
+        for d in &mut deferred[first..last] {
+            pending.append(&mut d.pending);
+            partners.append(&mut d.positions);
+        }
+        if !pending.is_empty() {
+            partners.sort_unstable();
+            partners.dedup();
+            let contig = Chunk {
+                start: 0,
+                end: chunks[first].seq.len() as u64,
+                ..chunks[first]
+            };
+            let ctx = run.context(contig);
+            let records = snv_caller::SnvCaller::resolve_deferred(
+                &mut bam, &ctx, pending, &partners, summary,
+            )?;
+            let records = chunk::check_controls(records, &mut controls, &ctx, summary)?;
+            let mut touched = Vec::new();
+            for record in records {
+                let pos = record.0 - 1;
+                let i = first + chunks[first..last].partition_point(|c| c.end <= pos);
+                held[i].push(record);
+                touched.push(i);
+            }
+            touched.dedup();
+            for i in touched {
+                chunk::sort_records(&mut held[i]);
+            }
+        }
+        first = last;
+    }
+    Ok(())
 }
 
 /// Call SNVs and optional short indels and write VCFv4.5 or BCF. `targets_path`

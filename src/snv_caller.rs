@@ -325,7 +325,7 @@ pub(crate) fn distinct_count(keys: &mut Vec<u128>) -> usize {
 pub(crate) type RecordLine = (u64, String, String, String);
 
 /// Long-read SNV deferred for batched distant haplotype linkage at chunk end.
-struct PendingLongSnv {
+pub(crate) struct PendingLongSnv {
     query: linkage::SnvLinkQuery,
     ref_base: u8,
     ref_count: usize,
@@ -333,6 +333,15 @@ struct PendingLongSnv {
     filters: Vec<&'static str>,
     info_prefix: String,
     allele_fraction: String,
+}
+
+/// What a chunk leaves to the end of the run: its long-read SNVs below the linkage floor, whose
+/// partners are other alleles below the floor anywhere on the contig, and the position of every
+/// linkage query it made.
+#[derive(Default)]
+pub(crate) struct DeferredLinkage {
+    pub(crate) pending: Vec<PendingLongSnv>,
+    pub(crate) positions: Vec<u64>,
 }
 
 /// Per-chunk SNV state: the alignment cache and the buffers reused at every site.
@@ -962,19 +971,66 @@ impl SnvCaller {
         ))
     }
 
-    /// Resolve deferred long-read SNV haplotype linkage tests in one batched BAM pass and emit
-    /// their final records.
+    /// Resolve the chunk's long-read SNV haplotype linkage tests at or above the linkage floor in
+    /// one batched BAM pass and emit their final records. Those below the floor are returned: a
+    /// strain below 1% has no common substitution to link to, only its other alleles, which the
+    /// chunk's boundaries would cut off.
     pub(crate) fn finish_chunk(
         &mut self,
         bam: &mut rust_htslib::bam::IndexedReader,
         ctx: &ChunkContext,
         summary: &mut CallSummary,
         records: &mut Vec<RecordLine>,
+    ) -> Result<DeferredLinkage> {
+        let pending = std::mem::take(&mut self.pending_long_link);
+        let positions = pending.iter().map(|p| p.query.pos).collect();
+        let (deferred, now): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|p| p.query.min_partners >= linkage::BELOW_FLOOR_PARTNERS);
+        Self::resolve_linkage(bam, ctx, now, &[], summary, records)?;
+        Ok(DeferredLinkage {
+            pending: deferred,
+            positions,
+        })
+    }
+
+    /// Resolve a contig's long-read SNVs below the linkage floor (in position order) with every
+    /// linkage query position of the contig (`partners`, sorted) among the partner sites, so the
+    /// result does not depend on how the contig was cut into chunks. Since every query is a partner
+    /// site, how the queries are grouped does not matter either: each group spans at most
+    /// [`linkage::HAP_MAX_REACH`], which bounds the sites one pass tallies.
+    pub(crate) fn resolve_deferred(
+        bam: &mut rust_htslib::bam::IndexedReader,
+        ctx: &ChunkContext,
+        pending: Vec<PendingLongSnv>,
+        partners: &[u64],
+        summary: &mut CallSummary,
+    ) -> Result<Vec<RecordLine>> {
+        let mut records = Vec::new();
+        let mut group = Vec::new();
+        for p in pending {
+            if group.first().is_some_and(|first: &PendingLongSnv| {
+                p.query.pos > first.query.pos + linkage::HAP_MAX_REACH as u64
+            }) {
+                Self::resolve_linkage(bam, ctx, std::mem::take(&mut group), partners, summary, &mut records)?;
+            }
+            group.push(p);
+        }
+        Self::resolve_linkage(bam, ctx, group, partners, summary, &mut records)?;
+        Ok(records)
+    }
+
+    fn resolve_linkage(
+        bam: &mut rust_htslib::bam::IndexedReader,
+        ctx: &ChunkContext,
+        pending: Vec<PendingLongSnv>,
+        partners: &[u64],
+        summary: &mut CallSummary,
+        records: &mut Vec<RecordLine>,
     ) -> Result<()> {
-        if self.pending_long_link.is_empty() {
+        if pending.is_empty() {
             return Ok(());
         }
-        let pending = std::mem::take(&mut self.pending_long_link);
         let queries: Vec<linkage::SnvLinkQuery> = pending
             .iter()
             .map(|p| linkage::SnvLinkQuery {
@@ -985,7 +1041,7 @@ impl SnvCaller {
                 min_partners: p.query.min_partners,
             })
             .collect();
-        let links = linkage::snv_haplotype_linkage_batch(bam, ctx, &queries)?;
+        let links = linkage::snv_haplotype_linkage_batch(bam, ctx, &queries, partners)?;
         for (mut p, link) in pending.into_iter().zip(links) {
             let exemption = if let Some(link) = link {
                 p.filters.sort_unstable();
