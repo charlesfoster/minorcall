@@ -36,7 +36,7 @@ pub struct PlatformTuning {
     pub long_run_min_af: f64,
     pub long_run_min_lr: f64,
     /// Long reads: the clean-context gate for a small indel: lowest allele fraction, lowest
-    /// `IEQ`, and highest share of other molecules (`OD/DP`).
+    /// `IEQ`, and highest share of other molecules (`OD/DP`). R10 keeps only the last.
     pub clean_min_af: f64,
     pub clean_min_ieq: f64,
     pub clean_max_od_frac: f64,
@@ -70,6 +70,10 @@ impl PlatformTuning {
         }
         if reads == ReadKind::Long && chemistry == Chemistry::R10 {
             tuning.small_indel_free_af_non_hp = 0.3;
+            // R10 small-indel errors outside homopolymers are rare enough that the error test
+            // decides: the clean context needs only low other-allele noise.
+            tuning.clean_min_af = 0.0;
+            tuning.clean_min_ieq = 0.0;
             tuning.long_run_min_af = 0.4;
             tuning.long_run_min_lr = 10.0;
         }
