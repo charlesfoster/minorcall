@@ -469,13 +469,14 @@ impl SnvCaller {
             let scaled =
                 model.probabilities(s.site, &self.observations, base_index(alt), &mut self.probs);
             let total: f64 = self.probs.iter().sum();
-            let phi = if total > 0.0 {
-                model.dispersion() * (scaled / total).powi(2)
-            } else {
-                0.0
-            };
-            let needed =
-                sensitivity::molecules_needed(total, threshold, phi).max(cfg.min_alt_count as u32);
+            let needed = sensitivity::molecules_needed(
+                total - scaled,
+                scaled,
+                threshold,
+                Some(model.site_mixing()),
+                self.probs.len() as f64,
+            )
+            .max(cfg.min_alt_count as u32);
             let fraction = sensitivity::detectable_fraction(s.depth as u32, needed);
             *summary
                 .site_limits
@@ -675,7 +676,7 @@ impl SnvCaller {
         );
         let (p, method, ln_p) = candidate_test(&self.probs, count);
         let total: f64 = self.probs.iter().sum();
-        let (p, ln_p) = model.widen_scored(p, ln_p, count, total, site_scaled);
+        let (p, ln_p) = model.widen_scored(p, ln_p, count, total, site_scaled, self.probs.len());
         summary.snv_pvalues.push(p);
         let lperr = lperr_from_ln(ln_p, p);
         let corrected = (p * ctx.ntests as f64).min(1.0);

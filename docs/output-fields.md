@@ -292,20 +292,17 @@ no calling thresholds.
 
 The audit file written by `call` records the settings, test counts, candidate and PASS counts, excluded observations, the fitted error models (including `summary.snv_context.block_bp`, the cross-fitting block size up to 1,000 bp scaled down on short targets), optional `summary.depth_capping` (`cap`, `peak_raw_depth`, `capped_bins` when local depth exceeds `--max-depth`), and `significant_calls_by_af` (alleles that pass every filter except `LOW_AF`, by allele-fraction band and per 10 kb). It is meant for reading by people and scripts that need to know how a VCF was made; its keys can change between versions. `platform` holds the platform taken (`illumina`, `nanopore`, `hifi`, or `unknown` when only read length or indel rate decided), `reads` (`short` or `long`), the `evidence` that decided, `indels_per_kb` (counting only indel alleles in under half of the spanning reads), `median_aligned_length` and `sampled_reads`, and `provenance`: `chemistry` (`R9.4.1`, `R10.4.1`), `pore_speed` (`260 bps`, `400 bps`), `basecaller` (with version), `model_accuracy` (`fast`, `hac`, `sup`), `model_version` and `aligner` (with version and preset), each as `{value, source}` read from `@RG` `DS`/`PM`, `@PG` (`ID`, `VN`, `CL`) and, when present, `basecall_model_version_id=` in read names. A field is `unknown` without evidence and `conflicting (A vs B)` when sources disagree. It is recorded and printed for long reads only and changes no call. `base_qualities` is `{"kind": "informative"}`, `{"kind": "constant", "value": Q}` (99% of sampled bases share one value; `call` then rebuilt the qualities from the alignment) or `{"kind": "missing"}`. `summary.sensitivity` holds the SNV detection-limit estimate shown in the report: `median_depth`, `error_test_molecules` and `error_test_limit` (alternate molecules the error test needs at the median depth, and that as a fraction), `min_alt_count_limit`, `effective_limit` and `binding` (what sets it: `error test`, `--min-alt-count` or `--min-af`), `detectable_1pct` and `detectable_5pct` (the fraction of callable bases where a true allele at that fraction has at least an 80% chance of enough alternate molecules to pass the error test and the filters), `below_min_depth` and `per_alt_error_rate`. It models sequencing error only and is an optimistic bound.
 
-In `summary.snv_context_model`, `dispersion_censor_multiplier` records the
-high-depth training-count censor: 8 for Nanopore reads (R9 and R10), 2 for
-Illumina, PacBio and other platforms. Nanopore means reads named as Nanopore by
-`--platform` or the BAM header, or unnamed long reads whose indel rate is
-Nanopore-like. This controls the dispersion fit's treatment of large residuals;
-it is not an allele-fraction floor. The same value is recorded in settings and
-the VCF header.
-
-In that summary, `dispersion` is a single pooled estimate from
-residuals against cross-fitted base/context means. `dispersion_sites` counts
-site/alternate residual records, not distinct physical positions. The base
-rates and context coefficients withhold the tested block's fold; the pooled
-SNV dispersion and the choice of context factors do not form a fully nested
-fit.
+In `summary.snv_context_model`, `site_mixing` is the fitted site-to-site
+variation of the SNV error rate: `phi`, the variance of the gamma multiplier of a
+site's error rate; `excess`, the `[share of molecules, weight]` pairs of a site's
+excess (share 0 for none; the weights sum to 1), without the excesses set aside;
+and `set_aside`, the share of training sites whose excess is on 0.5% or more of
+their molecules, set aside as possible variants rather than counted as error.
+It is a single pooled fit to residuals against cross-fitted base/context means.
+`dispersion_sites` counts site/alternate residual records, not distinct physical
+positions. The base rates and context coefficients withhold the tested block's
+fold; the pooled site variation and the choice of context factors do not form a
+fully nested fit.
 
 The CIGAR indel model withholds the tested reference fold from its mean.
 Its insertion/deletion `dispersion` summaries pool residuals over all folds;

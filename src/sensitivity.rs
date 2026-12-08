@@ -54,8 +54,8 @@ pub struct Inputs<'a> {
     pub min_depth: usize,
     pub min_alt_count: usize,
     pub min_af: f64,
-    /// Site-to-site variance of the error rate (0 = none).
-    pub dispersion: f64,
+    /// Site-to-site variation of the error rate (`None` = none).
+    pub site_mixing: Option<&'a crate::error_model::SiteMixing>,
     /// Sampled sites and alleles by [`limit_bin`] of their smallest detectable fraction.
     pub site_limits: &'a BTreeMap<i32, u64>,
 }
@@ -132,17 +132,24 @@ pub(crate) fn chance_of_at_least(n: u32, p: f64, k: u32) -> f64 {
 /// A true allele counts as detectable at a depth when it has at least this chance of enough molecules.
 const POWER: f64 = 0.8;
 
-pub(crate) fn molecules_needed(lambda: f64, threshold: f64, dispersion: f64) -> u32 {
+/// The smallest count of an allele whose chance under errors alone is below `threshold`, at a site of
+/// `depth` molecules with expected error count `fixed + scaled`, of which `scaled` varies from site
+/// to site by `mixing`.
+pub(crate) fn molecules_needed(
+    fixed: f64,
+    scaled: f64,
+    threshold: f64,
+    mixing: Option<&crate::error_model::SiteMixing>,
+    depth: f64,
+) -> u32 {
+    let lambda = fixed + scaled;
     if lambda <= 0.0 {
         return 1;
     }
-    if dispersion > 0.0 {
-        // The error rate varies from site to site (gamma variance `dispersion`),
-        // so the null count is negative binomial: the first count whose tail is
-        // below the threshold, by doubling and bisection.
-        let below = |k: u32| {
-            crate::error_model::ln_count_tail(k as usize, lambda, dispersion) < threshold.ln()
-        };
+    if let Some(mixing) = mixing.filter(|m| !m.is_empty() && scaled > 0.0) {
+        // The null count is a mixture of Poissons: the first count whose tail is below the
+        // threshold, by doubling and bisection.
+        let below = |k: u32| mixing.ln_tail(k as usize, fixed, scaled, depth) < threshold.ln();
         let mut hi = 1u32;
         while !below(hi) && hi < 1 << 24 {
             hi *= 2;
@@ -197,7 +204,13 @@ pub fn assess(input: &Inputs<'_>) -> Option<Sensitivity> {
         .map(|(&bin, &(sum, n))| {
             (
                 bin,
-                molecules_needed(sum / n as f64 * per_alt, threshold, input.dispersion),
+                molecules_needed(
+                    0.0,
+                    sum / n as f64 * per_alt,
+                    threshold,
+                    input.site_mixing,
+                    sum / n as f64,
+                ),
             )
         })
         .collect();
@@ -317,11 +330,11 @@ mod tests {
         // A sample with 0.119% mismatches, 89,709 tests and alpha 0.05 (a real 1,600x passage).
         let per_alt = 57_545.0 / 48_246_110.0 / 3.0;
         let threshold = 0.05 / 89_709.0;
-        assert_eq!(molecules_needed(100.0 * per_alt, threshold, 0.0), 4);
-        assert_eq!(molecules_needed(1000.0 * per_alt, threshold, 0.0), 7);
-        assert_eq!(molecules_needed(1622.0 * per_alt, threshold, 0.0), 8);
-        assert_eq!(molecules_needed(50_000.0 * per_alt, threshold, 0.0), 46);
-        assert_eq!(molecules_needed(0.0, threshold, 0.0), 1);
+        assert_eq!(molecules_needed(0.0, 100.0 * per_alt, threshold, None, 0.0), 4);
+        assert_eq!(molecules_needed(0.0, 1000.0 * per_alt, threshold, None, 0.0), 7);
+        assert_eq!(molecules_needed(0.0, 1622.0 * per_alt, threshold, None, 0.0), 8);
+        assert_eq!(molecules_needed(0.0, 50_000.0 * per_alt, threshold, None, 0.0), 46);
+        assert_eq!(molecules_needed(0.0, 0.0, threshold, None, 0.0), 1);
     }
 
     #[test]
@@ -337,7 +350,7 @@ mod tests {
             min_depth: 10,
             min_alt_count: 10,
             min_af: 0.0,
-            dispersion: 0.0,
+            site_mixing: None,
             site_limits: &BTreeMap::new(),
         };
         let s = assess(&input).unwrap();
@@ -362,7 +375,7 @@ mod tests {
             min_depth: 20,
             min_alt_count: 2,
             min_af: 0.0,
-            dispersion: 0.0,
+            site_mixing: None,
             site_limits: &BTreeMap::new(),
         };
         let s = assess(&input).unwrap();

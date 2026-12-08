@@ -47,7 +47,7 @@ mod summary;
 pub(crate) mod vcf_io;
 
 pub use config::{CallerConfig, OutputFormat, ProgressEvent, ReadKind, Stage};
-pub use error_model::{ContextSummary, FactorSummary};
+pub use error_model::{ContextSummary, FactorSummary, SiteMixing};
 pub use indel_model::{IndelModelSummary, FAMILIES_PER_SITE as INDEL_TESTS_PER_SITE};
 pub use snv_model::{SnvCalibrationSummary, SnvErrorModel};
 pub use summary::{CallSummary, DepthCapSummary};
@@ -81,11 +81,6 @@ struct Run<'a> {
 }
 
 fn validate_config(sample: &str, cfg: &CallerConfig) -> Result<()> {
-    if !cfg.tuning.snv_dispersion_censor_multiplier.is_finite()
-        || cfg.tuning.snv_dispersion_censor_multiplier <= 0.0
-    {
-        bail!("SNV dispersion censor multiplier must be finite and positive");
-    }
     if !(cfg.alpha > 0.0 && cfg.alpha <= 1.0 && cfg.strand_alpha > 0.0 && cfg.strand_alpha <= 1.0)
         || cfg.min_depth == 0
         || cfg.min_alt_count == 0
@@ -646,10 +641,7 @@ pub fn call_to_vcf_with_progress(
             min_depth: cfg.min_depth,
             min_alt_count: cfg.min_alt_count,
             min_af: cfg.min_af,
-            dispersion: summary
-                .snv_context_model
-                .as_ref()
-                .map_or(0.0, |m| m.dispersion),
+            site_mixing: summary.snv_context_model.as_ref().map(|m| &m.site_mixing),
             site_limits: &summary.site_limits,
         });
     }

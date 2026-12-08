@@ -7,19 +7,13 @@
 //! seven to twelve bases is judged by the run-length estimate (at least 40% of the molecules at
 //! its length, likelihood ratio at least 10) instead of the read counts, which see only part of it.
 //! On PacBio HiFi the floor is 30%, and 20% outside homopolymers; PacBio reads with a legacy CCS
-//! indel rate (see `ReadDetection::hifi_legacy_indels`) take the CLR settings. The high-depth SNV dispersion
-//! censor is 8x the expected count for Nanopore reads (named by `--platform` or the header, or
-//! unnamed long reads with a Nanopore-like indel rate) and 2x elsewhere: Nanopore error hotspots
-//! reach several times the expected count, while on accurate reads a wider censor lets real
-//! low-frequency alleles inflate the fitted dispersion.
+//! indel rate (see `ReadDetection::hifi_legacy_indels`) take the CLR settings.
 
 use crate::config::ReadKind;
 use crate::preflight::{Chemistry, Platform};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlatformTuning {
-    /// Multiplier of the expected count in the high-depth SNV dispersion censor.
-    pub snv_dispersion_censor_multiplier: f64,
     /// Long reads: two-sided binomial p below which an allele's strand split, against the strand
     /// ratio of all molecules at the site, can be a pore error.
     pub strand_alpha: f64,
@@ -70,9 +64,6 @@ impl PlatformTuning {
             },
             ReadKind::Long => Self::long(),
         };
-        if reads == ReadKind::Long && platform == Platform::Nanopore {
-            tuning.snv_dispersion_censor_multiplier = 8.0;
-        }
         if reads == ReadKind::Long && platform == Platform::HiFi {
             tuning.small_indel_free_af = 0.3;
             tuning.small_indel_free_af_non_hp = 0.2;
@@ -87,7 +78,6 @@ impl PlatformTuning {
 
     fn long() -> Self {
         Self {
-            snv_dispersion_censor_multiplier: 2.0,
             strand_alpha: 0.05,
             strand_min_share: 0.5,
             strand_skew_sor: 2.0,
@@ -129,24 +119,6 @@ mod tests {
         assert_eq!((hifi.small_indel_free_af, hifi.small_indel_free_af_non_hp), (0.3, 0.2));
         for t in [r9, unknown, clr] {
             assert_eq!((t.small_indel_free_af, t.small_indel_free_af_non_hp), (0.4, 0.4));
-        }
-    }
-
-    #[test]
-    fn snv_censor_is_wide_only_for_nanopore() {
-        for (reads, platform, chemistry, expected) in [
-            (ReadKind::Long, Platform::Nanopore, Chemistry::R9, 8.0),
-            (ReadKind::Long, Platform::Nanopore, Chemistry::R10, 8.0),
-            (ReadKind::Long, Platform::Nanopore, Chemistry::Unspecified, 8.0),
-            (ReadKind::Long, Platform::HiFi, Chemistry::Unspecified, 2.0),
-            (ReadKind::Long, Platform::Clr, Chemistry::Unspecified, 2.0),
-            (ReadKind::Long, Platform::Unknown, Chemistry::Unspecified, 2.0),
-            (ReadKind::Short, Platform::Illumina, Chemistry::Unspecified, 2.0),
-        ] {
-            assert_eq!(
-                PlatformTuning::new(reads, platform, chemistry).snv_dispersion_censor_multiplier,
-                expected
-            );
         }
     }
 }

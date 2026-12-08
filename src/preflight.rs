@@ -106,28 +106,6 @@ mod tests {
     }
 
     #[test]
-    fn unnamed_noisy_long_reads_take_nanopore_settings() {
-        let detection = |platform, reads, indel_noise| ReadDetection {
-            reads,
-            platform,
-            evidence: String::new(),
-            indels_per_kb: 0.0,
-            median_aligned_length: 0,
-            sampled_reads: 0,
-            provenance: provenance(&[], &[], &BTreeSet::new()),
-            qualities: BaseQualities::Informative,
-            chemistry: Chemistry::Unspecified,
-            platform_given: false,
-            indel_noise,
-        };
-        let censor = |d: ReadDetection| d.tuning().snv_dispersion_censor_multiplier;
-        assert_eq!(censor(detection(Platform::Unknown, ReadKind::Long, true)), 8.0);
-        assert_eq!(censor(detection(Platform::Unknown, ReadKind::Long, false)), 2.0);
-        assert_eq!(censor(detection(Platform::Nanopore, ReadKind::Long, false)), 8.0);
-        assert_eq!(censor(detection(Platform::HiFi, ReadKind::Long, true)), 2.0);
-    }
-
-    #[test]
     fn hifi_description_distinguishes_clean_ccs_and_legacy_pacbio() {
         let detection = |indels_per_kb, evidence: &str| ReadDetection {
             reads: ReadKind::Long,
@@ -140,7 +118,6 @@ mod tests {
             qualities: BaseQualities::Informative,
             chemistry: Chemistry::Unspecified,
             platform_given: false,
-            indel_noise: false,
         };
         let clean = detection(0.3, "read-group PL:PACBIO");
         assert!(!clean.hifi_legacy_indels());
@@ -274,9 +251,6 @@ pub struct ReadDetection {
     pub chemistry: Chemistry,
     /// Whether `--platform` named the platform (otherwise it was told from the BAM).
     pub platform_given: bool,
-    /// Whether the indel rate reaches [`LONG_READ_INDELS_PER_BASE`] spread over the reference,
-    /// as Nanopore reads do.
-    pub indel_noise: bool,
 }
 
 /// Whether the base qualities of the sampled reads tell good bases from bad.
@@ -354,13 +328,10 @@ impl ReadDetection {
         crate::platform::PlatformTuning::new(self.reads, self.tuning_platform(), self.chemistry)
     }
 
-    /// The platform whose settings apply: long reads that no option or header names take the
-    /// Nanopore settings when their indel rate is Nanopore-like, and PacBio reads with a legacy
-    /// CCS indel rate take the CLR settings.
+    /// The platform whose settings apply: PacBio reads with a legacy CCS indel rate take the CLR
+    /// settings.
     fn tuning_platform(&self) -> Platform {
-        if self.platform == Platform::Unknown && self.reads == ReadKind::Long && self.indel_noise {
-            Platform::Nanopore
-        } else if self.hifi_legacy_indels() {
+        if self.hifi_legacy_indels() {
             Platform::Clr
         } else {
             self.platform
@@ -373,10 +344,9 @@ impl ReadDetection {
     pub fn notices(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.platform == Platform::Unknown {
-            let kind = match (self.reads, self.tuning_platform()) {
-                (ReadKind::Short, _) => "short",
-                (ReadKind::Long, Platform::Nanopore) => "Nanopore-like long reads (Nanopore settings)",
-                (ReadKind::Long, _) => "long",
+            let kind = match self.reads {
+                ReadKind::Short => "short",
+                ReadKind::Long => "long",
             };
             out.push(format!(
                 "the platform is not in the BAM header: the reads were taken to be {kind} from {}; pass --platform (illumina, ont-r9, ont-r10, hifi or clr) to settle it",
@@ -613,7 +583,6 @@ pub fn detect_platform(
         qualities: BaseQualities::from_histogram(&quality_histogram),
         chemistry,
         platform_given: forced.is_some(),
-        indel_noise: error_rate,
     })
 }
 

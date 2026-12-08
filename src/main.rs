@@ -1196,7 +1196,6 @@ fn run_call(args: CallArgs) -> Result<()> {
                 "alpha": cfg.alpha, "strand_alpha": cfg.strand_alpha,
                 "max_depth": cfg.max_depth, "threads": cfg.threads,
                 "chunk_size": cfg.chunk_size, "call_indels": cfg.call_indels,
-                "snv_dispersion_censor_multiplier": cfg.tuning.snv_dispersion_censor_multiplier,
                 "max_indel_len": cfg.max_indel_len,
                 "linkage_rescue": cfg.linkage_rescue,
                 "emit_filtered": cfg.emit_filtered,

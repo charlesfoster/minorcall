@@ -306,10 +306,12 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
     if let Some(m) = &s.snv_context_model {
         let used = m.factors.iter().filter(|f| f.used).count();
         prepare.push(format!(
-            "{} SNV context model: {used} of {} factors used, site dispersion {:.2}",
+            "{} SNV context model: {used} of {} factors used; site error-rate variance {:.3}; {:.2}% of sites with an excess on {}% or more of molecules set aside as possible variants",
             style.ok(),
             m.factors.len(),
-            m.dispersion
+            m.site_mixing.phi,
+            100.0 * m.site_mixing.set_aside,
+            100.0 * crate::error_model::EXCESS_SPLIT
         ));
     }
     if let Some(m) = s.indel_model.as_ref().filter(|_| report.call_indels) {
@@ -1060,13 +1062,16 @@ mod tests {
             heldout_loglik_gain: 12_000.0,
             context_used: true,
             factors: vec![factor("trimer_alt", true), factor("strand_mate_alt", false)],
-            dispersion: 0.24,
+            site_mixing: crate::error_model::SiteMixing {
+                phi: 0.346,
+                excess: vec![(0.0, 0.99), (0.001, 0.01)],
+                set_aside: 0.0004,
+            },
             dispersion_sites: 47_000,
-            dispersion_censor_multiplier: 2.0,
         });
         let text = render(&report(&s, &PathBuf::from("out.vcf")), &Style::plain());
         assert!(
-            text.contains("SNV context model: 1 of 2 factors used, site dispersion 0.24"),
+            text.contains("SNV context model: 1 of 2 factors used; site error-rate variance 0.346; 0.04% of sites with an excess on 0.5% or more of molecules set aside as possible variants"),
             "{text}"
         );
     }
