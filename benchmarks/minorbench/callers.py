@@ -58,7 +58,8 @@ def minorcall(job, control=False):
     cmds, vcf = [], job.out / "minorcall.vcf"
     # --keep-filtered keeps every candidate; the default call set is the PASS records.
     # Only AF, DP, PERR and FILTER are read, so any build that writes them can be scored.
-    timing = sh(f"{job.minorcall} call --reference {job.ref} --bam {job.bam} --keep-filtered "
+    # Every dataset of this suite is Illumina.
+    timing = sh(f"{job.minorcall} call --reference {job.ref} --bam {job.bam} --platform illumina --keep-filtered "
                 f"--threads {job.threads} -q {f'--control {job.control}' if control else ''} --output {vcf}",
                 cmds, timed=True)
     rows = []

@@ -118,6 +118,13 @@ def vcf_rows(path):
     return rows
 
 
+def platform(chemistry):
+    """--platform for a run, from the manifest's chemistry (runs whose chemistry was not checked are Nanopore of
+    unknown chemistry)."""
+    c = chemistry.lower()
+    return "ont-r10" if c.startswith("r10") else "ont-r9" if c.startswith("r9") else "ont"
+
+
 def call_one(man, i, caller, binary, label, out, threads):
     r = man[i]
     root = data_root()
@@ -127,7 +134,7 @@ def call_one(man, i, caller, binary, label, out, threads):
         return
     folder.mkdir(parents=True, exist_ok=True)
     cmd = [str(binary), "call", "-r", str(root / r["ref"]), "-b", str(root / r["bam"]), "-o", str(vcf), "-t", str(threads),
-           "--keep-filtered", "--no-color", "-q"]
+           "--platform", platform(r["chemistry"]), "--keep-filtered", "--no-color", "-q"]
     if r["primer_use"] == "mask":
         cmd += ["--primers", str(ONT / r["primers_bed"])]
     if caller == "minorcall_control":
