@@ -88,7 +88,8 @@ pub struct CallerConfig {
     pub emit_filtered: bool,
     pub output_format: OutputFormat,
     /// Rescue indels the error test rejects when their reads also carry the
-    /// alleles of nearby confident SNVs (variants on the same haplotype).
+    /// alleles of nearby confident SNVs (variants on the same haplotype). Off for
+    /// short-read amplicons (`--primers`).
     pub linkage_rescue: bool,
     /// Lowest allele fraction wanted: SNV (and, below, indel) alleles under it get
     /// `LOW_AF`. 0 disables the floor.

@@ -640,7 +640,7 @@ struct CallArgs {
     #[arg(long, hide_short_help = true, help_heading = ADVANCED)]
     chunk_size: Option<usize>,
     /// Do not rescue indels that fail the error test when their reads also carry nearby
-    /// confident SNVs.
+    /// confident SNVs. Short reads with --primers never use the rescue.
     #[arg(long, hide_short_help = true, help_heading = ADVANCED)]
     disable_linkage_rescue: bool,
     /// Local read depth the SNV error model learns from (never above --max-depth); 0 learns
@@ -1087,7 +1087,9 @@ fn run_call(args: CallArgs) -> Result<()> {
         chunk_size,
         call_indels: !args.no_indels,
         max_indel_len: args.max_indel_len,
-        linkage_rescue: !args.disable_linkage_rescue,
+        // Short-read linkage needs independent molecules; amplicon reads are PCR copies of a few
+        // templates, so errors on one template travel together and look like a haplotype.
+        linkage_rescue: !args.disable_linkage_rescue && !(reads == ReadKind::Short && args.primers.is_some()),
         emit_filtered: args.keep_filtered,
         output_format,
         min_af,
