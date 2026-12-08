@@ -54,7 +54,7 @@ pub use summary::{CallSummary, DepthCapSummary};
 
 use anyhow::{anyhow, bail, Context, Result};
 use chunk::{process_chunk, Chunk, ChunkContext};
-use depth_cap::{DepthCap, DepthProfile, DEPTH_BIN, TRAIN_MAX_DEPTH};
+use depth_cap::{DepthCap, DepthProfile, DEPTH_BIN};
 use error_model::ErrorModel;
 use header::write_header;
 use indel_model::IndelModel;
@@ -86,6 +86,8 @@ fn validate_config(sample: &str, cfg: &CallerConfig) -> Result<()> {
         || cfg.min_alt_count == 0
         || cfg.max_depth == 1
         || cfg.max_depth > u32::MAX as usize
+        || cfg.snv_train_depth == 1
+        || cfg.snv_train_depth > u32::MAX as usize
         || cfg.threads == 0
         || cfg.threads > 256
         || cfg.chunk_size == 0
@@ -546,10 +548,17 @@ pub fn call_to_vcf_with_progress(
     let stdout = output_path == Path::new("-");
     let (mut out, temporary_bcf) = open_output(output_path, cfg)?;
     let depth_profile = DepthProfile::build(bam_path, &order, &reference, &header, cfg)?;
-    // `--max-depth 0`: every read, in training too.
-    let (train_cap, call_cap) = match cfg.max_depth {
-        0 => (DepthCap::default(), DepthCap::default()),
-        cap => (depth_profile.cap(TRAIN_MAX_DEPTH.min(cap)), depth_profile.cap(cap)),
+    // The indel model learns from the reads the calls use; the SNV model from at most
+    // `snv_train_depth` of them (0: all). `--max-depth 0` keeps every read.
+    let cap_at = |depth: usize| match depth {
+        0 => DepthCap::default(),
+        depth => depth_profile.cap(depth),
+    };
+    let call_cap = cap_at(cfg.max_depth);
+    let snv_train_cap = match (cfg.snv_train_depth, cfg.max_depth) {
+        (0, _) => call_cap.clone(),
+        (train, 0) => cap_at(train),
+        (train, calls) => cap_at(train.min(calls)),
     };
     if call_cap.capped_bins > 0 {
         summary.depth_capping = Some(DepthCapSummary {
@@ -563,7 +572,7 @@ pub fn call_to_vcf_with_progress(
         report(ProgressEvent::stage(Stage::CalibratingBaseQualities));
     }
     let (snv_model, calibration, context) =
-        error_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg, &train_cap)?;
+        error_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg, &snv_train_cap)?;
     summary.snv_calibration = Some(calibration);
     summary.snv_context_model = Some(context);
     // The indels the alignments show are needed even when none is called: they

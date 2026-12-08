@@ -584,8 +584,8 @@ struct CallArgs {
     /// Longest indel called (bp).
     #[arg(long, default_value_t = 50, help_heading = "Indels")]
     max_indel_len: usize,
-    /// Maximum local read depth before deterministic molecule subsampling; 0 uses every read,
-    /// also when learning error rates (slower on very deep data).
+    /// Maximum local read depth before deterministic molecule subsampling; 0 uses every read
+    /// (slower on very deep data).
     #[arg(
         long,
         default_value_t = 100_000,
@@ -643,6 +643,13 @@ struct CallArgs {
     /// confident SNVs.
     #[arg(long, hide_short_help = true, help_heading = ADVANCED)]
     disable_linkage_rescue: bool,
+    /// Local read depth the SNV error model learns from (never above --max-depth); 0 learns
+    /// from every read the calls use (slower on very deep data).
+    ///
+    /// 10,000 is the smallest of 5,000, 10,000 and 20,000 that gave the same calls as learning
+    /// from every read in validation; 5,000 lost true variants.
+    #[arg(long, default_value_t = 10_000, hide_short_help = true, help_heading = ADVANCED)]
+    snv_train_depth: usize,
 }
 
 fn main() -> Result<()> {
@@ -1074,6 +1081,7 @@ fn run_call(args: CallArgs) -> Result<()> {
         alpha: args.alpha,
         strand_alpha: args.strand_alpha,
         max_depth: args.max_depth,
+        snv_train_depth: args.snv_train_depth,
         exclude_duplicates: !args.include_duplicates,
         threads: args.threads,
         chunk_size,
@@ -1194,7 +1202,7 @@ fn run_call(args: CallArgs) -> Result<()> {
                 "reads": format!("{:?}", cfg.reads).to_lowercase(), "min_mapq": cfg.min_mapq, "min_baseq": cfg.min_baseq,
                 "min_depth": cfg.min_depth, "min_alt_count": cfg.min_alt_count,
                 "alpha": cfg.alpha, "strand_alpha": cfg.strand_alpha,
-                "max_depth": cfg.max_depth, "threads": cfg.threads,
+                "max_depth": cfg.max_depth, "snv_train_depth": cfg.snv_train_depth, "threads": cfg.threads,
                 "chunk_size": cfg.chunk_size, "call_indels": cfg.call_indels,
                 "max_indel_len": cfg.max_indel_len,
                 "linkage_rescue": cfg.linkage_rescue,

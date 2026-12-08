@@ -11,8 +11,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Reference bin size (bp) for local depth tracking and capping.
 pub(crate) const DEPTH_BIN: usize = 64;
-/// Maximum local depth retained during SNV error-model training.
-pub(crate) const TRAIN_MAX_DEPTH: usize = 20_000;
 
 /// Per-contig binned fragment depth, for the depth cap and for planning chunks on the covered span.
 #[derive(Clone, Debug, Default)]

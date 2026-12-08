@@ -71,6 +71,9 @@ pub struct CallerConfig {
     pub strand_alpha: f64,
     /// Maximum read depth per region before deterministic molecule subsampling.
     pub max_depth: usize,
+    /// Read depth per region the SNV error model learns from (the same subsampling, capped at
+    /// `max_depth`); 0 learns from every read the calls use.
+    pub snv_train_depth: usize,
     pub exclude_duplicates: bool,
     /// Number of independent indexed-BAM workers. Output order is deterministic.
     pub threads: usize,
@@ -113,6 +116,7 @@ impl Default for CallerConfig {
             alpha: 0.05,
             strand_alpha: 0.001,
             max_depth: 100_000,
+            snv_train_depth: 10_000,
             exclude_duplicates: true,
             threads: 1,
             chunk_size: 2_000,

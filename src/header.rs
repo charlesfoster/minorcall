@@ -228,6 +228,7 @@ pub(crate) fn write_header(
     writeln!(out, "##minorcall_min_baseq={}", cfg.min_baseq)?;
     writeln!(out, "##minorcall_min_depth={}", cfg.min_depth)?;
     writeln!(out, "##minorcall_max_depth={}", cfg.max_depth)?;
+    writeln!(out, "##minorcall_snv_train_depth={}", cfg.snv_train_depth)?;
     if let Some(dc) = depth_capping.filter(|dc| dc.capped_bins > 0) {
         writeln!(out, "##minorcall_depth_capped=true")?;
         writeln!(out, "##minorcall_peak_raw_depth={}", dc.peak_raw_depth)?;
