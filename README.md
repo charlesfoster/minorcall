@@ -120,7 +120,7 @@ minorcall reconstruct --reference ref.fa --bam sample.bam --vcf calls.vcf \
   -o haplotypes.tsv --read-assignments read_haplotypes.tsv -t 4
 ```
 
-This writes `haplotypes.tsv` and `haplotypes.fasta`, with mosaics of more frequent haplotypes (PCR chimeras or recombinants) marked in the `mosaic` column, and `haplotypes.split.tsv` and `haplotypes.split.fasta`, with each mosaic's molecules returned to the haplotypes it copies. `--chimeras flag` or `--chimeras split` writes only one of the two; `--no-fasta` leaves out the FASTA.
+This writes `haplotypes.tsv` and `haplotypes.fasta`, with mosaics of more frequent haplotypes (PCR chimeras or recombinants) marked in the `mosaic` column, and `haplotypes.split.tsv` and `haplotypes.split.fasta`, with each mosaic's molecules returned to the haplotypes it copies. `--chimeras flag` or `--chimeras split` writes only one of the two; `--no-fasta` leaves out the FASTA. `scripts/plot_mosaic.py haplotypes.tsv H15` draws a mosaic against the haplotypes it copies.
 
 `-t` / `--threads` speeds up `reconstruct` across contigs, candidate scoring, bootstrap intervals, and BGZF BAM decompression with deterministic output order (matching `-t 1`). The FASTA is a read-backed consensus on long reads and called-site sequences on short reads by default. Select either explicitly with `--fasta-mode consensus|sites`. Consensus uses the reads assigned in each phase block and marks weakly supported bases `N`; the assignment table has a row for every phase block a read informs, with `primary` = `1` on one row per read (the assigned row with the most informative sites).
 
