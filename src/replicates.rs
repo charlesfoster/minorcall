@@ -525,14 +525,13 @@ fn write_header(
 }
 
 /// Plain-text summary for the terminal.
-pub fn render_summary(s: &ReplicateSummary) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
+pub fn render_summary(s: &ReplicateSummary, style: &crate::report::Style) -> String {
+    let mut out = format!(
         "  Replicates: {} ({}); an allele must PASS in at least {} of them\n",
         s.names.len(),
         s.names.join(", "),
         s.min_replicates
-    ));
+    );
     for (name, n) in s.names.iter().zip(&s.pass_per_replicate) {
         out.push_str(&format!("    {name}: {n} PASS alleles\n"));
     }
@@ -540,31 +539,26 @@ pub fn render_summary(s: &ReplicateSummary) -> String {
         "  Kept {} of {} alleles that PASS in any replicate ({} in one replicate only)\n",
         s.kept, s.union_pass, s.single_replicate
     ));
-    out.push_str(
-        "  ! For technical replicates only (same sample, independent preparations or runs).\n",
-    );
-    out.push_str(
-        "    Biological replicates differ in their real variants; concordance would delete them.\n",
-    );
-    out.push_str(
-        "  ! This removes errors that differ between replicates. Systematic errors (homopolymer\n",
-    );
-    out.push_str("    stutter, primer-site artefacts) reproduce in every replicate and remain.\n");
     if s.min_replicates == s.names.len() && s.names.len() >= 3 {
         out.push_str(&format!(
-            "  i Requiring all {} replicates also discards variants lost by chance or dropout in one;\n    --min-replicates {} keeps those.\n",
+            "  {} Requiring all {} replicates also drops variants one replicate lost by chance; --min-replicates {} keeps them\n",
+            style.info(),
             s.names.len(),
             s.names.len() - 1
         ));
     }
     if !s.pass_only_inputs.is_empty() {
         out.push_str(&format!(
-            "  i {} written without --keep-filtered: filtered candidates are absent, so NSEEN counts PASS records only.\n",
+            "  {} {} written without --keep-filtered: NSEEN counts PASS records only\n",
+            style.info(),
             s.pass_only_inputs.join(", ")
         ));
     }
     if !s.setting_differences.is_empty() {
-        out.push_str("  ! Calling settings differ between the inputs, so the replicates are not strictly comparable:\n");
+        out.push_str(&format!(
+            "  {} Calling settings differ between the inputs:\n",
+            style.warn()
+        ));
         for d in &s.setting_differences {
             out.push_str(&format!("    {d}\n"));
         }

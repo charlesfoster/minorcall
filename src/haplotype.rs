@@ -882,10 +882,26 @@ pub fn run(
 }
 
 pub fn render_summary(s: &HaplotypeSummary) -> String {
-    format!(
-        "  Alleles read: {} ({} unsupported types, {} skipped because they share a position)\n  Blocks: {} (overlapping) covering {} alleles (widest {} bp); {} alleles had no partner\n  Haplotypes reported: {}\n  i Local blocks only: phase between blocks was not observed. Haplotypes rarer than the error rate of\n    the alleles they combine cannot be told from errors; patterns below the thresholds are pooled as 'other'.\n",
-        s.sites, s.unsupported, s.multiallelic, s.blocks, s.linked_sites, s.widest_block, s.unlinked_sites, s.haplotype_rows
-    )
+    let n = |v: usize| crate::report::thousands(v as u64);
+    let blocks = match s.blocks {
+        1 => format!("1 phase block ({} bp)", n(s.widest_block as usize)),
+        b => format!("{} overlapping phase blocks (widest {} bp)", n(b), n(s.widest_block as usize)),
+    };
+    let mut out = format!("  Alleles: {} phased in {blocks}", n(s.linked_sites));
+    if s.unlinked_sites > 0 {
+        out += &format!(", {} with no partner", n(s.unlinked_sites));
+    }
+    let mut left_out = Vec::new();
+    if s.unsupported > 0 {
+        left_out.push(format!("{} of unsupported types", n(s.unsupported)));
+    }
+    if s.multiallelic > 0 {
+        left_out.push(format!("{} sharing a position", n(s.multiallelic)));
+    }
+    if !left_out.is_empty() {
+        out += &format!("; left out: {}", left_out.join(", "));
+    }
+    out + &format!("\n  Haplotypes: {}\n", n(s.haplotype_rows))
 }
 
 #[cfg(test)]

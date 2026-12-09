@@ -243,8 +243,9 @@ pub struct ReadDetection {
     pub indels_per_kb: f64,
     pub median_aligned_length: i64,
     pub sampled_reads: usize,
-    /// Chemistry, basecaller and aligner, as far as the header and read names say. Recorded only:
-    /// no call depends on it.
+    /// Chemistry, basecaller and aligner, as far as the header and read names say (the chemistry
+    /// from `--platform ont-r9`/`ont-r10` when they do not). Only the chemistry changes calls,
+    /// through `chemistry`.
     pub provenance: Provenance,
     pub qualities: BaseQualities,
     /// Nanopore chemistry: given (`--platform ont-r9`/`ont-r10`) or read from the provenance.
@@ -363,9 +364,36 @@ impl ReadDetection {
 
     /// One line for reports: platform, the evidence and the measured indel rate.
     pub fn describe(&self) -> String {
+        let mut line = format!(
+            "{}, from {}; {:.2} indels per aligned kb outside common indels, median aligned length {} bp ({} reads sampled)",
+            self.kind(), self.evidence, self.indels_per_kb, self.median_aligned_length, self.sampled_reads
+        );
+        if let Some(qualities) = self.qualities.describe() {
+            line += "; ";
+            line += &qualities;
+        }
+        line
+    }
+
+    /// The platform and the evidence, for the commands that work on `call` output.
+    pub fn brief(&self) -> String {
+        let mut line = format!("{}, from {}", self.kind(), self.evidence);
+        if let Some(qualities) = self.qualities.describe() {
+            line += "; ";
+            line += &qualities;
+        }
+        line
+    }
+
+    /// The kind of reads in words, with the Nanopore chemistry when known.
+    fn kind(&self) -> String {
+        let nanopore = match self.chemistry {
+            Chemistry::Unspecified => "Oxford Nanopore (long reads)".to_owned(),
+            known => format!("Oxford Nanopore {} (long reads)", known.name()),
+        };
         let what = match (self.platform, self.reads) {
             (Platform::Illumina, _) => "Illumina (short reads)",
-            (Platform::Nanopore, _) => "Oxford Nanopore (long reads)",
+            (Platform::Nanopore, _) => nanopore.as_str(),
             (Platform::HiFi, _) if self.hifi_legacy_indels() => {
                 "PacBio long reads (long-read models; elevated indel rate suggests non-HiFi/legacy CCS or CLR)"
             }
@@ -374,15 +402,7 @@ impl ReadDetection {
             (Platform::Unknown, ReadKind::Short) => "short reads (Illumina models)",
             (Platform::Unknown, ReadKind::Long) => "long reads (long-read models)",
         };
-        let mut line = format!(
-            "{what}, from {}; {:.2} indels per aligned kb outside common indels, median aligned length {} bp ({} reads sampled)",
-            self.evidence, self.indels_per_kb, self.median_aligned_length, self.sampled_reads
-        );
-        if let Some(qualities) = self.qualities.describe() {
-            line += "; ";
-            line += &qualities;
-        }
-        line
+        what.to_owned()
     }
 }
 
@@ -564,7 +584,15 @@ pub fn detect_platform(
         }
         Platform::Unknown => ReadKind::Short,
     };
-    let provenance = provenance(&header_records("RG"), &header_records("PG"), &name_models);
+    let mut provenance = provenance(&header_records("RG"), &header_records("PG"), &name_models);
+    if let Some(given) = forced_chemistry {
+        if provenance.chemistry.value == UNKNOWN {
+            provenance.chemistry = Attribute {
+                value: given.name().to_owned(),
+                source: "--platform".to_owned(),
+            };
+        }
+    }
     let chemistry = forced_chemistry.unwrap_or_else(|| {
         if platform == Platform::Nanopore {
             Chemistry::from_provenance(&provenance.chemistry.value)
@@ -594,8 +622,9 @@ pub struct Attribute {
     pub source: String,
 }
 
-/// Chemistry and software behind the reads, from `@RG` (`PM`, `DS`), `@PG` and read names. It is
-/// reported and written to the audit, and changes no call.
+/// Chemistry and software behind the reads, from `@RG` (`PM`, `DS`), `@PG` and read names, and
+/// the chemistry from `--platform ont-r9`/`ont-r10` when they do not say. It is reported and
+/// written to the audit; only the chemistry changes calls.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Provenance {
     /// Pore and flow cell chemistry, such as `R9.4.1` or `R10.4.1`.

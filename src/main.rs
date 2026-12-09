@@ -567,7 +567,7 @@ fn run_annotate(args: AnnotateArgs) -> Result<()> {
     let summary =
         minorcall::annotate::annotate(&args.vcf, &args.reference, &args.gff, &args.output, &opts)?;
     if !args.quiet {
-        eprint!("{}", minorcall::annotate::render_summary(&summary));
+        eprint!("{}", minorcall::annotate::render_summary(&summary, &summary_style()));
     }
     Ok(())
 }
@@ -586,14 +586,10 @@ fn summary_style() -> Style {
 fn long_reads(platform: &PlatformArg, bam: &std::path::Path, quiet: bool) -> Result<ReadDetection> {
     let detection = detect(platform, bam)?;
     if !quiet {
-        eprintln!("  Reads: {}", detection.describe());
-        if detection.reads == ReadKind::Long {
-            for line in detection.provenance.describe_lines() {
-                eprintln!("         {line}");
-            }
-        }
+        eprintln!("  Reads: {}", detection.brief());
+        let style = summary_style();
         for notice in detection.notices() {
-            eprintln!("  Note: {notice}");
+            eprintln!("  {} {notice}", style.warn());
         }
     }
     Ok(detection)
@@ -757,7 +753,7 @@ fn run_consensus(args: ConsensusArgs) -> Result<()> {
     };
     let summary = minorcall::consensus::run(&args.reference, &args.vcf, &args.output, &cfg)?;
     if !args.quiet {
-        eprint!("{}", minorcall::consensus::render_summary(&summary));
+        eprint!("{}", minorcall::consensus::render_summary(&summary, &summary_style()));
     }
     Ok(())
 }
@@ -770,7 +766,7 @@ fn run_replicates(args: ReplicatesArgs) -> Result<()> {
     };
     let summary = minorcall::replicates::combine(&args.inputs, &args.output, &cfg)?;
     if !args.quiet {
-        eprint!("{}", minorcall::replicates::render_summary(&summary));
+        eprint!("{}", minorcall::replicates::render_summary(&summary, &summary_style()));
     }
     Ok(())
 }

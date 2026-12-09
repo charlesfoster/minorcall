@@ -1422,16 +1422,18 @@ fn describe_uncalled(d: &UncalledDiff, with_contig: bool) -> String {
     }
 }
 
-pub fn render_summary(s: &ConsensusSummary) -> String {
+pub fn render_summary(s: &ConsensusSummary, style: &crate::report::Style) -> String {
     let mut out = String::new();
     if !s.has_bam && !s.has_mask_bed {
-        out.push_str(
-            "  note: no --bam or --mask given; uncovered positions keep reference bases\n",
-        );
+        out.push_str(&format!(
+            "  {} No --bam or --mask: uncovered positions keep reference bases\n",
+            style.info()
+        ));
     } else if !s.has_bam {
-        out.push_str(
-            "  note: no --bam given; low-depth positions outside --mask keep reference bases\n",
-        );
+        out.push_str(&format!(
+            "  {} No --bam: low-depth positions outside --mask keep reference bases\n",
+            style.info()
+        ));
     }
     if s.has_bam {
         let pct = if s.total_ref_bases > 0 {
@@ -1472,13 +1474,15 @@ pub fn render_summary(s: &ConsensusSummary) -> String {
     out.push_str(&format!("  Edits: {}\n", parts.join(", ")));
     if let Some((cons_d, vcf_d)) = s.depth_threshold_warning {
         out.push_str(&format!(
-            "  warning: consensus --min-depth ({cons_d}) is below VCF ##minorcall_min_depth ({vcf_d}); sites between {cons_d}x and {vcf_d}x stay reference\n"
+            "  {} consensus --min-depth ({cons_d}) is below VCF ##minorcall_min_depth ({vcf_d}); sites between {cons_d}x and {vcf_d}x stay reference\n",
+            style.warn()
         ));
     }
     if !s.uncalled.is_empty() {
         let n = s.uncalled.len();
         out.push_str(&format!(
-            "  warning: {} where at least 80% of reads differ from the reference and no VCF call was applied:\n",
+            "  {} {} where at least 80% of reads differ from the reference and no VCF call was applied:\n",
+            style.warn(),
             if n == 1 { "1 site".to_owned() } else { format!("{} sites", crate::report::thousands(n as u64)) }
         ));
         const SHOWN: usize = 5;
@@ -2066,7 +2070,7 @@ mod tests {
         // 1 uncalled SNV + 1 contiguous 5-bp deletion event = 2 diffs
         assert_eq!(s.uncalled.len(), 2);
         assert_eq!(s.depth_threshold_warning, Some((10, 20)));
-        let rendered = render_summary(&s);
+        let rendered = render_summary(&s, &crate::report::Style::plain());
         assert!(rendered.contains("consensus --min-depth (10) is below VCF ##minorcall_min_depth (20)"));
         assert!(rendered.contains("2 sites where at least 80% of reads differ from the reference"));
         assert!(rendered.contains("      6: 100.0% of 12 reads have T, reference C\n"));

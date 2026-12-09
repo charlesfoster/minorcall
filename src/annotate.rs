@@ -1668,7 +1668,7 @@ pub fn write_csq_gff(reference_path: &Path, gff: &Path, output: &Path) -> Result
     Ok(transcripts.len())
 }
 
-pub fn render_summary(s: &AnnotateSummary) -> String {
+pub fn render_summary(s: &AnnotateSummary, style: &crate::report::Style) -> String {
     let mut out = format!(
         "  Transcripts: {}; records {}; annotated {} ({} entries)\n",
         s.transcripts, s.records, s.annotated_records, s.entries
@@ -1701,18 +1701,20 @@ pub fn render_summary(s: &AnnotateSummary) -> String {
     }
     if s.shared_codon_alleles > 0 {
         out.push_str(&format!(
-            "  i {} entries share a residue with another PASS allele; each is annotated alone, so the\n    combined effect depends on phase: use --bam for the residues molecules show, or --haplotypes.\n",
+            "  {} {} entries share a residue with another PASS allele; their combined effect depends on phase (--bam or --haplotypes)\n",
+            style.info(),
             s.shared_codon_alleles
         ));
     }
     if s.skipped_alleles > 0 {
         out.push_str(&format!(
-            "  ! {} alleles inside a CDS were not annotated (multi-base substitutions, indels that cross a segment join, or REF not matching the reference).\n",
+            "  {} {} alleles inside a CDS were not annotated (multi-base substitutions, indels that cross a segment join, or REF not matching the reference)\n",
+            style.warn(),
             s.skipped_alleles
         ));
     }
     for w in &s.warnings {
-        out.push_str(&format!("  ! {w}\n"));
+        out.push_str(&format!("  {} {w}\n", style.warn()));
     }
     out
 }
