@@ -28,8 +28,6 @@ Cargo (needs Rust 1.87 or newer, a C compiler and cmake; htslib is built from so
 
 Docker: `docker build -t minorcall .` then `docker run --rm -v "$PWD":/data minorcall call -r ref.fa -b sorted.bam -o calls.vcf.gz`.
 
-A bioconda recipe is in `packaging/bioconda/` for when a release is tagged.
-
 ## Options (`minorcall call`)
 
 | Group | Options |

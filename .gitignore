@@ -23,3 +23,7 @@
 /CLAUDE_REVIEW.md
 /LEDGER.md
 /FIX.md
+
+# Draft bioconda recipe; the recipe itself goes to bioconda-recipes when a release is tagged.
+/packaging/
+.DS_Store
