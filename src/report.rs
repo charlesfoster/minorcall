@@ -61,15 +61,15 @@ impl Style {
         }
     }
 
-    fn ok(&self) -> String {
+    pub fn ok(&self) -> String {
         self.paint("32", self.glyph("✔", "ok"))
     }
 
-    fn warn(&self) -> String {
+    pub fn warn(&self) -> String {
         self.paint("33", self.glyph("⚠", "!"))
     }
 
-    fn info(&self) -> String {
+    pub fn info(&self) -> String {
         self.paint("36", self.glyph("ℹ", "i"))
     }
 

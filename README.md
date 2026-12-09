@@ -104,7 +104,7 @@ A typical workflow runs the commands in order:
 
 1. **`minorcall call`** on one sample (or on each technical replicate, followed by **`minorcall replicates`**).
 2. **`minorcall consensus`** for a population consensus FASTA (applying variants at `--min-af`, masking `< --min-depth` from `--bam` or `--mask` BED, optional `--iupac-min-af`, `--trim-ns`, and UCSC `--chain` liftover).
-3. **`minorcall reconstruct`** for viral quasispecies reconstruction across windows, consensus FASTA sequences (`--fasta`), and per-read assignments (`--read-assignments`) — or **`minorcall haplotype`** when you want direct, model-free physical counts of alleles spanned end-to-end by single molecules.
+3. **`minorcall reconstruct`** for viral quasispecies reconstruction across windows: haplotype tables and FASTA sequences, with mosaics marked and with them split, and per-read assignments (`--read-assignments`) — or **`minorcall haplotype`** when you want direct, model-free physical counts of alleles spanned end-to-end by single molecules.
 4. **`minorcall annotate`** to add amino-acid consequences per allele, with `--bam` for observed codons, or with `--haplotypes` and `--haplotype-effects` using the haplotype table from `reconstruct` or `haplotype`.
 
 `replicates` keeps alleles that PASS in several **technical replicates** of one sample (the same sample prepared or sequenced more than once). Do not use it on biological replicates, whose real variants differ. Call with `--keep-filtered` so filtered candidates count as evidence; `--min-replicates N` relaxes "all".
@@ -117,11 +117,12 @@ minorcall replicates rep1.vcf rep2.vcf -o concordant.vcf
 
 ```sh
 minorcall reconstruct --reference ref.fa --bam sample.bam --vcf calls.vcf \
-  -o haplotypes.tsv --fasta haplotypes.fa --read-assignments read_haplotypes.tsv \
-  -t 4
+  -o haplotypes.tsv --read-assignments read_haplotypes.tsv -t 4
 ```
 
-`-t` / `--threads` speeds up `reconstruct` across contigs, candidate scoring, bootstrap intervals, and BGZF BAM decompression with deterministic output order (matching `-t 1`). `--fasta` defaults to read-backed consensus on long reads and called-site sequences on short reads. Select either explicitly with `--fasta-mode consensus|sites`. Consensus uses the reads assigned in each phase block and marks weakly supported bases `N`; the assignment table has a row for every phase block a read informs, with `primary` = `1` on one row per read (the assigned row with the most informative sites).
+This writes `haplotypes.tsv` and `haplotypes.fasta`, with mosaics of more frequent haplotypes (PCR chimeras or recombinants) marked in the `mosaic` column, and `haplotypes.split.tsv` and `haplotypes.split.fasta`, with each mosaic's molecules returned to the haplotypes it copies. `--chimeras flag` or `--chimeras split` writes only one of the two; `--no-fasta` leaves out the FASTA.
+
+`-t` / `--threads` speeds up `reconstruct` across contigs, candidate scoring, bootstrap intervals, and BGZF BAM decompression with deterministic output order (matching `-t 1`). The FASTA is a read-backed consensus on long reads and called-site sequences on short reads by default. Select either explicitly with `--fasta-mode consensus|sites`. Consensus uses the reads assigned in each phase block and marks weakly supported bases `N`; the assignment table has a row for every phase block a read informs, with `primary` = `1` on one row per read (the assigned row with the most informative sites).
 
 Long-read consensus also uses sample-trained run-length kernels to resolve uncertain short homopolymers, with strong likelihood and context guards. This adds one training pass over the BAM when exporting consensus FASTA. It improves sequence accuracy after assignment; it does not discover additional haplotypes. See [output fields](docs/output-fields.md#minorcall-reconstruct) for the correction rules.
 

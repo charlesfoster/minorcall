@@ -202,24 +202,27 @@ struct HaplotypeArgs {
 #[derive(Args)]
 struct ReconstructArgs {
     /// Reference FASTA.
-    #[arg(short, long, required = true, help_heading = "Input and output")]
+    #[arg(short, long, help_heading = "Input and output")]
     reference: PathBuf,
     /// Coordinate-sorted, indexed BAM.
-    #[arg(short, long, required = true, help_heading = "Input and output")]
+    #[arg(short, long, help_heading = "Input and output")]
     bam: PathBuf,
     /// VCF, VCF.GZ or BCF that `minorcall call` made from --bam (PASS alleles are used).
-    #[arg(long, required = true, help_heading = "Input and output")]
+    #[arg(long, help_heading = "Input and output")]
     vcf: PathBuf,
-    /// Output TSV table.
+    /// Haplotype table (TSV); the FASTA and the split versions are named from it.
     #[arg(short, long, required = true, help_heading = "Input and output")]
     output: PathBuf,
     /// Sequencing platform.
     #[arg(long, value_enum, default_value = "auto", help_heading = "Input and output")]
     platform: PlatformArg,
-    /// Write haplotype sequences (FASTA) to this path.
+    /// Which haplotypes to write: as reconstructed, with the mosaics split, or both.
+    #[arg(long, value_enum, default_value = "both", help_heading = "Input and output")]
+    chimeras: ChimerasArg,
+    /// Do not write haplotype sequences (FASTA).
     #[arg(long, help_heading = "Additional outputs")]
-    fasta: Option<PathBuf>,
-    /// How --fasta builds sequences [default: sites short reads; consensus long reads].
+    no_fasta: bool,
+    /// How the FASTA is built [default: sites short reads; consensus long reads].
     #[arg(long, value_enum, help_heading = "Additional outputs")]
     fasta_mode: Option<FastaModeArg>,
     /// Write per-read haplotype assignments (TSV) to this path.
@@ -255,12 +258,9 @@ struct ReconstructArgs {
     /// Most haplotypes reported in each phase block [default: no limit].
     #[arg(long, help_heading = "Haplotypes")]
     max_haplotypes_per_block: Option<usize>,
-    /// Also report rare haplotypes (below 5%) seen in one window only.
+    /// Also report rare haplotypes (below 5%) found in only one --max-span window.
     #[arg(long, help_heading = "Haplotypes")]
     keep_local: bool,
-    /// What to do with mosaics of more frequent haplotypes (PCR chimeras or recombinants).
-    #[arg(long, value_enum, default_value = "flag", help_heading = "Haplotypes")]
-    chimeras: ChimerasArg,
     /// Worker threads (deterministic output order).
     #[arg(short, long, default_value_t = 1, help_heading = "Performance and output")]
     threads: usize,
@@ -271,9 +271,11 @@ struct ReconstructArgs {
 
 #[derive(Copy, Clone, ValueEnum)]
 enum ChimerasArg {
-    /// Report mosaics, marked in the recombinant column
+    /// Both; the split ones go to <OUTPUT stem>.split.tsv and .split.fasta
+    Both,
+    /// As reconstructed, mosaics marked in the mosaic column
     Flag,
-    /// Return each mosaic's molecules to the haplotypes it copies
+    /// With each mosaic's molecules returned to the haplotypes it copies
     Split,
 }
 
@@ -575,6 +577,11 @@ fn detect(platform: &PlatformArg, bam: &std::path::Path) -> Result<ReadDetection
     minorcall::preflight::detect_platform(bam, to_platform(*platform), to_chemistry(*platform))
 }
 
+/// Icons and colour for the summaries of the commands that work on `call` output.
+fn summary_style() -> Style {
+    Style::detect(std::io::stderr().is_terminal(), false)
+}
+
 /// The kind of reads of `bam`; the platform line goes to stderr unless `quiet`.
 fn long_reads(platform: &PlatformArg, bam: &std::path::Path, quiet: bool) -> Result<ReadDetection> {
     let detection = detect(platform, bam)?;
@@ -593,18 +600,38 @@ fn long_reads(platform: &PlatformArg, bam: &std::path::Path, quiet: bool) -> Res
 }
 
 fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
-    let detection = long_reads(&args.platform, &args.bam, args.quiet)?;
+    let (reference, bam, vcf) = (args.reference, args.bam, args.vcf);
+    // Named from --output: haplotypes.tsv -> haplotypes.fasta, haplotypes.split.tsv and
+    // haplotypes.split.fasta.
+    let named = |suffix: &str| {
+        let mut name = args.output.with_extension("").into_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let extension = args
+        .output
+        .extension()
+        .map_or("tsv".to_owned(), |e| e.to_string_lossy().into_owned());
+    let fasta = (!args.no_fasta).then(|| named(".fasta"));
+    let also_split = matches!(args.chimeras, ChimerasArg::Both).then(|| {
+        (named(&format!(".split.{extension}")), (!args.no_fasta).then(|| named(".split.fasta")))
+    });
+    let detection = long_reads(&args.platform, &bam, args.quiet)?;
     let long_reads = detection.reads == ReadKind::Long;
     let window = match (args.max_span, long_reads) {
         (None, true) => {
-            let w = minorcall::preflight::reconstruct_window(&args.bam)?;
+            let w = minorcall::preflight::reconstruct_window(&bam)?;
             if !args.quiet && w.spanning > 0 {
                 eprintln!(
-                    "  Window: {} bp, the span the {} longest of {} reads reach (--max-span to change)",
-                    w.span, w.spanning, w.reads
+                    "  Window: {} bp, the span of the {} longest reads",
+                    report::thousands(w.span as u64),
+                    report::thousands(w.spanning as u64)
                 );
             } else if !args.quiet {
-                eprintln!("  Window: {} bp, four times the median read length, 2000 to 5000 (--max-span to change)", w.span);
+                eprintln!(
+                    "  Window: {} bp, four times the median read length",
+                    report::thousands(w.span as u64)
+                );
             }
             Some(w.span)
         }
@@ -629,7 +656,7 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
         error_rate: args.error_rate,
         keep_local: args.keep_local,
         read_assignments: args.read_assignments,
-        fasta: args.fasta,
+        fasta,
         fasta_mode: match args.fasta_mode.unwrap_or(if long_reads {
             FastaModeArg::Consensus
         } else {
@@ -639,15 +666,16 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
             FastaModeArg::Consensus => minorcall::reconstruct::FastaMode::Consensus,
         },
         chimeras: match args.chimeras {
-            ChimerasArg::Flag => minorcall::reconstruct::ChimeraMode::Flag,
+            ChimerasArg::Both | ChimerasArg::Flag => minorcall::reconstruct::ChimeraMode::Flag,
             ChimerasArg::Split => minorcall::reconstruct::ChimeraMode::Split,
         },
+        also_split,
         threads: args.threads,
     };
     let summary =
-        minorcall::reconstruct::run(&args.reference, &args.bam, &args.vcf, &args.output, &cfg)?;
+        minorcall::reconstruct::run(&reference, &bam, &vcf, &args.output, &cfg)?;
     if !args.quiet {
-        eprint!("{}", minorcall::reconstruct::render_summary(&summary));
+        eprint!("{}", minorcall::reconstruct::render_summary(&summary, &summary_style()));
     }
     Ok(())
 }

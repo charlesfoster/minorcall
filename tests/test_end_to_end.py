@@ -223,7 +223,7 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(by_pos.get(ctrl_art_pos + 1), "IN_CONTROL", by_pos)
 
     def test_reconstruct_and_annotate_smoke(self):
-        """End-to-end call -> reconstruct (--fasta, --read-assignments) -> annotate --phase (both modes)."""
+        """End-to-end call -> reconstruct (default outputs, --read-assignments) -> annotate --phase (both modes)."""
         with tempfile.TemporaryDirectory() as name:
             d = pathlib.Path(name)
             # 300 bp CDS at positions 1..300 (ATG + codons + TAA): codon 11 is bases 30..33 ("GGT" = G).
@@ -243,16 +243,17 @@ class EndToEnd(unittest.TestCase):
             gff.write_text(f"##gff-version 3\nvirus\ttest\tCDS\t1\t{len(ref)}\t.\t+\t0\tID=cds1;gene=G1;protein_id=P1\n")
             vcf = d / "calls.vcf"
             subprocess.run([str(self.binary), "call", "-r", str(fasta), "-b", str(bam), "-o", str(vcf), "-q"], check=True)
-            rec_tsv, rec_fa, rec_reads = d / "rec.tsv", d / "rec.fa", d / "reads.tsv"
+            rec_tsv, rec_fa, rec_reads = d / "rec.tsv", d / "rec.fasta", d / "reads.tsv"
             subprocess.run([
                 str(self.binary), "reconstruct", "-r", str(fasta), "-b", str(bam), "--vcf", str(vcf),
-                "-o", str(rec_tsv), "--fasta", str(rec_fa), "--read-assignments", str(rec_reads), "-q",
+                "-o", str(rec_tsv), "--read-assignments", str(rec_reads), "-q",
             ], check=True)
+            self.assertTrue((d / "rec.split.tsv").exists() and (d / "rec.split.fasta").exists())
             rec_rows = [l.split("\t") for l in rec_tsv.read_text().splitlines()[1:]]
             self.assertEqual(len(rec_rows), 2, rec_rows)
             self.assertGreater(sum(1 for l in rec_fa.read_text().splitlines() if l.startswith(">")), 0)
             assign_lines = rec_reads.read_text().splitlines()
-            self.assertIn("\tprimary\trecombinant\n", assign_lines[0] + "\n")
+            self.assertIn("\tprimary\tmosaic\n", assign_lines[0] + "\n")
             self.assertEqual(len(assign_lines), 61)
             for mode in ("haplotype", "reconstruct"):
                 eff, ann = d / f"eff_{mode}.tsv", d / f"ann_{mode}.vcf"

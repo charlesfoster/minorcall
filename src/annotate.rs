@@ -1475,6 +1475,7 @@ pub fn annotate(
                     fasta: None,
                     fasta_mode: Default::default(),
                     chimeras: Default::default(),
+                    also_split: None,
                     threads: 1,
                 };
                 crate::reconstruct::run(reference_path, bam_path, vcf, &table.0, &rec)?;
