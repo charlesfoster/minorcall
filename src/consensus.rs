@@ -104,8 +104,28 @@ pub struct ConsensusSummary {
     pub trimmed_bases: usize,
     pub conflicts_resolved: usize,
     pub unsupported_records: usize,
-    pub uncalled_major_diffs: usize,
+    /// Covered positions where at least 80% of reads differ from the reference and no VCF call
+    /// was applied; a run of deleted positions is one.
+    pub uncalled: Vec<UncalledDiff>,
     pub depth_threshold_warning: Option<(usize, usize)>,
+}
+
+/// A site where at least 80% of reads differ from the reference and no VCF call was applied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UncalledDiff {
+    pub contig: String,
+    /// 1-based positions; `end` > `start` for a run of deleted bases.
+    pub start: usize,
+    pub end: usize,
+    /// Reference bases at `start..=end`.
+    pub reference: String,
+    /// The base the reads show, or `None` for a deletion.
+    pub base: Option<u8>,
+    /// Reads that show it at `start`, of `depth` (deletions included).
+    pub reads: u32,
+    pub depth: u32,
+    /// For a deletion inside a run of one base, the run: (bases, first, last), 1-based.
+    pub homopolymer: Option<(String, usize, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -164,7 +184,7 @@ struct ContigOutput {
     masked_bases: usize,
     trimmed_bases: usize,
     conflicts_resolved: usize,
-    uncalled_major_diffs: usize,
+    uncalled: Vec<UncalledDiff>,
 }
 
 struct DepthHist {
@@ -925,7 +945,7 @@ fn assemble_contig(
     let mut snvs_applied = 0usize;
     let mut iupac_bases = 0usize;
     let mut masked_bases = 0usize;
-    let mut uncalled_major_diffs = 0usize;
+    let mut uncalled: Vec<UncalledDiff> = Vec::new();
     let mut in_uncalled_del_run = false;
 
     let mut edit_idx = 0usize;
@@ -1019,22 +1039,45 @@ fn assemble_contig(
                     let del_major = del_cnt >= UNCALLED_DIFF_MIN_COUNT
                         && f64::from(del_cnt) / f64::from(dp) >= UNCALLED_DIFF_MIN_FRAC;
                     if del_major {
-                        if !in_uncalled_del_run {
-                            uncalled_major_diffs += 1;
-                            in_uncalled_del_run = true;
+                        let ref_base = char::from(ref_seq[p].to_ascii_uppercase());
+                        match uncalled.last_mut() {
+                            Some(last) if in_uncalled_del_run => {
+                                last.end = p + 1;
+                                last.reference.push(ref_base);
+                            }
+                            _ => uncalled.push(UncalledDiff {
+                                contig: contig.to_owned(),
+                                start: p + 1,
+                                end: p + 1,
+                                reference: ref_base.to_string(),
+                                base: None,
+                                reads: del_cnt,
+                                depth: dp,
+                                homopolymer: None,
+                            }),
                         }
+                        in_uncalled_del_run = true;
                     } else {
                         in_uncalled_del_run = false;
                         let ref_slot = base_slot(ref_b);
-                        let max_other = (0..4)
+                        let (max_other, slot) = (0..4)
                             .filter(|&s| Some(s) != ref_slot)
-                            .map(|s| bd.bases[p][s])
+                            .map(|s| (bd.bases[p][s], s))
                             .max()
-                            .unwrap_or(0);
+                            .unwrap_or((0, 0));
                         if max_other >= UNCALLED_DIFF_MIN_COUNT
                             && f64::from(max_other) / f64::from(dp) >= UNCALLED_DIFF_MIN_FRAC
                         {
-                            uncalled_major_diffs += 1;
+                            uncalled.push(UncalledDiff {
+                                contig: contig.to_owned(),
+                                start: p + 1,
+                                end: p + 1,
+                                reference: char::from(ref_seq[p].to_ascii_uppercase()).to_string(),
+                                base: Some(b"ACGT"[slot]),
+                                reads: max_other,
+                                depth: dp,
+                                homopolymer: None,
+                            });
                         }
                     }
                 } else {
@@ -1064,6 +1107,25 @@ fn assemble_contig(
         (0, seq.len())
     };
     let final_seq = seq[trim_start..trim_end].to_vec();
+    // A deletion of bases that are all one base: the run of that base around it in the reference.
+    for diff in uncalled.iter_mut().filter(|d| d.base.is_none()) {
+        let b = diff.reference.as_bytes()[0];
+        if diff.reference.bytes().any(|c| c != b) {
+            continue;
+        }
+        let same = |i: usize| ref_seq[i].to_ascii_uppercase() == b;
+        let (mut first, mut last) = (diff.start - 1, diff.end - 1);
+        while first > 0 && same(first - 1) {
+            first -= 1;
+        }
+        while last + 1 < ref_len && same(last + 1) {
+            last += 1;
+        }
+        if last - first > diff.end - diff.start {
+            let run = char::from(b).to_string().repeat(last - first + 1);
+            diff.homopolymer = Some((run, first + 1, last + 1));
+        }
+    }
 
     let chain = if cfg.chain.is_some() {
         let mut clipped: Vec<(usize, usize, usize)> = Vec::new();
@@ -1098,7 +1160,7 @@ fn assemble_contig(
         masked_bases,
         trimmed_bases,
         conflicts_resolved,
-        uncalled_major_diffs,
+        uncalled,
     }
 }
 
@@ -1329,7 +1391,7 @@ pub fn run(
         summary.masked_bases += c.masked_bases;
         summary.trimmed_bases += c.trimmed_bases;
         summary.conflicts_resolved += c.conflicts_resolved;
-        summary.uncalled_major_diffs += c.uncalled_major_diffs;
+        summary.uncalled.extend(c.uncalled.iter().cloned());
         write_fasta(&mut *fasta_out, &c.q_name, &c.seq)?;
         if let (Some(w), Some(ch)) = (chain_out.as_deref_mut(), c.chain.as_ref()) {
             write_chain_record(w, ch, chain_id)?;
@@ -1341,6 +1403,23 @@ pub fn run(
         w.flush()?;
     }
     Ok(summary)
+}
+
+/// `7: 99.7% of 103,199 reads delete A (AAAA at 7-10)`, `1,234: 92.0% of 50,000 reads have T, reference C`.
+fn describe_uncalled(d: &UncalledDiff, with_contig: bool) -> String {
+    let n = |v: usize| crate::report::thousands(v as u64);
+    let at = if d.end > d.start { format!("{}-{}", n(d.start), n(d.end)) } else { n(d.start) };
+    let at = if with_contig { format!("{}:{at}", d.contig) } else { at };
+    let share = format!("{:.1}% of {} reads", 100.0 * f64::from(d.reads) / f64::from(d.depth.max(1)), n(d.depth as usize));
+    match d.base {
+        Some(b) => format!("{at}: {share} have {}, reference {}", char::from(b), d.reference),
+        None => {
+            let run = d.homopolymer.as_ref().map_or(String::new(), |(bases, first, last)| {
+                format!(" ({bases} at {}-{})", n(*first), n(*last))
+            });
+            format!("{at}: {share} delete {}{run}", d.reference)
+        }
+    }
 }
 
 pub fn render_summary(s: &ConsensusSummary) -> String {
@@ -1396,11 +1475,19 @@ pub fn render_summary(s: &ConsensusSummary) -> String {
             "  warning: consensus --min-depth ({cons_d}) is below VCF ##minorcall_min_depth ({vcf_d}); sites between {cons_d}x and {vcf_d}x stay reference\n"
         ));
     }
-    if s.uncalled_major_diffs > 0 {
+    if !s.uncalled.is_empty() {
+        let n = s.uncalled.len();
         out.push_str(&format!(
-            "  warning: {} covered positions/deletions show >=80% non-reference reads with no applied VCF call (e.g. filtered variants or >max-indel-len events)\n",
-            s.uncalled_major_diffs
+            "  warning: {} where at least 80% of reads differ from the reference and no VCF call was applied:\n",
+            if n == 1 { "1 site".to_owned() } else { format!("{} sites", crate::report::thousands(n as u64)) }
         ));
+        const SHOWN: usize = 5;
+        for d in s.uncalled.iter().take(SHOWN) {
+            out.push_str(&format!("      {}\n", describe_uncalled(d, s.contigs > 1)));
+        }
+        if n > SHOWN {
+            out.push_str(&format!("      and {} more\n", crate::report::thousands((n - SHOWN) as u64)));
+        }
     }
     out
 }
@@ -1940,7 +2027,7 @@ mod tests {
 
         let bam_path = dir.join("reads.bam");
         let mut alt_seq = ref_seq[..15].to_vec();
-        alt_seq[5] = b'T'; // uncalled SNV (ref was G)
+        alt_seq[5] = b'T'; // uncalled SNV (ref was C)
         alt_seq.extend_from_slice(&ref_seq[20..40]); // 5-bp uncalled deletion at 15..20
         let cigar = CigarString(vec![Cigar::Match(15), Cigar::Del(5), Cigar::Match(20)]);
         let read_names: Vec<String> = (0..12).map(|i| format!("r_{i}")).collect();
@@ -1977,11 +2064,13 @@ mod tests {
             std::str::from_utf8(&ref_seq).unwrap()
         );
         // 1 uncalled SNV + 1 contiguous 5-bp deletion event = 2 diffs
-        assert_eq!(s.uncalled_major_diffs, 2);
+        assert_eq!(s.uncalled.len(), 2);
         assert_eq!(s.depth_threshold_warning, Some((10, 20)));
         let rendered = render_summary(&s);
         assert!(rendered.contains("consensus --min-depth (10) is below VCF ##minorcall_min_depth (20)"));
-        assert!(rendered.contains("2 covered positions/deletions show >=80%"));
+        assert!(rendered.contains("2 sites where at least 80% of reads differ from the reference"));
+        assert!(rendered.contains("      6: 100.0% of 12 reads have T, reference C\n"));
+        assert!(rendered.contains("      16-20: 100.0% of 12 reads delete CGTAC\n"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
