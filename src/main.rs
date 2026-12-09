@@ -15,12 +15,11 @@ use std::time::{Duration, Instant};
 /// `--platform`: the kind of reads, which picks the error models.
 #[derive(Clone, Copy, ValueEnum)]
 enum PlatformArg {
-    /// Detect from the BAM: read groups, aligner preset, read pairing, read length and indel
-    /// rate. The report says what was chosen and why
+    /// Detect from the BAM
     Auto,
     /// Illumina and other short, accurate reads
     Illumina,
-    /// Oxford Nanopore; chemistry from the basecall model in the read groups, else R9 settings
+    /// Oxford Nanopore; chemistry from the read groups' basecall model, else R9
     Ont,
     /// Oxford Nanopore R9.4.1 or earlier
     #[value(name = "ont-r9")]
@@ -78,41 +77,14 @@ enum Command {
     /// Call low-frequency SNVs and indels from one indexed BAM.
     Call(Box<CallArgs>),
     /// Keep alleles that PASS across technical replicates of one sample.
-    ///
-    /// For technical replicates only (the same sample prepared or sequenced more than once).
-    /// Biological replicates differ in their real variants, so requiring concordance would
-    /// delete true differences.
     Replicates(ReplicatesArgs),
     /// Phase PASS alleles into local phase blocks covered end-to-end by molecules.
-    ///
-    /// Joins alleles into a phase block while enough molecules cover all of them and counts the
-    /// haplotypes those molecules show. Phase blocks are not joined to each other.
     Haplotype(HaplotypeArgs),
     /// Reconstruct extended local haplotypes and frequencies from PASS alleles.
-    ///
-    /// Fits a mixture of haplotypes to what molecules show, including molecules that cover only part
-    /// of a phase block (a stretch of the genome over which reads link the alleles); reports each
-    /// haplotype of each phase block with a bootstrap frequency interval.
-    /// Windows of --max-span overlap by half and are joined into longer haplotypes where the major
-    /// ones can be told apart; a join stops where two major haplotypes agree over a stretch longer
-    /// than a fragment, and the next phase block starts. A rare haplotype too unlike any of the
-    /// chain's (a minor strain first found part-way along) is followed across windows as a phase
-    /// block of its own. Other columns as in
-    /// `haplotype`.
     Reconstruct(ReconstructArgs),
     /// Add amino-acid consequences (INFO/MCSQ) from a GFF3 annotation.
-    ///
-    /// By default each allele is annotated alone against the reference (unlike `bcftools csq`,
-    /// which merges records it takes to be on one haplotype). Where several PASS alleles change
-    /// the same residue the entry names the partners. The joint effect comes from the reads:
-    /// `--bam` adds the residues molecules actually show at each codon, and `--haplotypes`
-    /// applies the alleles of each `minorcall haplotype` or `minorcall reconstruct` result together.
     Annotate(AnnotateArgs),
     /// Build a consensus FASTA from called variants.
-    ///
-    /// Applies the variants at or above --min-af (on SNVs inside a spanning deletion, AFALL), and
-    /// optionally writes IUPAC codes where two alleles reach --iupac-min-af, masks sites below
-    /// --min-depth in --bam and any --mask intervals, and writes a UCSC --chain liftover file.
     Consensus(ConsensusArgs),
 }
 
@@ -121,242 +93,179 @@ struct AnnotateArgs {
     /// Input VCF, VCF.GZ or BCF to annotate.
     vcf: PathBuf,
     /// Reference FASTA.
-    #[arg(short, long, required = true)]
+    #[arg(short, long, required = true, help_heading = "Input and output")]
     reference: PathBuf,
     /// GFF3 annotation with CDS features (NCBI or Ensembl style).
-    ///
-    /// Mature-peptide features name nsp-level changes.
-    #[arg(short, long, required = true)]
+    #[arg(short, long, required = true, help_heading = "Input and output")]
     gff: PathBuf,
     /// Output VCF/VCF.GZ/BCF path; '-' writes VCF to stdout.
-    #[arg(short, long, default_value = "-")]
+    #[arg(short, long, default_value = "-", help_heading = "Input and output")]
     output: PathBuf,
-    /// Write a `bcftools csq`-compatible GFF3 for comparison.
-    ///
-    /// A gene/mRNA/CDS GFF3 that `bcftools csq` accepts, for an independent check.
-    #[arg(long)]
+    /// Also write the GFF3 in the form `bcftools csq` reads, for an independent check.
+    #[arg(long, help_heading = "Input and output")]
     write_csq_gff: Option<PathBuf>,
-    /// Coordinate-sorted, indexed BAM for molecule-level codon counts (obs_n, obs_residues).
-    ///
-    /// Adds, for each substitution, the residues the molecules actually show at its codon (columns
-    /// obs_n and obs_residues), which gives the joint effect of alleles carried together. Use the
-    /// BAM the VCF was called from.
-    #[arg(short, long)]
+    /// Suppress terminal summary output.
+    #[arg(short, long, help_heading = "Input and output")]
+    quiet: bool,
+    /// BAM the VCF was called from; adds the residues molecules show at each codon.
+    #[arg(short, long, help_heading = "Observed codons")]
     bam: Option<PathBuf>,
-    /// Output TSV of observed codons and residues at touched CDS codons (requires --bam).
-    ///
-    /// Lists every observed codon and residue at the codons the PASS substitutions touch.
-    #[arg(long)]
+    /// Output TSV of the codons molecules show where PASS substitutions fall (requires --bam).
+    #[arg(long, help_heading = "Observed codons")]
     codon_table: Option<PathBuf>,
     /// Haplotype TSV from `minorcall haplotype` or `minorcall reconstruct`.
-    ///
-    /// Writes the combined protein effect of each haplotype to --haplotype-effects, next to what
-    /// its alleles do alone (compensating frameshifts and alleles in one codon show up here).
-    #[arg(long)]
+    #[arg(long, help_heading = "Haplotype effects")]
     haplotypes: Option<PathBuf>,
-    /// Output TSV of combined per-haplotype protein effects.
-    #[arg(long)]
+    /// Output TSV of each haplotype's combined protein effects.
+    #[arg(long, help_heading = "Haplotype effects")]
     haplotype_effects: Option<PathBuf>,
-    /// Phase reads inline (requires --bam and --haplotype-effects).
-    ///
-    /// Runs `minorcall haplotype` (or `minorcall reconstruct` with `--phase-mode reconstruct`) with
-    /// platform-appropriate defaults followed by `--haplotypes`. Use the separate command to change
-    /// all of its settings or to keep the haplotype table.
-    #[arg(long, requires_all = ["bam", "haplotype_effects"], conflicts_with = "haplotypes")]
+    /// Phase the reads of --bam here instead of reading --haplotypes (requires --haplotype-effects).
+    #[arg(
+        long,
+        requires_all = ["bam", "haplotype_effects"],
+        conflicts_with = "haplotypes",
+        help_heading = "Haplotype effects"
+    )]
     phase: bool,
-    /// Phasing method used with `--phase`.
-    #[arg(long, value_enum, default_value = "haplotype")]
+    /// Phasing command run by --phase.
+    #[arg(long, value_enum, default_value = "haplotype", help_heading = "Haplotype effects")]
     phase_mode: PhaseModeArg,
-    /// Sequencing platform of --bam. Long reads change the phasing window and
-    /// skip bases beside a split-read join or an indel of the same read.
-    #[arg(long, value_enum, default_value = "auto")]
+    /// Sequencing platform of --bam.
+    #[arg(long, value_enum, default_value = "auto", help_heading = "Read filters (--bam)")]
     platform: PlatformArg,
-    /// BED of primer intervals to mask at read ends when reading `--bam`.
-    #[arg(long)]
+    /// BED of primer intervals to mask at read ends.
+    #[arg(long, help_heading = "Read filters (--bam)")]
     primers: Option<PathBuf>,
     /// Minimum mapping quality.
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 20, help_heading = "Read filters (--bam)")]
     min_mapq: u8,
     /// Minimum base quality.
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 20, help_heading = "Read filters (--bam)")]
     min_baseq: u8,
-    /// Include reads marked as duplicates when counting codons.
-    #[arg(long)]
+    /// Include reads marked as duplicates.
+    #[arg(long, help_heading = "Read filters (--bam)")]
     include_duplicates: bool,
     /// Radius (bp) for counting nearby PASS alleles in INFO/MCDENS.
     #[arg(long, default_value_t = 50, hide = true)]
     cluster_window: i64,
     /// Set INFO/MCCLUSTER when INFO/MCDENS reaches this count (0 = off).
-    ///
-    /// Off by default: density did not separate real variants from errors on the data tested, so
-    /// no threshold is recommended.
     #[arg(long, default_value_t = 0, hide = true)]
     cluster_min: usize,
-    /// Suppress terminal summary output.
-    #[arg(short, long)]
-    quiet: bool,
 }
 
 #[derive(Args)]
 struct HaplotypeArgs {
     /// Reference FASTA.
-    #[arg(short, long, required = true)]
+    #[arg(short, long, required = true, help_heading = "Input and output")]
     reference: PathBuf,
     /// Coordinate-sorted, indexed BAM.
-    #[arg(short, long, required = true)]
+    #[arg(short, long, required = true, help_heading = "Input and output")]
     bam: PathBuf,
-    /// Input VCF, VCF.GZ or BCF (PASS alleles are used).
-    ///
-    /// From `minorcall call`; the BAM must be the one it was called from.
-    #[arg(long, required = true)]
+    /// VCF, VCF.GZ or BCF that `minorcall call` made from --bam (PASS alleles are used).
+    #[arg(long, required = true, help_heading = "Input and output")]
     vcf: PathBuf,
     /// Output TSV table.
-    #[arg(short, long, required = true)]
+    #[arg(short, long, required = true, help_heading = "Input and output")]
     output: PathBuf,
+    /// Sequencing platform.
+    #[arg(long, value_enum, default_value = "auto", help_heading = "Input and output")]
+    platform: PlatformArg,
+    /// Suppress terminal summary output.
+    #[arg(short, long, help_heading = "Input and output")]
+    quiet: bool,
     /// Minimum mapping quality.
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 20, help_heading = "Read filters")]
     min_mapq: u8,
     /// Minimum base quality.
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 20, help_heading = "Read filters")]
     min_baseq: u8,
     /// Include reads marked as duplicates.
-    #[arg(long)]
+    #[arg(long, help_heading = "Read filters")]
     include_duplicates: bool,
-    /// Maximum phase block span in bp [default: 500 short reads; 4x median length (2000-5000) long reads].
-    ///
-    /// The widest stretch of reference one phase block may cover; at most what a fragment spans. For
-    /// long reads the default is four times the median aligned read length, clamped to 2000-5000.
-    #[arg(long)]
-    max_span: Option<i64>,
-    /// Sequencing platform. Long reads skip bases beside a split-read join and
-    /// substitutions within two bases of an indel of the same read, and widen the default
-    /// --max-span.
-    #[arg(long, value_enum, default_value = "auto")]
-    platform: PlatformArg,
     /// BED of primer intervals to mask at read ends.
-    ///
-    /// As for `call --primers`: the bases of a read that starts or ends in an interval are the
-    /// primer, not the template, and are not used.
-    #[arg(long)]
+    #[arg(long, help_heading = "Read filters")]
     primers: Option<PathBuf>,
+    /// Maximum phase block span in bp [default: 500 short reads; 4x median read length, 2000-5000, long reads].
+    #[arg(long, help_heading = "Phase blocks")]
+    max_span: Option<i64>,
     /// Minimum molecules informative at every allele of a phase block.
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = 10, help_heading = "Phase blocks")]
     min_molecules: usize,
     /// Minimum molecules supporting a reported haplotype.
-    #[arg(long, default_value_t = 5)]
+    #[arg(long, default_value_t = 5, help_heading = "Haplotypes")]
     min_haplotype_molecules: usize,
     /// Minimum fraction of informative molecules for a reported haplotype.
-    #[arg(long, default_value_t = 0.01)]
+    #[arg(long, default_value_t = 0.01, help_heading = "Haplotypes")]
     min_haplotype_fraction: f64,
-    /// Suppress terminal summary output.
-    #[arg(short, long)]
-    quiet: bool,
 }
 
 #[derive(Args)]
 struct ReconstructArgs {
     /// Reference FASTA.
-    #[arg(short, long, required = true)]
+    #[arg(short, long, required = true, help_heading = "Input and output")]
     reference: PathBuf,
     /// Coordinate-sorted, indexed BAM.
-    #[arg(short, long, required = true)]
+    #[arg(short, long, required = true, help_heading = "Input and output")]
     bam: PathBuf,
-    /// Input VCF, VCF.GZ or BCF (PASS alleles are used).
-    ///
-    /// From `minorcall call`; the BAM must be the one it was called from.
-    #[arg(long, required = true)]
+    /// VCF, VCF.GZ or BCF that `minorcall call` made from --bam (PASS alleles are used).
+    #[arg(long, required = true, help_heading = "Input and output")]
     vcf: PathBuf,
     /// Output TSV table.
-    #[arg(short, long, required = true)]
+    #[arg(short, long, required = true, help_heading = "Input and output")]
     output: PathBuf,
-    /// Minimum mapping quality.
-    #[arg(long, default_value_t = 20)]
-    min_mapq: u8,
-    /// Minimum base quality.
-    #[arg(long, default_value_t = 20)]
-    min_baseq: u8,
-    /// Include reads marked as duplicates.
-    #[arg(long)]
-    include_duplicates: bool,
-    /// Maximum window span in bp [default: 1000 short reads; long reads: see below].
-    ///
-    /// The widest stretch of reference one window may cover. For long reads the default is four
-    /// times the median aligned read length (2000 to 5000), widened to the span that the 500
-    /// longest reads reach (the longest twentieth of fewer than 10,000 reads), so whole amplicons
-    /// are phased over their whole length when enough reads cover them end to end.
-    #[arg(long)]
-    max_span: Option<i64>,
-    /// Sequencing platform. Long reads skip bases beside a split-read join and
-    /// substitutions within two bases of an indel of the same read, and change the defaults of
-    /// --max-span, --min-haplotype-fraction and --fasta-mode.
-    #[arg(long, value_enum, default_value = "auto")]
+    /// Sequencing platform.
+    #[arg(long, value_enum, default_value = "auto", help_heading = "Input and output")]
     platform: PlatformArg,
-    /// BED of primer intervals to mask at read ends.
-    ///
-    /// As for `call --primers`: the bases of a read that starts or ends in an interval are the
-    /// primer, not the template, and are not used.
-    #[arg(long)]
-    primers: Option<PathBuf>,
-    /// Minimum informative molecules per allele and per linked allele pair.
-    ///
-    /// Molecules that must inform an allele, and a pair of alleles, for them to be linked.
-    #[arg(long, default_value_t = 10)]
-    min_molecules: usize,
-    /// Minimum molecules supporting a reported haplotype.
-    #[arg(long, default_value_t = 5)]
-    min_haplotype_molecules: usize,
-    /// Minimum haplotype fraction [default: 0.01 short reads; 0.0025 long reads].
-    ///
-    /// Fraction of the molecules a haplotype needs to be reported.
-    #[arg(long)]
-    min_haplotype_fraction: Option<f64>,
-    /// At most this many haplotypes in each phase block [default: no limit; the data decide].
-    ///
-    /// A phase block is a stretch of the genome over which reads link the alleles; reads do not
-    /// tell which haplotype of one block continues as which in another, so there is no limit
-    /// across blocks. Where one block covers the genome, this is the limit for the sample.
-    #[arg(long)]
-    max_haplotypes_per_block: Option<usize>,
-    /// Per-allele error rate (0 < rate < 1); recurrent errors can resemble rare haplotypes.
-    ///
-    /// Chance that a molecule shows the wrong base at an allele it informs, from sequencing and
-    /// library error together. Reported frequencies are corrected for it. The default allows for
-    /// amplicon and RT-PCR error; an error that recurs on one background, or a haplotype rarer than
-    /// this rate, cannot be told from an error. For short reads each allele's own rate is also
-    /// learned from the molecules, and is never lower than this.
-    #[arg(long, default_value_t = 0.01)]
-    error_rate: f64,
-    /// Include unjoined single-window rare haplotypes below 5% (may include artefacts).
-    ///
-    /// Rare haplotypes seen in only one window and below 5% are the least reliable output, mostly
-    /// library errors and recombinants, so they are off by default.
-    #[arg(long)]
-    keep_local: bool,
-    /// Write per-read haplotype assignments (TSV) to this path.
-    #[arg(long)]
-    read_assignments: Option<PathBuf>,
-    /// Write reconstructed haplotype sequences (FASTA) to this path.
-    #[arg(long)]
+    /// Write haplotype sequences (FASTA) to this path.
+    #[arg(long, help_heading = "Additional outputs")]
     fasta: Option<PathBuf>,
     /// How --fasta builds sequences [default: sites short reads; consensus long reads].
-    ///
-    /// `sites` splices the called alleles into the reference over each phase block's site span.
-    /// `consensus` extends across the reads assigned to each haplotype and writes N where depth or
-    /// agreement is low, so it is the default for long reads, whose reads reach beyond the called
-    /// sites.
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, help_heading = "Additional outputs")]
     fasta_mode: Option<FastaModeArg>,
+    /// Write per-read haplotype assignments (TSV) to this path.
+    #[arg(long, help_heading = "Additional outputs")]
+    read_assignments: Option<PathBuf>,
+    /// Minimum mapping quality.
+    #[arg(long, default_value_t = 20, help_heading = "Read filters")]
+    min_mapq: u8,
+    /// Minimum base quality.
+    #[arg(long, default_value_t = 20, help_heading = "Read filters")]
+    min_baseq: u8,
+    /// Include reads marked as duplicates.
+    #[arg(long, help_heading = "Read filters")]
+    include_duplicates: bool,
+    /// BED of primer intervals to mask at read ends.
+    #[arg(long, help_heading = "Read filters")]
+    primers: Option<PathBuf>,
+    /// Maximum window span in bp [default: 1000 short reads; from the read lengths, long reads].
+    #[arg(long, help_heading = "Windows and linkage")]
+    max_span: Option<i64>,
+    /// Minimum informative molecules per allele and per linked allele pair.
+    #[arg(long, default_value_t = 10, help_heading = "Windows and linkage")]
+    min_molecules: usize,
+    /// Chance that a molecule shows the wrong allele at a site it informs (0 < rate < 1).
+    #[arg(long, default_value_t = 0.01, help_heading = "Haplotypes")]
+    error_rate: f64,
+    /// Minimum molecules supporting a reported haplotype.
+    #[arg(long, default_value_t = 5, help_heading = "Haplotypes")]
+    min_haplotype_molecules: usize,
+    /// Minimum fraction of molecules for a reported haplotype [default: 0.01 short reads; 0.0025 long reads].
+    #[arg(long, help_heading = "Haplotypes")]
+    min_haplotype_fraction: Option<f64>,
+    /// Most haplotypes reported in each phase block [default: no limit].
+    #[arg(long, help_heading = "Haplotypes")]
+    max_haplotypes_per_block: Option<usize>,
+    /// Also report rare haplotypes (below 5%) seen in one window only.
+    #[arg(long, help_heading = "Haplotypes")]
+    keep_local: bool,
     /// What to do with mosaics of more frequent haplotypes (PCR chimeras or recombinants).
-    ///
-    /// `flag` reports them, marked in the `recombinant` column; `split` returns their molecules to
-    /// the haplotypes they copy, each by the length of genome it gives them, and drops them.
-    #[arg(long, value_enum, default_value = "flag")]
+    #[arg(long, value_enum, default_value = "flag", help_heading = "Haplotypes")]
     chimeras: ChimerasArg,
     /// Worker threads (deterministic output order).
-    #[arg(short, long, default_value_t = 1)]
+    #[arg(short, long, default_value_t = 1, help_heading = "Performance and output")]
     threads: usize,
     /// Suppress terminal summary output.
-    #[arg(short, long)]
+    #[arg(short, long, help_heading = "Performance and output")]
     quiet: bool,
 }
 
@@ -391,9 +300,9 @@ enum MaskCharArg {
 
 #[derive(Copy, Clone, ValueEnum)]
 enum AmbiguousIndelArg {
-    /// Keep reference when an indel falls between --iupac-min-af and --min-af-indel
+    /// Keep the reference
     Skip,
-    /// Mask the affected bases with --mask-char when an indel falls between --iupac-min-af and --min-af-indel
+    /// Mask its bases with --mask-char
     Mask,
 }
 
@@ -453,8 +362,7 @@ struct ConsensusArgs {
     /// Include reads marked as duplicates when reading --bam.
     #[arg(long, help_heading = "Read filters (--bam)")]
     include_duplicates: bool,
-    /// Sequencing platform of --bam; sets the default --min-baseq and the
-    /// long-read masking beside split-read joins and indels.
+    /// Sequencing platform of --bam.
     #[arg(long, value_enum, default_value = "auto", help_heading = "Read filters (--bam)")]
     platform: PlatformArg,
     /// BED of primer intervals to mask at read ends when reading --bam.
@@ -476,9 +384,7 @@ struct ConsensusArgs {
 
 #[derive(Args)]
 struct ReplicatesArgs {
-    /// Two or more VCF, VCF.GZ or BCF files from `minorcall call` (one per technical replicate).
-    ///
-    /// Call with `--keep-filtered` to keep filtered candidates in the evidence (NSEEN).
+    /// Two or more VCF, VCF.GZ or BCF files from `minorcall call`, one per technical replicate.
     #[arg(required = true, num_args = 2..)]
     inputs: Vec<PathBuf>,
     /// Output VCF/VCF.GZ/BCF path; '-' writes VCF to stdout.
@@ -515,28 +421,16 @@ struct CallArgs {
     /// Audit JSON path [default: OUTPUT.audit.json].
     #[arg(long, help_heading = "Input and output")]
     audit: Option<PathBuf>,
-    /// Sample name in the VCF: letters, digits, `_`, `.`, `-` [default: the BAM's read-group SM, else the BAM file name, with other characters replaced by `_`].
+    /// Sample name in the VCF [default: the read-group SM, else the BAM file name].
     #[arg(short, long, help_heading = "Input and output")]
     sample: Option<String>,
     /// BED of target intervals to call.
-    ///
-    /// Other positions are not examined.
     #[arg(long, help_heading = "Targeting")]
     targets: Option<PathBuf>,
     /// BED of primer intervals to mask at read ends and exclude from indel calls.
-    ///
-    /// A read that starts or ends in a primer is the primer there, and those bases are not used;
-    /// reads running through from a neighbouring amplicon are. Indels are not called at primer
-    /// positions.
     #[arg(long, help_heading = "Targeting")]
     primers: Option<PathBuf>,
     /// Control BAM that cannot carry the sample's variants (repeatable).
-    ///
-    /// A reference stock, a negative or a pre-treatment sample, prepared like the sample and
-    /// aligned to the same reference. Alleles a control also carries at a comparable fraction are
-    /// filtered IN_CONTROL. Never use a related sample: the variants it shares would be removed. On
-    /// long reads a control also lets 1-2 base indels below 40% (30% on R10 outside homopolymers)
-    /// pass; see SMALL_INDEL_NEEDS_CONTROL in docs/output-fields.md.
     #[arg(long, value_name = "BAM", help_heading = "Control samples")]
     control: Vec<PathBuf>,
     /// Minimum mapping quality.
@@ -558,67 +452,36 @@ struct CallArgs {
     #[arg(long, help_heading = "Read and call filters")]
     include_duplicates: bool,
     /// Minimum allele fraction to PASS, e.g. 0.01 for 1% [default: off].
-    ///
-    /// Alleles below it are filtered LOW_AF; nothing else about the call changes. Below 0.5%,
-    /// single-sample calls include recurrent site-specific artefacts that look like real minor
-    /// variants for every caller: confirm them with replicates or a control.
     #[arg(long, help_heading = "Allele-fraction floor")]
     min_af: Option<f64>,
     /// Minimum allele fraction for an indel to PASS [default: --min-af].
     #[arg(long, help_heading = "Allele-fraction floor")]
     min_af_indel: Option<f64>,
-    /// Sequencing platform: picks short- or long-read models. The report says which, why, and the
-    /// measured indel rate.
-    #[arg(
-        long,
-        value_enum,
-        default_value = "auto",
-        help_heading = "Input and output"
-    )]
+    /// Sequencing platform, which picks the error models; give it when known.
+    #[arg(long, value_enum, default_value = "auto", help_heading = "Input and output")]
     platform: PlatformArg,
-    /// Call SNVs only (disable indel calling).
-    ///
-    /// By default short indels are called too.
+    /// Call SNVs only.
     #[arg(long, help_heading = "Indels")]
     no_indels: bool,
     /// Longest indel called (bp).
     #[arg(long, default_value_t = 50, help_heading = "Indels")]
     max_indel_len: usize,
-    /// Maximum local read depth before deterministic molecule subsampling; 0 uses every read
-    /// (slower on very deep data).
-    #[arg(
-        long,
-        default_value_t = 100_000,
-        help_heading = "Performance and output"
-    )]
+    /// Read depth above which molecules are subsampled (0 = no cap).
+    #[arg(long, default_value_t = 100_000, help_heading = "Performance and output")]
     max_depth: usize,
     /// Worker threads (deterministic output order).
-    #[arg(
-        short,
-        long,
-        default_value_t = 1,
-        help_heading = "Performance and output"
-    )]
+    #[arg(short, long, default_value_t = 1, help_heading = "Performance and output")]
     threads: usize,
-    /// Emit haploid GT (1 if AF >= F, else 0) for consensus tools.
-    ///
-    /// 1 where the alternate fraction is at least F (0.5 for a majority consensus), else 0, for
-    /// `bcftools consensus`. Not what minorcall is designed to report, which is allele fractions
-    /// in a mixed population.
+    /// Also write a haploid GT (1 if AF >= F, else 0) for `bcftools consensus`.
     #[arg(long, value_name = "F", help_heading = "Genotype (advanced)")]
     genotype_min_af: Option<f64>,
-    /// Also write filtered candidates, with their FILTER reasons.
-    ///
-    /// Needed for `minorcall replicates` to count filtered evidence (NSEEN).
+    /// Also write filtered candidates, with their FILTER reasons (for `minorcall replicates`).
     #[arg(long, help_heading = "Performance and output")]
     keep_filtered: bool,
     /// Suppress terminal output on success (errors still print).
     #[arg(short, long, help_heading = "Performance and output")]
     quiet: bool,
-    /// Print the full report, with explanations, to the terminal.
-    ///
-    /// By default the terminal shows the headlines; the full report is always written to
-    /// OUTPUT.log.
+    /// Print the full report to the terminal (it is always written to OUTPUT.log).
     #[arg(short, long, help_heading = "Performance and output")]
     verbose: bool,
     /// Disable coloured terminal output (also respects NO_COLOR).
@@ -635,20 +498,13 @@ struct CallArgs {
     /// Strand odds ratio above which the imbalance counts as large.
     #[arg(long, default_value_t = 3.0, hide_short_help = true, help_heading = ADVANCED)]
     sor_max: f64,
-    /// Reference positions per work chunk [default: 2000 short reads; median read length,
-    /// 2000-4000, long reads].
+    /// Reference positions per work chunk [default: 2000 short reads; median read length, 2000-4000, long reads].
     #[arg(long, hide_short_help = true, help_heading = ADVANCED)]
     chunk_size: Option<usize>,
-    /// Do not rescue indels that fail the error test, or SNVs below 1% that only the error test
-    /// stops, when their reads also carry nearby alleles. Short reads with --primers never use
-    /// these rescues.
+    /// Do not pass calls by linkage to nearby alleles (LINK, HLINK, LINKX).
     #[arg(long, hide_short_help = true, help_heading = ADVANCED)]
     disable_linkage_rescue: bool,
-    /// Local read depth the SNV error model learns from (never above --max-depth); 0 learns
-    /// from every read the calls use (slower on very deep data).
-    ///
-    /// 10,000 is the smallest of 5,000, 10,000 and 20,000 that gave the same calls as learning
-    /// from every read in validation; 5,000 lost true variants.
+    /// Read depth the SNV error model learns from (0 = every read the calls use).
     #[arg(long, default_value_t = 10_000, hide_short_help = true, help_heading = ADVANCED)]
     snv_train_depth: usize,
 }
