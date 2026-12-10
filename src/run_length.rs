@@ -885,6 +885,9 @@ mod consensus_kernel_tests {
         assert!(m
             .consensus_genotypes(0, &[read_run(20, 0, 1000, 0, 1000)], 5, 0.8)
             .is_empty()); // clear local evidence wins
+        // Agreement on a changed length is taken as shown, not re-read through the kernel.
+        let agreed = m.consensus_genotypes(0, &[read_run(20, 0, 100, 900, 1000)], 5, 0.8);
+        assert_eq!(agreed[0].length, 4);
         assert!(m
             .consensus_genotypes(0, &[read_run(20, 0, 3, 2, 5)], 5, 0.8)
             .is_empty()); // insufficient likelihood margin

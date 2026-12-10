@@ -3447,6 +3447,99 @@ struct ConsensusSeq {
 /// Builds a consensus sequence for one haplotype from its assigned-read pileup over the stretch
 /// its reads cover at `min_depth` (extended contiguously beyond its sites while they do), writing
 /// `N` anywhere inside it where depth is below `min_depth` or agreement is below `min_frac`.
+/// Reads of a haplotype that carry a VCF indel (its left-aligned event) and reads over it;
+/// `dels` holds the haplotype's raw deletions by left-aligned event.
+fn read_indel_support(
+    pileup: &HapPileup,
+    ref_seq: &[u8],
+    site: &Site,
+    dels: &HashMap<(i64, Vec<u8>), u32>,
+) -> (u32, u32) {
+    let p = site.event.0.max(0) as usize;
+    match site.kind {
+        haplotype::Kind::Ins => {
+            let depth = if p > 0 {
+                pileup.at(p - 1).depth.min(pileup.at(p).depth)
+            } else {
+                pileup.at(p).depth
+            };
+            (pileup.insertion_count(site.event.0, &site.event.1.to_ascii_uppercase()), depth)
+        }
+        haplotype::Kind::Del => {
+            let e = (p + site.event.1.len()).min(ref_seq.len());
+            let depth = (p..e).map(|q| pileup.at(q).depth).max().unwrap_or(0);
+            let key = (site.event.0, site.event.1.to_ascii_uppercase());
+            (dels.get(&key).copied().unwrap_or(0), depth)
+        }
+        haplotype::Kind::Snv => (0, 0),
+    }
+}
+
+/// A haplotype's raw deletions counted by left-aligned event.
+fn normalized_deletions(pileup: &HapPileup, ref_seq: &[u8]) -> HashMap<(i64, Vec<u8>), u32> {
+    let mut out = HashMap::new();
+    for (&(s, e), &n) in &pileup.raw_deletions {
+        if s < e && e <= ref_seq.len() {
+            let event = haplotype::normalize_event(ref_seq, s as i64, ref_seq[s..e].to_ascii_uppercase());
+            *out.entry(event).or_insert(0) += n;
+        }
+    }
+    out
+}
+
+/// The PASS small indels (left out of phasing) that this block's rows carry: on a row when at
+/// least half of its reads over the indel show it (and at least `min_depth`), and another row
+/// with `min_depth` reads over it shows it in at most that share less 0.4.
+fn carried_read_indels<'a>(
+    ref_seq: &[u8],
+    contig: &str,
+    read_indels: &'a [Site],
+    rows: &[HapPileup],
+    min_depth: usize,
+) -> Vec<Vec<&'a Site>> {
+    let mut carried = vec![Vec::new(); rows.len()];
+    if rows.len() < 2 {
+        return carried;
+    }
+    let covered = |p: usize| rows.iter().any(|r| r.at(p).depth as usize >= min_depth);
+    let cands: Vec<&Site> = read_indels
+        .iter()
+        .filter(|s| s.contig == contig && covered(s.event.0.max(0) as usize))
+        .collect();
+    if cands.is_empty() {
+        return carried;
+    }
+    let dels: Vec<HashMap<(i64, Vec<u8>), u32>> =
+        if cands.iter().any(|s| s.kind == haplotype::Kind::Del) {
+            rows.iter().map(|r| normalized_deletions(r, ref_seq)).collect()
+        } else {
+            vec![HashMap::new(); rows.len()]
+        };
+    for site in cands {
+        let support: Vec<(u32, u32)> = rows
+            .iter()
+            .zip(&dels)
+            .map(|(r, d)| read_indel_support(r, ref_seq, site, d))
+            .collect();
+        let share =
+            |(c, d): (u32, u32)| (d as usize >= min_depth).then(|| f64::from(c) / f64::from(d));
+        for (r, &(c, d)) in support.iter().enumerate() {
+            let Some(s_r) = share((c, d)) else { continue };
+            if (c as usize) < min_depth || s_r < 0.5 {
+                continue;
+            }
+            let contrast = support
+                .iter()
+                .enumerate()
+                .any(|(o, &sd)| o != r && share(sd).is_some_and(|s_o| s_o <= s_r - 0.4));
+            if contrast {
+                carried[r].push(site);
+            }
+        }
+    }
+    carried
+}
+
 fn build_consensus_sequence(
     ref_seq: &[u8],
     block_sites: &[Site],
@@ -3454,6 +3547,7 @@ fn build_consensus_sequence(
     pileup: &HapPileup,
     min_depth: usize,
     min_frac: f64,
+    read_indels: &[&Site],
 ) -> ConsensusSeq {
     let site_first = (block_sites[0].pos0.max(0) as usize).min(ref_seq.len());
     let site_last_end = block_sites
@@ -3529,7 +3623,12 @@ fn build_consensus_sequence(
         }
         let lo = fix.start.saturating_sub(2);
         let hi = (fix.end + 2).min(ref_seq.len());
-        if block_sites.iter().any(|s| {
+        // An allele the haplotype carries beside the run changes it; one it lacks does not.
+        if block_sites.iter().zip(bits).any(|(s, &b)| {
+            let s0 = s.pos0.max(0) as usize;
+            let e = s0 + s.reference.len().max(1);
+            b == 1 && s0 < hi && e > lo
+        }) || read_indels.iter().any(|s| {
             let s0 = s.pos0.max(0) as usize;
             let e = s0 + s.reference.len().max(1);
             s0 < hi && e > lo
@@ -3655,6 +3754,34 @@ fn build_consensus_sequence(
             }
         } else if ev_supported || all_del {
             conflicts += 1;
+        }
+    }
+    // Small indels left out of phasing that this haplotype's reads carry and another row's lack
+    // (`carried_read_indels`) are written like the model's own.
+    let mut read_ins: HashMap<usize, Vec<u8>> = HashMap::new();
+    for s in read_indels {
+        let p = s.event.0.max(0) as usize;
+        match s.kind {
+            haplotype::Kind::Del => {
+                let e = p + s.event.1.len();
+                if p >= ext_start
+                    && e <= ext_end
+                    && !active_called_dels.iter().any(|&(ds, de)| p < de && e > ds)
+                {
+                    active_called_dels.push((p, e));
+                    uncalled_diffs += 1;
+                    conflicts += (p..e).filter(|q| called_snv.contains_key(q)).count();
+                }
+            }
+            haplotype::Kind::Ins => {
+                if p > ext_start
+                    && p < ext_end
+                    && !called_ins.get(&p).is_some_and(|l| l.iter().any(|(_, a)| *a))
+                {
+                    read_ins.insert(p, s.event.1.to_ascii_uppercase());
+                }
+            }
+            haplotype::Kind::Snv => {}
         }
     }
 
@@ -3805,12 +3932,21 @@ fn build_consensus_sequence(
                 }
             }
         }
+        if let Some(bases) = read_ins.get(&pos) {
+            if !strictly_inside_any(&active_called_dels, pos)
+                && !strictly_inside_any(&selected_uncalled_dels, pos)
+            {
+                seq.extend_from_slice(bases);
+                uncalled_diffs += 1;
+            }
+        }
         // Alternative insertions at one position are mutually exclusive: keep an active model
         // allele (and its conflict above), rather than concatenating a competing uncalled allele.
         if sdepth >= min_depth
             && !called_ins
                 .get(&pos)
                 .is_some_and(|list| list.iter().any(|(_, active)| *active))
+            && !read_ins.contains_key(&pos)
             && !strictly_inside_any(&active_called_dels, pos)
             && !strictly_inside_any(&selected_uncalled_dels, pos)
         {
@@ -3830,6 +3966,44 @@ fn build_consensus_sequence(
             if let Some((bases, _)) = best_uncalled_ins {
                 seq.extend_from_slice(bases);
                 uncalled_diffs += 1;
+            } else {
+                // Noisy reads write one insertion differently: when insertions together reach
+                // `min_frac`, the modal length's column-wise majority is written.
+                let list = observed.map(Vec::as_slice).unwrap_or(&[]);
+                let total: u32 = list.iter().map(|(_, c)| c).sum();
+                if total as usize >= min_depth && f64::from(total) >= min_frac * sdepth as f64 {
+                    let mut by_len: std::collections::BTreeMap<usize, u32> =
+                        std::collections::BTreeMap::new();
+                    for (b, c) in list {
+                        *by_len.entry(b.len()).or_insert(0) += c;
+                    }
+                    let (len, n_len) = by_len
+                        .iter()
+                        .max_by_key(|&(&l, &n)| (n, std::cmp::Reverse(l)))
+                        .map(|(&l, &n)| (l, n))
+                        .expect("non-empty");
+                    if n_len as usize >= min_depth {
+                        let mut cons = Vec::with_capacity(len);
+                        for i in 0..len {
+                            let mut col: HashMap<u8, u32> = HashMap::new();
+                            for (b, c) in list.iter().filter(|(b, _)| b.len() == len) {
+                                *col.entry(b[i].to_ascii_uppercase()).or_insert(0) += c;
+                            }
+                            let (&base, &n) = col
+                                .iter()
+                                .max_by_key(|&(&b, &n)| (n, std::cmp::Reverse(b)))
+                                .expect("column");
+                            if 2 * n < n_len {
+                                break;
+                            }
+                            cons.push(base);
+                        }
+                        if cons.len() == len {
+                            seq.extend_from_slice(&cons);
+                            uncalled_diffs += 1;
+                        }
+                    }
+                }
             }
         }
 
@@ -4048,6 +4222,7 @@ fn assign_reads_and_consensus(
     reference: &HashMap<String, Vec<u8>>,
     primers: &crate::reference::Intervals,
     sites: &[Site],
+    read_indels: &[Site],
     blocks: &[Block],
     sets: &[WrittenSet],
     cfg: &ReconstructConfig,
@@ -4499,6 +4674,8 @@ fn assign_reads_and_consensus(
                 .min(seq.len());
             let inf = block.total.round() as usize;
             let n_sites = block_sites.len();
+            let rows = &pileups[k][block_idx];
+            let carried = carried_read_indels(seq, &block.contig, read_indels, rows, CONSENSUS_MIN_DEPTH);
             for (rank, (bits, freq, rlo, rhi)) in block.rows.iter().enumerate() {
                 let rank_num = block.id(rank) + 1;
                 let mol = (freq * block.total).round() as usize;
@@ -4510,6 +4687,7 @@ fn assign_reads_and_consensus(
                     &pileups[k][block_idx][rank],
                     CONSENSUS_MIN_DEPTH,
                     CONSENSUS_MIN_FRACTION,
+                    &carried[rank],
                 );
                 let ext_first = cons.ext_start + 1;
                 let ext_last = cons.ext_end;
@@ -5121,13 +5299,16 @@ pub fn run(
     // Long reads write noisy one- and two-base indels (especially homopolymer run lengths or
     // high-error classes) inconsistently from read to read, so as phasing sites they split true
     // haplotypes into false near-copies. Sample-clean small indels are kept for phasing; noisy ones
-    // stay in the consensus FASTA, which is built from the reads.
+    // stay in the consensus FASTA, which is built from the reads (`carried_read_indels`).
+    let mut read_indels: Vec<Site> = Vec::new();
     let small_indels = if cfg.reads.long_reads {
-        let before = sites.len();
-        sites.retain(|s| {
-            s.kind == haplotype::Kind::Snv || s.event.1.len() > 2 || is_clean_small_indel(s)
-        });
-        before - sites.len()
+        let (keep, left): (Vec<Site>, Vec<Site>) =
+            std::mem::take(&mut sites).into_iter().partition(|s| {
+                s.kind == haplotype::Kind::Snv || s.event.1.len() > 2 || is_clean_small_indel(s)
+            });
+        sites = keep;
+        read_indels = left;
+        read_indels.len()
     } else {
         0
     };
@@ -5319,6 +5500,7 @@ pub fn run(
             &reference,
             &primers,
             &sites,
+            &read_indels,
             &blocks,
             &sets,
             cfg,
@@ -6162,6 +6344,7 @@ mod tests {
             &reference,
             &crate::reference::Intervals::default(),
             &sites,
+            &[],
             std::slice::from_ref(&before),
             &[WrittenSet {
                 blocks: std::slice::from_ref(&after),
@@ -6526,6 +6709,7 @@ mod tests {
             &single_ref,
             &crate::reference::Intervals::default(),
             &single_sites,
+            &[],
             std::slice::from_ref(&single_block),
             &[WrittenSet {
                 blocks: std::slice::from_ref(&single_block),
@@ -6580,6 +6764,7 @@ mod tests {
             &single_ref,
             &crate::reference::Intervals::default(),
             &single_sites,
+            &[],
             &blocks,
             &[WrittenSet {
                 blocks: &blocks,
@@ -6762,7 +6947,7 @@ mod tests {
                 af: None,
             },
         ];
-        let cons = build_consensus_sequence(&ref_seq, &block_sites, &[1, 0], &pileup, 5, 0.80);
+        let cons = build_consensus_sequence(&ref_seq, &block_sites, &[1, 0], &pileup, 5, 0.80, &[]);
         assert_eq!(cons.ext_start, 5);
         assert_eq!(cons.ext_end, 25);
         assert_eq!(cons.median_depth, 10);
@@ -6801,12 +6986,12 @@ mod tests {
             hrun: None,
             af: None,
         }];
-        let active = build_consensus_sequence(reference, &sites, &[1], &pileup, 5, 0.8);
+        let active = build_consensus_sequence(reference, &sites, &[1], &pileup, 5, 0.8, &[]);
         assert_eq!(active.seq, b"ACTGTACGT");
         assert_eq!(active.conflicts, 1);
         assert_eq!(active.uncalled_diffs, 0);
         // A reference model at +T still permits a distinct, uncalled +TT allele.
-        let inactive = build_consensus_sequence(reference, &sites, &[0], &pileup, 5, 0.8);
+        let inactive = build_consensus_sequence(reference, &sites, &[0], &pileup, 5, 0.8, &[]);
         assert_eq!(inactive.seq, b"ACTTGTACGT");
         assert_eq!(inactive.conflicts, 0);
         assert_eq!(inactive.uncalled_diffs, 1);
@@ -6843,7 +7028,7 @@ mod tests {
             hrun: None,
             af: None,
         }];
-        let cons = build_consensus_sequence(ref_seq, &sites, &[1], &pileup, 5, 0.8);
+        let cons = build_consensus_sequence(ref_seq, &sites, &[1], &pileup, 5, 0.8, &[]);
         assert_eq!(cons.seq, b"CAAAAG");
         assert_eq!(cons.uncalled_diffs, 0);
         assert_eq!(cons.conflicts, 0);
@@ -6888,7 +7073,7 @@ mod tests {
             hrun: None,
             af: None,
         }];
-        let cons = build_consensus_sequence(ref_seq, &sites, &[0], &pileup, 5, 0.8);
+        let cons = build_consensus_sequence(ref_seq, &sites, &[0], &pileup, 5, 0.8, &[]);
         assert_eq!(cons.seq, b"ACGTANGT");
         assert_eq!(cons.n_ambig, 1);
         assert_eq!(cons.uncalled_diffs, 0);
@@ -7644,11 +7829,78 @@ mod tests {
             hrun: None,
             af: None,
         }];
-        let cons = build_consensus_sequence(ref_seq, &sites, &[1], &pileup, 5, 0.8);
+        let cons = build_consensus_sequence(ref_seq, &sites, &[1], &pileup, 5, 0.8, &[]);
         assert_eq!(cons.seq.len(), ref_seq.len() - 6);
         assert_eq!(cons.n_ambig, 0);
         let mut expected = ref_seq[..20].to_vec();
         expected.extend_from_slice(&ref_seq[26..]);
         assert_eq!(cons.seq, expected);
+    }
+
+    #[test]
+    fn consensus_stops_with_its_reads_and_lets_reads_overrule_inferred_states() {
+        let ref_seq = b"ACGTTGCAAGCTTCGATCCGTAGGCTAACGTTACGGATCC";
+        let mut pileup = HapPileup::default();
+        pileup.cover(0, 30);
+        for (p, c) in pileup.counts.iter_mut().enumerate().take(30) {
+            c.depth = 10;
+            c.bases[base_slot(ref_seq[p]).unwrap()] = 10;
+        }
+        // All reads delete [11, 14), over a called substitution the haplotype carries at 12.
+        for p in 11..14 {
+            pileup.counts[p].bases = [0; 4];
+            pileup.counts[p].del = 10;
+        }
+        for _ in 0..10 {
+            pileup.add_deletion(11, 14);
+        }
+        // 9 of 10 reads carry an insertion the model phased as absent.
+        pileup.insertions.insert(19, vec![(b"G".to_vec(), 9)]);
+        let site = |pos0: i64, kind, reference: &[u8], alt: &[u8], event: (i64, &[u8])| Site {
+            contig: "c".into(),
+            pos0,
+            reference: reference.to_vec(),
+            alt: alt.to_vec(),
+            kind,
+            event: (event.0, event.1.to_vec()),
+            siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
+            af: None,
+        };
+        let sites = vec![
+            site(12, haplotype::Kind::Snv, b"T", b"A", (0, b"")),
+            site(18, haplotype::Kind::Ins, b"C", b"CG", (19, b"G")),
+            // Called beyond the haplotype's reads: the record stops where they do.
+            site(35, haplotype::Kind::Snv, b"G", b"A", (0, b"")),
+        ];
+        let cons = build_consensus_sequence(ref_seq, &sites, &[1, 0, 0], &pileup, 5, 0.8, &[]);
+        assert_eq!((cons.ext_start, cons.ext_end), (0, 30));
+        let expected = [&ref_seq[..11], &ref_seq[14..19], b"G", &ref_seq[19..30]].concat();
+        assert_eq!(cons.seq, expected);
+        assert_eq!((cons.n_ambig, cons.uncalled_diffs, cons.conflicts), (0, 2, 2));
+    }
+
+    #[test]
+    fn long_read_insertion_counts_on_mean_quality() {
+        let ref_seq = b"ACGTTGCAAGCTTCGATCCGTAGGCTAACGTTACGGATCC";
+        let read = [&ref_seq[..20], b"TA", &ref_seq[20..30]].concat();
+        let mut qual = vec![30u8; read.len()];
+        qual[20] = 2; // one low base; the insertion's mean is 16
+        let mut rec = bam::Record::new();
+        let cigar = bam::record::CigarString(vec![
+            bam::record::Cigar::Match(20),
+            bam::record::Cigar::Ins(2),
+            bam::record::Cigar::Match(10),
+        ]);
+        rec.set(b"r1", Some(&cigar), &read, &qual);
+        rec.set_pos(0);
+        let mut c = cfg();
+        c.reads.long_reads = true;
+        let mut pileup = HapPileup::default();
+        let primers = crate::reference::Intervals::default();
+        accumulate_read(&rec, ref_seq, "c", &c.reads, &primers, (i64::MIN, i64::MAX), &mut pileup);
+        assert_eq!(pileup.insertion_count(20, b"TA"), 1);
     }
 }
