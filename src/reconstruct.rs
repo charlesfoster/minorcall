@@ -3394,10 +3394,11 @@ fn accumulate_read(
         if in_primer_at(ins_r - 1) || in_primer_at(ins_r) {
             continue;
         }
-        let ok_qual = (qs..qe).all(|i| {
-            crate::bam_io::usable_bq(qual[i], cons_min_bq)
-                && (!cfg.long_reads || !beside_junction(i))
-        });
+        // The inserted bases' mean quality: a read whose insertion has one low base still shows
+        // the insertion, and its flanking bases count it in the depth.
+        let mean_qual = (qs..qe).map(|i| u32::from(qual[i])).sum::<u32>() / (qe - qs) as u32;
+        let ok_qual = (qs..qe).all(|i| qual[i] != 255 && (!cfg.long_reads || !beside_junction(i)))
+            && mean_qual >= u32::from(cons_min_bq);
         if !ok_qual {
             continue;
         }
@@ -3443,9 +3444,9 @@ struct ConsensusSeq {
     conflicts: usize,
 }
 
-/// Builds a consensus sequence for one haplotype from its assigned-read pileup, extending
-/// contiguously left and right while coverage stays at least `min_depth`, and writing `N`
-/// anywhere depth is below `min_depth` or agreement is below `min_frac`.
+/// Builds a consensus sequence for one haplotype from its assigned-read pileup over the stretch
+/// its reads cover at `min_depth` (extended contiguously beyond its sites while they do), writing
+/// `N` anywhere inside it where depth is below `min_depth` or agreement is below `min_frac`.
 fn build_consensus_sequence(
     ref_seq: &[u8],
     block_sites: &[Site],
@@ -3470,6 +3471,13 @@ fn build_consensus_sequence(
     let mut ext_end = site_last_end;
     while ext_end < ref_seq.len() && pileup.at(ext_end).depth as usize >= min_depth {
         ext_end += 1;
+    }
+    // Where the haplotype's own reads end, `N` with an isolated modelled base at each called
+    // site says nothing the table does not: the sequence stops there.
+    let covered = |p: usize| pileup.at(p).depth as usize >= min_depth;
+    if let Some(first) = (ext_start..ext_end).find(|&p| covered(p)) {
+        let last = (first..ext_end).rev().find(|&p| covered(p)).expect("first is covered");
+        (ext_start, ext_end) = (first, last + 1);
     }
 
     let mut depths: Vec<u32> = (ext_start..ext_end).map(|p| pileup.at(p).depth).collect();
@@ -3622,13 +3630,11 @@ fn build_consensus_sequence(
     };
 
     let mut active_called_dels: Vec<(usize, usize)> = Vec::new();
-    let mut called_del_norms: HashSet<(i64, Vec<u8>)> = HashSet::new();
     for &(ds, de, active) in &called_dels {
         if ds >= de || de > ref_seq.len() {
             continue;
         }
         let norm_key = (ds as i64, ref_seq[ds..de].to_ascii_uppercase());
-        called_del_norms.insert(norm_key.clone());
         let ev_depth = (ds..de)
             .map(|p| pileup.at(p).depth as usize)
             .max()
@@ -3713,9 +3719,12 @@ fn build_consensus_sequence(
         }
     }
 
+    // Reads can supply a deletion the model left out, including one it phased as absent and one
+    // over called substitutions (the model's state there was inferred, since the reads have no
+    // base); an active called deletion it overlaps, or an active called insertion inside it, stays.
     let mut uncalled_candidates: Vec<(usize, usize, u32, usize)> = Vec::new();
     for (gi, g) in del_groups.iter().enumerate() {
-        if suppressed_groups[gi] || called_del_norms.contains(&g.norm) {
+        if suppressed_groups[gi] {
             continue;
         }
         let (as_, ae) = if g.norm.0 >= ext_start as i64
@@ -3730,8 +3739,8 @@ fn build_consensus_sequence(
         if (as_..ae).any(|p| p >= ext_start && p < ext_end && run_fixed[p - ext_start]) {
             continue;
         }
-        if (as_..ae).any(|p| called_snv.contains_key(&p))
-            || active_called_dels.iter().any(|&(ds, de)| as_ < de && ae > ds)
+        if active_called_dels.iter().any(|&(ds, de)| as_ < de && ae > ds)
+            || (as_ + 1..ae).any(|p| called_ins.get(&p).is_some_and(|l| l.iter().any(|(_, a)| *a)))
         {
             continue;
         }
@@ -3759,6 +3768,7 @@ fn build_consensus_sequence(
         selected_uncalled_dels.push((as_, ae));
         mark_raw_spans(&del_groups[gi].raw_spans, &mut shifted_active_del_pos);
         uncalled_diffs += 1;
+        conflicts += (as_..ae).filter(|p| called_snv.contains_key(p)).count();
     }
 
     let in_any = |spans: &[(usize, usize)], pos: usize| -> bool {
@@ -3804,16 +3814,12 @@ fn build_consensus_sequence(
             && !strictly_inside_any(&active_called_dels, pos)
             && !strictly_inside_any(&selected_uncalled_dels, pos)
         {
+            // No active called allele is here, so every observed one competes, a called allele
+            // the model phased as absent included.
             let mut best_uncalled_ins: Option<(&[u8], u32)> = None;
             let observed = pileup.insertions.get(&(pos as i64));
             for (bases, cnt) in observed.into_iter().flatten() {
                 let cnt = *cnt;
-                let is_called = called_ins
-                    .get(&pos)
-                    .is_some_and(|list| list.iter().any(|(b, _)| b == bases));
-                if is_called {
-                    continue;
-                }
                 if (cnt as usize) >= min_depth
                     && (cnt as f64 / sdepth as f64) >= min_frac
                     && best_uncalled_ins.is_none_or(|(_, bc)| cnt > bc)
@@ -6173,7 +6179,7 @@ mod tests {
         assert!(rows.lines().any(|l| l.starts_with("m_00\tctg\t1\tH3\tb1/H3\t") && l.ends_with("\tH1/H2:121-181")));
         assert!(rows.lines().any(|l| l.starts_with("a_00\tctg\t1\tH1\t") && l.ends_with("\t.")));
         // Each genome is built from its own reads and the mosaic reads' stretch it gave: H1 is called
-        // up to the last site before the switch and N past it (its 3 reads alone); H2 throughout.
+        // up to the last site before the switch and stops past it (its 3 reads alone); H2 throughout.
         let text = std::fs::read_to_string(&fasta).unwrap();
         let records: Vec<(&str, String)> = text
             .split('>')
@@ -6191,7 +6197,9 @@ mod tests {
             s.as_bytes()[pos0 + 1 - first]
         };
         assert_eq!(base(&records[0], 100), ref_seq[100]);
-        assert_eq!(base(&records[0], 150), b'N');
+        let last: usize = records[0].0.split("span=").nth(1).unwrap().split_whitespace().next().unwrap()
+            .split("..").nth(1).unwrap().parse().unwrap();
+        assert!(last <= 150);
         assert_eq!(base(&records[1], 150), ref_seq[150]);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -682,8 +682,10 @@ pub(crate) fn consensus_runs(seq: &[u8]) -> Vec<Run> {
 }
 impl RunLengthModel {
     /// Compare singleton true lengths using kernels fitted outside each run's block.
-    /// Preserve strong direct agreement: a pooled kernel cannot describe every local context.
-    /// These genotypes do not admit haplotypes or alter read assignments or variant calls.
+    /// Preserve strong direct agreement: where at least `min_frac` of the measured reads show one
+    /// length, that length stands (a pooled kernel cannot describe every local context), and a
+    /// changed length is returned as it is. These genotypes do not admit haplotypes or alter read
+    /// assignments or variant calls.
     pub(crate) fn consensus_genotypes(
         &self,
         tid: u32,
@@ -707,8 +709,25 @@ impl RunLengthModel {
                 continue;
             }
             // Resolve uncertainty; preserve strong direct agreement under local kernel variation.
-            if f64::from(run.reads.counts.iter().copied().max().unwrap_or(0)) >= min_frac * n as f64
-            {
+            // The raw pileup counts every read over the run, and those with other errors nearby
+            // place its indel elsewhere: an agreed new length is applied here, not left to it.
+            let (mode, &top) = run
+                .reads
+                .counts
+                .iter()
+                .enumerate()
+                .max_by_key(|&(i, &count)| (count, std::cmp::Reverse(i)))
+                .expect("length bins");
+            if f64::from(top) >= min_frac * n as f64 {
+                let shown = (run.len + mode).saturating_sub(MAX_SLIP);
+                if shown >= 1 && shown != run.len && shown.abs_diff(run.len) <= 2 {
+                    result.push(ConsensusRun {
+                        start: run.start,
+                        end: run.start + run.len,
+                        length: shown,
+                        base: base_letter(run.base),
+                    });
+                }
                 continue;
             }
             let Some(background) = self.runs.get(tid as usize) else {
