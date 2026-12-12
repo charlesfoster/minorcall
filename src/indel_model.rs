@@ -559,6 +559,7 @@ fn scan_chunk(
         } else {
             bam_io::aligned_span(&record)
         };
+        let primer_mask = bam_io::primer_mask_for_record(contig_primers, &record, span, long_reads);
         let junction = if long_reads {
             bam_io::junction_bounds(&record)
         } else {
@@ -566,8 +567,7 @@ fn scan_chunk(
         };
         if long_reads {
             let mask = run_length::ReadMask {
-                primers: contig_primers,
-                span,
+                primer_mask,
                 junction,
             };
             run_length::observe(
@@ -599,7 +599,7 @@ fn scan_chunk(
                             del_steps[hi - start] -= 1;
                         }
                         for p in lo..hi {
-                            if bam_io::in_primer_end(contig_primers, span, p as u64) {
+                            if bam_io::in_primer_mask(primer_mask, p as u64) {
                                 steps[p - start] -= 1;
                                 steps[p - start + 1] += 1;
                                 del_steps[p - start] -= 1;
@@ -615,7 +615,7 @@ fn scan_chunk(
                         }
                         for p in lo..hi {
                             let q = query_pos + (p - ref_pos);
-                            let masked = bam_io::in_primer_end(contig_primers, span, p as u64)
+                            let masked = bam_io::in_primer_mask(primer_mask, p as u64)
                                 || q < junction.0
                                 || q >= junction.1;
                             if masked {
@@ -670,7 +670,7 @@ fn scan_chunk(
                     }
                     if e.start >= start
                         && e.start < end
-                        && !bam_io::in_primer_end(contig_primers, span, e.start as u64)
+                        && !bam_io::in_primer_mask(primer_mask, e.start as u64)
                     {
                         if let Some(aligned) = left_aligned(&e, chunk.seq) {
                             let spans = j_ref_start < j_ref_end

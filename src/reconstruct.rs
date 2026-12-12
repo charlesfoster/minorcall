@@ -3328,14 +3328,18 @@ fn accumulate_read(
     pileup.cover(clamp(rec.pos().max(from)), clamp(r.min(to)));
     // Looked up once per read: these are tested at every base.
     let primer_intervals = primers.of_contig(contig);
+    let primer_mask = if primer_intervals.is_empty() {
+        (0, u64::MAX)
+    } else {
+        crate::bam_io::primer_mask_for_record(
+            primer_intervals,
+            rec,
+            (rec.pos().max(0) as u64, r.max(0) as u64),
+            cfg.long_reads,
+        )
+    };
     let in_primer_at = |pos: i64| -> bool {
-        if pos < 0 || primer_intervals.is_empty() {
-            return false;
-        }
-        let i = primer_intervals.partition_point(|&(start, _)| start <= pos as u64);
-        i > 0
-            && (pos as u64) < primer_intervals[i - 1].1
-            && crate::bam_io::from_primer(rec, primer_intervals[i - 1])
+        pos >= 0 && crate::bam_io::in_primer_mask(primer_mask, pos as u64)
     };
     let beside_junction = crate::bam_io::junction_test(rec);
     let cons_min_bq = if cfg.long_reads {
@@ -3413,14 +3417,8 @@ fn accumulate_read(
             pileup.run_reads = crate::run_length::consensus_runs(ref_seq);
             pileup.runs_initialized = true;
         }
-        let p = primers.of_contig(contig);
         let mask = crate::run_length::ReadMask {
-            primers: p,
-            span: if p.is_empty() {
-                (0, 0)
-            } else {
-                crate::bam_io::aligned_span(rec)
-            },
+            primer_mask,
             junction: crate::bam_io::junction_bounds(rec),
         };
         crate::run_length::observe(

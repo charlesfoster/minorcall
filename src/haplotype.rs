@@ -468,11 +468,23 @@ pub(crate) fn read_states(
             .min(reference.len() as i64 - 1)
             .max((site.event.0 - 1).max(0))
     };
+    let contig_primers = sites
+        .first()
+        .map_or(&[][..], |s| primers.of_contig(&s.contig));
+    let primer_mask = if contig_primers.is_empty() {
+        (0, u64::MAX)
+    } else {
+        let span = if segments.is_empty() {
+            bam_io::aligned_span(rec)
+        } else {
+            (rec.pos().max(0) as u64, r.max(0) as u64)
+        };
+        bam_io::primer_mask_for_record(contig_primers, rec, span, cfg.long_reads)
+    };
     for (slot, site) in out.iter_mut().zip(sites) {
         let a = (site.event.0 - 1).max(0);
-        let in_primer = primers
-            .interval(&site.contig, site.pos0.max(0) as u64)
-            .is_some_and(|p| crate::bam_io::from_primer(rec, p));
+        let pos0 = site.pos0.max(0) as u64;
+        let in_primer = bam_io::in_primer_mask(primer_mask, pos0);
         *slot = if in_primer {
             NA
         } else {

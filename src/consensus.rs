@@ -581,11 +581,11 @@ fn scan_contig_depth(
             }
         }
         let span = (!primer_intervals.is_empty()).then(|| crate::bam_io::aligned_span(&rec));
+        let primer_mask = span.map_or((0, u64::MAX), |sp| {
+            crate::bam_io::primer_mask_for_record(primer_intervals, &rec, sp, cfg.long_reads)
+        });
         let in_primer_at = |pos: i64| -> bool {
-            pos >= 0
-                && span.is_some_and(|sp| {
-                    crate::bam_io::in_primer_end(primer_intervals, sp, pos as u64)
-                })
+            pos >= 0 && crate::bam_io::in_primer_mask(primer_mask, pos as u64)
         };
         let beside_junction = cfg.long_reads.then(|| crate::bam_io::junction_test(&rec));
         let seq = rec.seq();

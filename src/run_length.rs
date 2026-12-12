@@ -376,9 +376,8 @@ pub(crate) fn runs_within(runs: &mut [Run], from: i64, to: i64) -> &mut [Run] {
 }
 
 /// Per-read primer and split-read junction mask for [`observe`].
-pub(crate) struct ReadMask<'a> {
-    pub(crate) primers: &'a [(u64, u64)],
-    pub(crate) span: (u64, u64),
+pub(crate) struct ReadMask {
+    pub(crate) primer_mask: (u64, u64),
     pub(crate) junction: (usize, usize),
 }
 
@@ -390,7 +389,7 @@ pub(crate) fn observe(
     runs: &mut [Run],
     record: &rust_htslib::bam::Record,
     seq: &[u8],
-    mask: &ReadMask<'_>,
+    mask: &ReadMask,
     flank: usize,
     query_at: &mut Vec<u32>,
 ) {
@@ -418,7 +417,7 @@ pub(crate) fn observe(
         }
         let (left, right) = (run.start - 1 - EDGE, run.start + run.len + EDGE);
         let (ql, qr) = (query_at[left - first], query_at[right - first]);
-        if crate::bam_io::in_primer_end(mask.primers, mask.span, run.start as u64)
+        if crate::bam_io::in_primer_mask(mask.primer_mask, run.start as u64)
             || (ql != u32::MAX && (ql as usize) < mask.junction.0)
             || (qr != u32::MAX && (qr as usize) >= mask.junction.1)
         {
@@ -810,13 +809,13 @@ pub(crate) fn train_consensus(
                 continue;
             }
             let p = primers.of_contig(name);
+            let span = if p.is_empty() {
+                (0, 0)
+            } else {
+                crate::bam_io::aligned_span(&record)
+            };
             let mask = ReadMask {
-                primers: p,
-                span: if p.is_empty() {
-                    (0, 0)
-                } else {
-                    crate::bam_io::aligned_span(&record)
-                },
+                primer_mask: crate::bam_io::primer_mask_for_record(p, &record, span, cfg.long_reads),
                 junction: crate::bam_io::junction_bounds(&record),
             };
             observe(

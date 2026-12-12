@@ -510,16 +510,21 @@ impl SnvCaller {
         self.spanning_del.clear();
         self.indel_masked.clear();
         let primers = ctx.primers.of_contig(id);
-        let primer = ctx.primers.interval(id, pos);
-        let from_primer = |rec: &Record, end_pos: u64| {
-            primer.is_some_and(|p| bam_io::from_primer_span((rec.pos().max(0) as u64, end_pos), p))
+        let in_primer = |rec: &Record, end_pos: u64| {
+            bam_io::in_primer_end_rec(
+                primers,
+                rec,
+                (rec.pos().max(0) as u64, end_pos),
+                pos,
+                cfg.reads == ReadKind::Long,
+            )
         };
         for aln in pileup.entries() {
             let rec = aln.record;
             let Some(qpos) = aln.qpos else {
                 if aln.is_del
                     && !bam_io::is_unusable(rec, cfg.min_mapq, cfg.exclude_duplicates)
-                    && !from_primer(rec, aln.end_pos)
+                    && !in_primer(rec, aln.end_pos)
                 {
                     self.spanning_del.push(aln.molecule);
                 }
@@ -560,7 +565,7 @@ impl SnvCaller {
                 summary.skipped_quality_observations += 1;
                 continue;
             }
-            if from_primer(rec, aln.end_pos) {
+            if in_primer(rec, aln.end_pos) {
                 summary.primer_bases += 1;
                 summary.skipped_quality_observations += 1;
                 continue;

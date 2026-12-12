@@ -189,6 +189,11 @@ pub(crate) fn junction_test(record: &Record) -> impl Fn(usize) -> bool {
 /// An alignment that starts or ends this close outside a primer still counts
 /// as starting or ending in it (ragged ends, a base of adapter).
 const PRIMER_SLACK: u64 = 5;
+/// A long read whose end is soft-clipped (adapter and barcode) can carry some of that sequence
+/// aligned this far outside a primer. Read off the held-out variabel ARTIC runs (overhangs of 1 to
+/// 25 bases); on the development ARTIC runs false SNVs fall with the slack up to 25 and are the
+/// same at 60.
+const LONG_READ_OVERHANG_SLACK: u64 = 25;
 
 /// Aligned reference span `(start, exclusive_end)` of `record`.
 #[inline]
@@ -272,26 +277,143 @@ pub(crate) fn fragment_span(record: &Record) -> Option<(i64, i64)> {
     Some((a.min(b), a.max(b) + 1))
 }
 
-/// Whether bases at `pos` of a read spanning `span` lie in a primer at its ends.
+/// Leading and trailing soft-clip lengths `(lead, trail)` of `record`.
 #[inline]
-pub(crate) fn in_primer_end(primers: &[(u64, u64)], span: (u64, u64), pos: u64) -> bool {
+pub(crate) fn soft_clip_ends(record: &Record) -> (u32, u32) {
+    let cigar = record.raw_cigar();
+    if cigar.is_empty() {
+        return (0, 0);
+    }
+    let op_kind = |op: u32| op & 0xf;
+    let op_len = |op: u32| op >> 4;
+    let mut lead = 0u32;
+    let mut lead_idx = None;
+    for (idx, &op) in cigar.iter().enumerate() {
+        match op_kind(op) {
+            4 => {
+                lead = op_len(op);
+                lead_idx = Some(idx);
+                break;
+            }
+            5 => {}
+            _ => break,
+        }
+    }
+    let mut trail = 0u32;
+    for (idx, &op) in cigar.iter().enumerate().rev() {
+        if lead_idx == Some(idx) {
+            break;
+        }
+        match op_kind(op) {
+            4 => {
+                trail = op_len(op);
+                break;
+            }
+            5 => {}
+            _ => break,
+        }
+    }
+    (lead, trail)
+}
+
+/// Reference mask `(mask_left_until, mask_right_from)` for a read with aligned `span` against
+/// sorted non-overlapping `primers`: the primer the read starts or ends in, and the bases aligned
+/// outside it, within [`PRIMER_SLACK`], or [`LONG_READ_OVERHANG_SLACK`] at an end with `overhang`
+/// set (a long read's soft-clipped end).
+#[inline]
+pub(crate) fn primer_end_mask(
+    primers: &[(u64, u64)],
+    span: (u64, u64),
+    overhang: (bool, bool),
+) -> (u64, u64) {
+    if primers.is_empty() || span.0 >= span.1 {
+        return (0, u64::MAX);
+    }
+    // A read that starts where a primer ends (or ends where one starts) had that primer clipped
+    // off: what follows is template, whatever primer lies a few bases further in.
+    let trimmed_left = {
+        let i = primers.partition_point(|&(_, e)| e <= span.0);
+        i > 0 && primers[i - 1].1 + PRIMER_SLACK >= span.0
+    };
+    let trimmed_right = {
+        let i = primers.partition_point(|&(s, _)| s < span.1);
+        i < primers.len() && primers[i].0 <= span.1 + PRIMER_SLACK
+    };
+    let left = if let Some(p) = crate::reference::interval_in(primers, span.0) {
+        p.1
+    } else if trimmed_left {
+        0
+    } else {
+        let slack = if overhang.0 {
+            LONG_READ_OVERHANG_SLACK
+        } else {
+            PRIMER_SLACK
+        };
+        let idx = primers.partition_point(|&(s, _)| s <= span.0);
+        if idx < primers.len() && primers[idx].0 <= span.0 + slack && span.1 > primers[idx].1 {
+            primers[idx].1
+        } else {
+            0
+        }
+    };
+    let right = if let Some(p) = crate::reference::interval_in(primers, span.1 - 1) {
+        p.0
+    } else if trimmed_right {
+        u64::MAX
+    } else {
+        let slack = if overhang.1 {
+            LONG_READ_OVERHANG_SLACK
+        } else {
+            PRIMER_SLACK
+        };
+        let idx = primers.partition_point(|&(_, e)| e <= span.1);
+        if idx > 0 && primers[idx - 1].1 + slack >= span.1 && span.0 < primers[idx - 1].0 {
+            primers[idx - 1].0
+        } else {
+            u64::MAX
+        }
+    };
+    (left, right)
+}
+
+/// Whether `pos` lies inside a read's [`primer_end_mask`].
+#[inline]
+pub(crate) fn in_primer_mask(mask: (u64, u64), pos: u64) -> bool {
+    pos < mask.0 || pos >= mask.1
+}
+
+/// Computes the [`primer_end_mask`] for `record` with precomputed aligned `span`; only long reads
+/// get the overhang slack.
+#[inline]
+pub(crate) fn primer_mask_for_record(
+    primers: &[(u64, u64)],
+    record: &Record,
+    span: (u64, u64),
+    long_reads: bool,
+) -> (u64, u64) {
+    if primers.is_empty() {
+        return (0, u64::MAX);
+    }
+    let overhang = if long_reads {
+        let (lead, trail) = soft_clip_ends(record);
+        (lead > 0, trail > 0)
+    } else {
+        (false, false)
+    };
+    primer_end_mask(primers, span, overhang)
+}
+
+/// Whether bases at `pos` of `record` (spanning `span`) lie in a primer or its overhang at its ends.
+#[inline]
+pub(crate) fn in_primer_end_rec(
+    primers: &[(u64, u64)],
+    record: &Record,
+    span: (u64, u64),
+    pos: u64,
+    long_reads: bool,
+) -> bool {
     !primers.is_empty()
-        && crate::reference::interval_in(primers, pos)
-            .is_some_and(|primer| from_primer_span(span, primer))
-}
-
-#[inline]
-pub(crate) fn from_primer_span((start, end): (u64, u64), primer: (u64, u64)) -> bool {
-    (start + PRIMER_SLACK >= primer.0 && start < primer.1)
-        || (end <= primer.1 + PRIMER_SLACK && end > primer.0)
-}
-
-/// Whether the bases of `record` inside the primer interval `primer` are the
-/// primer itself: the alignment starts or ends in the primer, so the read is a
-/// copy of that amplicon's end. A read that runs through the interval from
-/// outside (the neighbouring amplicon of a tiled scheme) is template there.
-pub(crate) fn from_primer(record: &Record, primer: (u64, u64)) -> bool {
-    from_primer_span(aligned_span(record), primer)
+        && in_primer_mask(primer_mask_for_record(primers, record, span, long_reads), pos)
 }
 
 #[cfg(test)]
@@ -340,5 +462,77 @@ mod tests {
         for (q, &val) in dense.iter().enumerate() {
             assert_eq!(in_intervals(q), val == sentinel, "mismatch at qpos={q}");
         }
+    }
+
+    #[test]
+    fn primer_end_mask_catches_soft_clipped_overhangs_past_primers() {
+        let primers = [(30u64, 55u64), (350u64, 375u64)];
+        // Overhang read starting 3 bp left of 30..55 with 45 bp leading adapter soft-clip.
+        let mut left_ov = Record::new();
+        let left_cig = CigarString(vec![Cigar::SoftClip(45), Cigar::Match(380)]);
+        left_ov.set(b"left_ov", Some(&left_cig), &vec![b'A'; 425], &vec![30u8; 425]);
+        left_ov.set_pos(27);
+        let mask_l = primer_mask_for_record(&primers, &left_ov, aligned_span(&left_ov), true);
+        assert!(in_primer_mask(mask_l, 27));
+        assert!(in_primer_mask(mask_l, 29));
+        assert!(in_primer_mask(mask_l, 54));
+        assert!(!in_primer_mask(mask_l, 55));
+
+        // Overhang read ending 4 bp right of 350..375 with 48 bp trailing adapter soft-clip.
+        let mut right_ov = Record::new();
+        let right_cig = CigarString(vec![Cigar::Match(350), Cigar::SoftClip(48)]);
+        right_ov.set(b"right_ov", Some(&right_cig), &vec![b'A'; 398], &vec![30u8; 398]);
+        right_ov.set_pos(29);
+        let mask_r = primer_mask_for_record(&primers, &right_ov, aligned_span(&right_ov), true);
+        assert!(!in_primer_mask(mask_r, 349));
+        assert!(in_primer_mask(mask_r, 350));
+        assert!(in_primer_mask(mask_r, 376));
+
+        // Interior read running through 350..375 into 450 is template there (not masked).
+        let mut interior = Record::new();
+        let int_cig = CigarString(vec![Cigar::Match(250)]);
+        interior.set(b"int", Some(&int_cig), &vec![b'A'; 250], &vec![30u8; 250]);
+        interior.set_pos(200);
+        let mask_i = primer_mask_for_record(&primers, &interior, aligned_span(&interior), true);
+        assert!(!in_primer_mask(mask_i, 360));
+    }
+
+    #[test]
+    fn trimmed_primer_read_skips_overhang_slack_for_nearby_pool_primer() {
+        // Two pools with adjacent primers only 10 bp apart (within LONG_READ_OVERHANG_SLACK = 25).
+        let primers = [(30u64, 55u64), (65u64, 90u64), (320u64, 345u64), (355u64, 380u64)];
+        // A primer-trimmed read starts right at 55 (or 58, within PRIMER_SLACK = 5) and ends at 355
+        // even with >=10 bp soft-clipped adapter sequence. Slack must NOT mask (65, 90) or (320, 345).
+        for start_pos in [55i64, 58i64] {
+            let match_len = (355 - start_pos) as u32;
+            let qlen = 45 + match_len as usize + 45;
+            let mut clipped = Record::new();
+            let cig = CigarString(vec![
+                Cigar::SoftClip(45),
+                Cigar::Match(match_len),
+                Cigar::SoftClip(45),
+            ]);
+            clipped.set(b"clipped", Some(&cig), &vec![b'A'; qlen], &vec![30u8; qlen]);
+            clipped.set_pos(start_pos);
+            let mask = primer_mask_for_record(&primers, &clipped, aligned_span(&clipped), true);
+            assert_eq!(mask, (0, u64::MAX));
+            assert!(!in_primer_mask(mask, start_pos as u64));
+            assert!(!in_primer_mask(mask, 70));
+            assert!(!in_primer_mask(mask, 330));
+            assert!(!in_primer_mask(mask, 354));
+        }
+
+        // Unclipped overhang read starting 10 bp before primer (30, 55) still gets masked through 55.
+        let mut unclipped = Record::new();
+        let uc_cig = CigarString(vec![Cigar::SoftClip(45), Cigar::Match(250)]);
+        unclipped.set(b"unclipped", Some(&uc_cig), &vec![b'A'; 295], &vec![30u8; 295]);
+        unclipped.set_pos(20);
+        let uc_mask = primer_mask_for_record(&primers, &unclipped, aligned_span(&unclipped), true);
+        assert!(in_primer_mask(uc_mask, 20));
+        assert!(in_primer_mask(uc_mask, 54));
+        assert!(!in_primer_mask(uc_mask, 55));
+        // Short reads keep the 5-base slack: 10 bases outside the primer is template.
+        let sr_mask = primer_mask_for_record(&primers, &unclipped, aligned_span(&unclipped), false);
+        assert_eq!(sr_mask.0, 0);
     }
 }

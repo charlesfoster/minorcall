@@ -123,7 +123,7 @@ pub(crate) fn snv_counts(
     contig: &str,
     pos: u64,
     alt: u8,
-    primer: Option<(u64, u64)>,
+    primers: &[(u64, u64)],
     cfg: &CallerConfig,
 ) -> Result<(usize, usize)> {
     // The control's contigs may be numbered differently from the sample's.
@@ -138,7 +138,14 @@ pub(crate) fn snv_counts(
     while let Some(result) = control.read(&mut record) {
         result?;
         if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates)
-            || primer.is_some_and(|p| bam_io::from_primer(&record, p))
+            || (!primers.is_empty()
+                && bam_io::in_primer_end_rec(
+                    primers,
+                    &record,
+                    bam_io::aligned_span(&record),
+                    pos,
+                    long_reads,
+                ))
         {
             continue;
         }

@@ -114,7 +114,7 @@ pub struct ReadEvidence {
 }
 
 /// An alignment that starts or ends this close outside a primer interval still
-/// counts as starting or ending in it (as in `bam_io::from_primer`).
+/// counts as starting or ending in it (as in `bam_io::primer_end_mask`).
 const PRIMER_SLACK: i64 = 5;
 
 /// The merged primer interval within [`PRIMER_SLACK`] of position `x`,
@@ -152,9 +152,17 @@ fn frag_and_stratum(
         // The amplicon is where the fragment's two sequenced ends lie. Primer clipping after
         // alignment can leave TLEN as it was while the read's own alignment moves, and TLEN
         // would then put the mates of one fragment in different amplicons, one per strand.
+        // Only fragments anchored in primers at both ends form an amplicon stratum; overhang or
+        // unanchored reads collapse to stratum 0 so they do not form private one-strand strata.
         let span = crate::bam_io::fragment_span(rec).unwrap_or(frag);
         let n = primers.len() as u32 + 1;
-        primer_index(primers, span.0) * n + primer_index(primers, span.1 - 1)
+        let pl = primer_index(primers, span.0);
+        let pr = primer_index(primers, span.1 - 1);
+        if pl > 0 && pr > 0 {
+            pl * n + pr
+        } else {
+            0
+        }
     };
     (frag, stratum)
 }
@@ -265,11 +273,12 @@ impl StrandTable {
     /// both kinds of molecule say nothing and are left out, so an imbalance
     /// the other molecules share within a stratum is not bias.
     pub(crate) fn test(&self) -> StrandResult {
+        let has_amplicon_strata = self.0.len() > 1;
         let informative: Vec<[usize; 4]> = self
             .0
             .iter()
+            .filter(|(s, t)| (!has_amplicon_strata || *s != 0) && t[0] + t[1] > 0 && t[2] + t[3] > 0)
             .map(|(_, t)| *t)
-            .filter(|t| t[0] + t[1] > 0 && t[2] + t[3] > 0)
             .collect();
         let alt: usize = informative.iter().map(|t| t[2] + t[3]).sum();
         let all_alt: usize = self.0.iter().map(|(_, t)| t[2] + t[3]).sum();
@@ -780,5 +789,53 @@ mod tests {
                 assert_eq!(geom.at(qpos), ReadEvidence::from_record(r, qpos, &primers));
             }
         }
+    }
+
+    #[test]
+    fn unanchored_amplicon_overhangs_collapse_and_do_not_hide_strand_bias() {
+        use rust_htslib::bam::record::{Cigar, CigarString};
+        let primers = [(30u64, 55u64), (350u64, 375u64)];
+        let make_read = |pos: i64, len: u32, rev: bool| {
+            let mut r = Record::new();
+            let cig = CigarString(vec![Cigar::Match(len)]);
+            r.set(b"r", Some(&cig), &vec![b'A'; len as usize], &vec![30u8; len as usize]);
+            r.set_pos(pos);
+            if rev {
+                r.set_flags(0x10);
+            }
+            r
+        };
+        // Anchored at both ends -> non-zero amplicon stratum; overhang past right primer -> stratum 0.
+        let anchored = make_read(32, 340, false);
+        let overhang = make_read(32, 360, false); // end=392 (> 375 + 5)
+        let ev_anch = ReadEvidence::from_record(&anchored, 100, &primers);
+        let ev_ov = ReadEvidence::from_record(&overhang, 100, &primers);
+        assert_ne!(ev_anch.stratum, 0);
+        assert_eq!(ev_ov.stratum, 0);
+
+        // One-stranded overhang alt reads + balanced interior reads: pooled strand test catches bias.
+        let mut st = StrandTable::default();
+        for _ in 0..50 {
+            st.add(ev_anch.stratum, false, false);
+            st.add(ev_anch.stratum, true, false);
+        }
+        for _ in 0..40 {
+            st.add(0, false, false);
+            st.add(0, false, true);
+        }
+        let res = st.test();
+        assert!(res.p < 1e-6 && res.sor > 3.0, "p={} sor={}", res.p, res.sor);
+
+        // Without --primers (single stratum 0): still tests normally.
+        let mut single = StrandTable::default();
+        for _ in 0..50 {
+            single.add(0, false, false);
+            single.add(0, true, false);
+        }
+        for _ in 0..20 {
+            single.add(0, false, true);
+        }
+        let res_single = single.test();
+        assert!(res_single.p < 1e-4 && res_single.sor > 3.0);
     }
 }

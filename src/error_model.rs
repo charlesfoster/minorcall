@@ -331,7 +331,7 @@ fn scan_chunk(
         if !is_acgt(ref_base) || targets.is_some_and(|t| !t.contains(chunk.id, pos)) {
             continue;
         }
-        let primer = primers.interval(chunk.id, pos);
+        let contig_primers = primers.of_contig(chunk.id);
         observed.clear();
         by_molecule.clear();
         dead.clear();
@@ -346,8 +346,13 @@ fn scan_chunk(
             if !is_acgt(base) || bq == 255 || bq < cfg.min_baseq {
                 continue;
             }
-            if primer.is_some_and(|p| bam_io::from_primer_span((rec.pos().max(0) as u64, aln.end_pos), p))
-                || aln.junction_masked
+            if bam_io::in_primer_end_rec(
+                contig_primers,
+                rec,
+                (rec.pos().max(0) as u64, aln.end_pos),
+                pos,
+                cfg.reads == ReadKind::Long,
+            ) || aln.junction_masked
                 || aln.indel_masked
             {
                 continue;

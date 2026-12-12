@@ -810,8 +810,7 @@ fn bases_at(
     rec: &bam::Record,
     positions: &[i64; 3],
     min_baseq: u8,
-    primers: &[(u64, u64)],
-    span: (u64, u64),
+    primer_mask: (u64, u64),
     junction: (usize, usize),
 ) -> [Option<u8>; 3] {
     let mut found = [None; 3];
@@ -825,7 +824,7 @@ fn bases_at(
                 for (slot, &p) in found.iter_mut().zip(positions) {
                     if r <= p
                         && p < r + n
-                        && !bam_io::in_primer_end(primers, span, p as u64)
+                        && !bam_io::in_primer_mask(primer_mask, p as u64)
                     {
                         let qi = q + (p - r) as usize;
                         if qi < qual.len()
@@ -968,6 +967,7 @@ fn observe_codons(
             } else {
                 bam_io::aligned_span(&rec)
             };
+            let primer_mask = bam_io::primer_mask_for_record(contig_primers, &rec, span, long_reads);
             let junction = if long_reads {
                 bam_io::junction_bounds(&rec)
             } else {
@@ -986,8 +986,7 @@ fn observe_codons(
                     &rec,
                     &spot.positions,
                     min_baseq,
-                    contig_primers,
-                    span,
+                    primer_mask,
                     junction,
                 );
                 if bases.iter().all(Option::is_none) {

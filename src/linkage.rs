@@ -99,6 +99,7 @@ pub(crate) fn linkage_evidence(
         } else {
             bam_io::aligned_span(&rec)
         };
+        let primer_mask = bam_io::primer_mask_for_record(contig_primers, &rec, span, long_reads);
         let junction = if long_reads {
             bam_io::junction_bounds(&rec)
         } else {
@@ -113,7 +114,7 @@ pub(crate) fn linkage_evidence(
                 Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
                     let n = n as i64;
                     for p in ref_pos.max(lo)..(ref_pos + n).min(hi) {
-                        if bam_io::in_primer_end(contig_primers, span, p as u64) {
+                        if bam_io::in_primer_mask(primer_mask, p as u64) {
                             continue;
                         }
                         let q = query_pos + (p - ref_pos) as usize;
@@ -340,7 +341,6 @@ pub(crate) fn snv_linkage(
     let seq = chunk.seq;
     let site = pos as i64;
     let (lo, hi) = (site - LINKAGE_WINDOW, site + LINKAGE_WINDOW + 1);
-    let primer = ctx.primers.interval(chunk.id, pos);
     let contig_primers = ctx.primers.of_contig(chunk.id);
     let long_reads = cfg.reads == ReadKind::Long;
     let mut molecules: KeyMap<WindowMolecule> = KeyMap::default();
@@ -350,8 +350,14 @@ pub(crate) fn snv_linkage(
             continue;
         };
         let rec = aln.record;
+        let span = if contig_primers.is_empty() {
+            (0, 0)
+        } else {
+            (rec.pos().max(0) as u64, aln.end_pos)
+        };
+        let primer_mask = bam_io::primer_mask_for_record(contig_primers, rec, span, long_reads);
         if bam_io::is_unusable(rec, cfg.min_mapq, cfg.exclude_duplicates)
-            || primer.is_some_and(|p| bam_io::from_primer(rec, p))
+            || bam_io::in_primer_mask(primer_mask, pos)
         {
             continue;
         }
@@ -368,11 +374,6 @@ pub(crate) fn snv_linkage(
         {
             continue;
         }
-        let span = if contig_primers.is_empty() {
-            (0, 0)
-        } else {
-            bam_io::aligned_span(rec)
-        };
         let shows = read_seq[qpos].to_ascii_uppercase() == alt;
         let m = molecules
             .entry(molecule_key(&mut scratch, rec))
@@ -397,7 +398,7 @@ pub(crate) fn snv_linkage(
                         m.blocks.push((s, e));
                     }
                     for p in s..e {
-                        if bam_io::in_primer_end(contig_primers, span, p as u64) {
+                        if bam_io::in_primer_mask(primer_mask, p as u64) {
                             continue;
                         }
                         let q = query_pos + (p - ref_pos) as usize;
@@ -853,6 +854,7 @@ pub(crate) fn haplotype_linkage_batch(
             } else {
                 bam_io::aligned_span(&record)
             };
+            let primer_mask = bam_io::primer_mask_for_record(contig_primers, &record, span, long_reads);
             matched.clear();
             for (si, slot) in slots.iter_mut().enumerate() {
                 if slot.anchor >= rec_end {
@@ -867,7 +869,7 @@ pub(crate) fn haplotype_linkage_batch(
                 if slot.seen.insert(key, ()).is_some() {
                     continue;
                 }
-                if bam_io::in_primer_end(contig_primers, span, slot.anchor as u64) {
+                if bam_io::in_primer_mask(primer_mask, slot.anchor as u64) {
                     continue;
                 }
                 let state = match shows {
@@ -898,7 +900,7 @@ pub(crate) fn haplotype_linkage_batch(
                             if p >= end {
                                 break;
                             }
-                            if bam_io::in_primer_end(contig_primers, span, p as u64) {
+                            if bam_io::in_primer_mask(primer_mask, p as u64) {
                                 continue;
                             }
                             let q = query_pos + (p - start);
@@ -928,7 +930,7 @@ pub(crate) fn haplotype_linkage_batch(
                 cigar_events_at(&record, seq, cfg.max_indel_len, &mut 0, |e, q| {
                     if q >= junction.0
                         && q < junction.1
-                        && !bam_io::in_primer_end(contig_primers, span, e.start as u64)
+                        && !bam_io::in_primer_mask(primer_mask, e.start as u64)
                     {
                         events.extend(left_aligned(&e, seq));
                     }
@@ -939,7 +941,7 @@ pub(crate) fn haplotype_linkage_batch(
                         break;
                     }
                     if (e.end() as i64) < last
-                        && !bam_io::in_primer_end(contig_primers, span, e.start as u64)
+                        && !bam_io::in_primer_mask(primer_mask, e.start as u64)
                     {
                         read_indels.push((k, usize::from(events.binary_search(e).is_ok())));
                     }
@@ -1201,6 +1203,7 @@ pub(crate) fn snv_haplotype_linkage_batch(
             } else {
                 bam_io::aligned_span(&record)
             };
+            let primer_mask = bam_io::primer_mask_for_record(contig_primers, &record, span, cfg.reads == ReadKind::Long);
             let junction = bam_io::junction_bounds(&record);
             let (read_seq, qualities) = (record.seq(), record.qual());
             let (mut ref_pos, mut query_pos) = (record.pos().max(0) as usize, 0usize);
@@ -1214,7 +1217,7 @@ pub(crate) fn snv_haplotype_linkage_batch(
                             if p >= end {
                                 break;
                             }
-                            if bam_io::in_primer_end(contig_primers, span, p as u64) {
+                            if bam_io::in_primer_mask(primer_mask, p as u64) {
                                 continue;
                             }
                             let q = query_pos + (p - start);

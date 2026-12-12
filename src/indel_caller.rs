@@ -1160,6 +1160,7 @@ fn gather(
         }
         let end = reference_end(&record);
         let span = (pos.max(0) as u64, end.max(0) as u64);
+        let primer_mask = bam_io::primer_mask_for_record(contig_primers, &record, span, long_reads);
         while next < order.len() && loci[order[next]].first < end {
             active.push(order[next]);
             next += 1;
@@ -1177,7 +1178,7 @@ fn gather(
                         .candidate
                         .span_end
                         .max(locus.candidate.event.start + 1))
-                    .any(|p| bam_io::in_primer_end(contig_primers, span, p as u64))
+                    .any(|p| bam_io::in_primer_mask(primer_mask, p as u64))
             {
                 continue;
             }
@@ -1340,6 +1341,7 @@ fn observe_combinations<'a>(
         } else {
             bam_io::aligned_span(&record)
         };
+        let primer_mask = bam_io::primer_mask_for_record(contig_primers, &record, span, long_reads);
         let junction = if long_reads {
             bam_io::junction_bounds(&record)
         } else {
@@ -1375,7 +1377,7 @@ fn observe_combinations<'a>(
                 cigar_events_at(&record, chunk.seq, cfg.max_indel_len, &mut 0, |e, q| {
                     if q >= junction.0
                         && q < junction.1
-                        && !bam_io::in_primer_end(contig_primers, span, e.start as u64)
+                        && !bam_io::in_primer_mask(primer_mask, e.start as u64)
                     {
                         if let Some(e) = left_aligned(&e, chunk.seq) {
                             if let Ok(k) = all.binary_search_by(|c| c.event.cmp(&e)) {

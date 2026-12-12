@@ -125,7 +125,7 @@ pub(crate) fn check_controls(
     let mut kept = Vec::with_capacity(records.len());
     for (pos, reference, alternate, mut line) in records {
         if line.split('\t').nth(6) == Some("PASS") {
-            let primer = ctx.primers.interval(id, pos - 1);
+            let contig_primers = ctx.primers.of_contig(id);
             let mut seen = Vec::with_capacity(controls.len());
             for control in controls.iter_mut() {
                 seen.push(control::snv_counts(
@@ -133,7 +133,7 @@ pub(crate) fn check_controls(
                     id,
                     pos - 1,
                     alternate.as_bytes()[0],
-                    primer,
+                    contig_primers,
                     cfg,
                 )?);
             }
