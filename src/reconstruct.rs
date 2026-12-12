@@ -3485,18 +3485,20 @@ fn normalized_deletions(pileup: &HapPileup, ref_seq: &[u8]) -> HashMap<(i64, Vec
     out
 }
 
-/// The PASS small indels (left out of phasing) that this block's rows carry: on a row when at
-/// least half of its reads over the indel show it (and at least `min_depth`), and another row
-/// with `min_depth` reads over it shows it in at most that share less 0.4.
+/// The PASS small indels (left out of phasing) that `rows[target_range]` carry: on a row when
+/// at least `min_depth` reads over the indel show it and either its share reaches
+/// [`CONSENSUS_MIN_FRACTION`] (fixed/consensus) or its share is at least 0.5 and another row on the
+/// same contig with `min_depth` reads over it shows it in at most that share less 0.4.
 fn carried_read_indels<'a>(
     ref_seq: &[u8],
     contig: &str,
     read_indels: &'a [Site],
-    rows: &[HapPileup],
+    rows: &[&HapPileup],
+    target_range: std::ops::Range<usize>,
     min_depth: usize,
 ) -> Vec<Vec<&'a Site>> {
-    let mut carried = vec![Vec::new(); rows.len()];
-    if rows.len() < 2 {
+    let mut carried = vec![Vec::new(); target_range.len()];
+    if rows.is_empty() || target_range.is_empty() {
         return carried;
     }
     let covered = |p: usize| rows.iter().any(|r| r.at(p).depth as usize >= min_depth);
@@ -3521,17 +3523,20 @@ fn carried_read_indels<'a>(
             .collect();
         let share =
             |(c, d): (u32, u32)| (d as usize >= min_depth).then(|| f64::from(c) / f64::from(d));
-        for (r, &(c, d)) in support.iter().enumerate() {
+        for (local_idx, r) in target_range.clone().enumerate() {
+            let (c, d) = support[r];
             let Some(s_r) = share((c, d)) else { continue };
-            if (c as usize) < min_depth || s_r < 0.5 {
+            if (c as usize) < min_depth {
                 continue;
             }
-            let contrast = support
-                .iter()
-                .enumerate()
-                .any(|(o, &sd)| o != r && share(sd).is_some_and(|s_o| s_o <= s_r - 0.4));
-            if contrast {
-                carried[r].push(site);
+            let fixed = s_r >= CONSENSUS_MIN_FRACTION;
+            let contrast = s_r >= 0.5
+                && support
+                    .iter()
+                    .enumerate()
+                    .any(|(o, &sd)| o != r && share(sd).is_some_and(|s_o| s_o <= s_r - 0.4));
+            if fixed || contrast {
+                carried[local_idx].push(site);
             }
         }
     }
@@ -3547,14 +3552,19 @@ fn build_consensus_sequence(
     min_frac: f64,
     read_indels: &[&Site],
 ) -> ConsensusSeq {
-    let site_first = (block_sites[0].pos0.max(0) as usize).min(ref_seq.len());
-    let site_last_end = block_sites
-        .iter()
-        .map(|s| s.pos0.max(0) as usize + s.reference.len())
-        .max()
-        .unwrap_or(site_first + 1)
-        .max(site_first)
-        .min(ref_seq.len());
+    let (site_first, site_last_end) = if block_sites.is_empty() {
+        (0usize, ref_seq.len())
+    } else {
+        let first = (block_sites[0].pos0.max(0) as usize).min(ref_seq.len());
+        let last_end = block_sites
+            .iter()
+            .map(|s| s.pos0.max(0) as usize + s.reference.len())
+            .max()
+            .unwrap_or(first + 1)
+            .max(first)
+            .min(ref_seq.len());
+        (first, last_end)
+    };
 
     let mut ext_start = site_first;
     while ext_start > 0 && pileup.at(ext_start - 1).depth as usize >= min_depth {
@@ -3567,10 +3577,19 @@ fn build_consensus_sequence(
     // Where the haplotype's own reads end, `N` with an isolated modelled base at each called
     // site says nothing the table does not: the sequence stops there.
     let covered = |p: usize| pileup.at(p).depth as usize >= min_depth;
-    if let Some(first) = (ext_start..ext_end).find(|&p| covered(p)) {
-        let last = (first..ext_end).rev().find(|&p| covered(p)).expect("first is covered");
-        (ext_start, ext_end) = (first, last + 1);
-    }
+    let Some(first) = (ext_start..ext_end).find(|&p| covered(p)) else {
+        return ConsensusSeq {
+            seq: Vec::new(),
+            ext_start: 0,
+            ext_end: 0,
+            median_depth: 0,
+            n_ambig: 0,
+            uncalled_diffs: 0,
+            conflicts: 0,
+        };
+    };
+    let last = (first..ext_end).rev().find(|&p| covered(p)).expect("first is covered");
+    (ext_start, ext_end) = (first, last + 1);
 
     let mut depths: Vec<u32> = (ext_start..ext_end).map(|p| pileup.at(p).depth).collect();
     depths.sort_unstable();
@@ -3816,6 +3835,17 @@ fn build_consensus_sequence(
                 if !nearby {
                     return false;
                 }
+                let dom_norm = (ds as i64, ref_seq[ds..de].to_ascii_uppercase());
+                let dom_cnt = del_count_for(&dom_norm);
+                let dom_depth = (ds.min(as_)..de.max(ae))
+                    .map(|p| pileup.at(p).depth as usize)
+                    .max()
+                    .unwrap_or(0);
+                if dom_depth >= min_depth
+                    && ((dom_cnt + g.total_count) as f64) > 1.2 * dom_depth as f64
+                {
+                    return false;
+                }
                 if (ae - as_) == (de - ds) {
                     return true;
                 }
@@ -3835,8 +3865,9 @@ fn build_consensus_sequence(
                     .iter()
                     .map(|b| b.to_ascii_uppercase())
                     .collect();
-                crate::indel_model::edit_distance(&with_c, &with_dom)
-                    < crate::indel_model::edit_distance(&with_c, &reference)
+                let ed_dom = crate::indel_model::edit_distance(&with_c, &with_dom);
+                let ed_ref = crate::indel_model::edit_distance(&with_c, &reference);
+                ed_dom < ed_ref && ed_dom <= 2 && ed_dom < (ae - as_).min(de - ds)
             });
         if suppresses_active {
             suppressed_groups[gi] = true;
@@ -3847,7 +3878,7 @@ fn build_consensus_sequence(
     // Reads can supply a deletion the model left out, including one it phased as absent and one
     // over called substitutions (the model's state there was inferred, since the reads have no
     // base); an active called deletion it overlaps, or an active called insertion inside it, stays.
-    let mut uncalled_candidates: Vec<(usize, usize, u32, usize)> = Vec::new();
+    let mut uncalled_candidates: Vec<(usize, usize, u32, usize, bool)> = Vec::new();
     for (gi, g) in del_groups.iter().enumerate() {
         if suppressed_groups[gi] {
             continue;
@@ -3873,20 +3904,52 @@ fn build_consensus_sequence(
             .map(|p| pileup.at(p).depth as usize)
             .max()
             .unwrap_or(0);
-        if ev_depth >= min_depth
-            && (g.total_count as usize) >= min_depth
-            && (g.total_count as f64 / ev_depth as f64) >= min_frac
-        {
-            uncalled_candidates.push((as_, ae, g.total_count, gi));
+        if ev_depth < min_depth || (g.total_count as usize) < min_depth {
+            continue;
+        }
+        let frac = g.total_count as f64 / ev_depth as f64;
+        let exact = frac >= min_frac;
+        // Beside an active called deletion that this haplotype's reads do not carry together with
+        // the group (they show one or the other), the group is that deletion written another way.
+        let near_active = active_called_dels.iter().any(|&(ds, de)| {
+            if !(as_ <= de + SHIFT_GUARD && ae + SHIFT_GUARD >= ds) {
+                return false;
+            }
+            let dom_cnt = del_count_for(&(ds as i64, ref_seq[ds..de].to_ascii_uppercase()));
+            let dom_depth = (ds.min(as_)..de.max(ae))
+                .map(|p| pileup.at(p).depth as usize)
+                .max()
+                .unwrap_or(0);
+            !(dom_depth >= min_depth && ((dom_cnt + g.total_count) as f64) > 1.2 * dom_depth as f64)
+        });
+        let modal_clustered = !exact
+            && !near_active
+            && frac >= 0.50
+            && (as_..ae).all(|p| pileup.at(p).depth as usize >= min_depth)
+            && {
+                let mut min_del_frac = 1.0f64;
+                let mut sum_del_frac = 0.0f64;
+                let len = (ae - as_) as f64;
+                for p in as_..ae {
+                    let c = pileup.at(p);
+                    let df = c.del as f64 / c.depth as f64;
+                    min_del_frac = min_del_frac.min(df);
+                    sum_del_frac += df;
+                }
+                min_del_frac >= 0.70 && (sum_del_frac / len) >= min_frac
+            };
+        if exact || modal_clustered {
+            uncalled_candidates.push((as_, ae, g.total_count, gi, exact));
         }
     }
     uncalled_candidates.sort_by(|a, b| {
-        b.2.cmp(&a.2)
+        b.4.cmp(&a.4)
+            .then_with(|| b.2.cmp(&a.2))
             .then_with(|| a.0.cmp(&b.0))
             .then_with(|| (b.1 - b.0).cmp(&(a.1 - a.0)))
     });
     let mut selected_uncalled_dels: Vec<(usize, usize)> = Vec::new();
-    for (as_, ae, _, gi) in uncalled_candidates {
+    for (as_, ae, _, gi, _) in uncalled_candidates {
         if selected_uncalled_dels.iter().any(|&(s, e)| as_ < e && ae > s) {
             continue;
         }
@@ -4217,6 +4280,7 @@ fn merge_states(into: &mut SparseStates, add: &[(usize, u8)]) {
 #[allow(clippy::too_many_arguments)]
 fn assign_reads_and_consensus(
     bam: &mut bam::IndexedReader,
+    contig_order: &[String],
     reference: &HashMap<String, Vec<u8>>,
     primers: &crate::reference::Intervals,
     sites: &[Site],
@@ -4540,12 +4604,14 @@ fn assign_reads_and_consensus(
         let primary_hap = primary[row.read]
             .filter(|&p| p != i)
             .and_then(|p| rows[p].hap.map(|h| (rows[p].block_idx, h)));
-        // Long reads: a molecule builds another block's consensus only where that haplotype is
-        // the same as its primary one (a one-row block otherwise takes in its close relatives).
+        // Long reads: a molecule builds another block's consensus only where it shares at least
+        // one allele with that haplotype and matches it there (so disjoint blocks do not leak
+        // reads across haplotypes).
         let agrees = |h: usize| {
             primary_hap.is_none_or(|(pb, ph)| {
                 if cfg.reads.long_reads {
-                    shared_alleles(&blocks[pb], ph, &blocks[row.block_idx], h).1 == 0
+                    let (shared, diff) = shared_alleles(&blocks[pb], ph, &blocks[row.block_idx], h);
+                    shared > 0 && diff == 0
                 } else {
                     !haplotypes_contradict(&blocks[pb], ph, &blocks[row.block_idx], h)
                 }
@@ -4598,7 +4664,7 @@ fn assign_reads_and_consensus(
                 .collect()
         })
         .collect();
-    if let Some(model) = run_model {
+    if let Some(ref model) = run_model {
         for (k, set) in fasta_sets.iter().enumerate() {
             for (b, block) in set.blocks.iter().enumerate() {
                 let tid = header
@@ -4652,6 +4718,71 @@ fn assign_reads_and_consensus(
             }
         }
     }
+    // Clonal / pure contigs with zero reconstructed blocks emit one 100%-share consensus record.
+    let mut clonal_records: Vec<(String, ConsensusSeq, usize)> = Vec::new();
+    let contigs_with_blocks: HashSet<&str> = blocks.iter().map(|b| b.contig.as_str()).collect();
+    let mut mol_scratch = Vec::new();
+    for contig in contig_order {
+        if contigs_with_blocks.contains(contig.as_str()) {
+            continue;
+        }
+        let Some(tid) = header.tid(contig.as_bytes()) else {
+            continue;
+        };
+        let Some(raw_seq) = reference.get(contig) else {
+            continue;
+        };
+        let upper_seq = raw_seq.to_ascii_uppercase();
+        if upper_seq.is_empty() {
+            continue;
+        }
+        let mut pileup = HapPileup::default();
+        if let Some(ref model) = run_model {
+            pileup.run_model = Some((model.clone(), tid));
+        }
+        let mut seen_mols: HashSet<u128> = HashSet::new();
+        bam.fetch((tid, 0, upper_seq.len() as i64))?;
+        for result in bam.records() {
+            let rec = result?;
+            if crate::bam_io::is_unusable(&rec, cfg.reads.min_mapq, cfg.reads.exclude_duplicates) {
+                continue;
+            }
+            seen_mols.insert(crate::read_identity::molecule_key(&mut mol_scratch, &rec));
+            accumulate_read(
+                &rec,
+                &upper_seq,
+                contig,
+                &cfg.reads,
+                primers,
+                (i64::MIN, i64::MAX),
+                &mut pileup,
+            );
+        }
+        if seen_mols.is_empty() {
+            continue;
+        }
+        let carried = carried_read_indels(
+            &upper_seq,
+            contig,
+            read_indels,
+            &[&pileup],
+            0..1,
+            CONSENSUS_MIN_DEPTH,
+        );
+        let cons = build_consensus_sequence(
+            &upper_seq,
+            &[],
+            &[],
+            &pileup,
+            CONSENSUS_MIN_DEPTH,
+            CONSENSUS_MIN_FRACTION,
+            &carried[0],
+        );
+        if !cons.seq.is_empty() {
+            clonal_records.push((contig.clone(), cons, seen_mols.len()));
+        }
+    }
+
     for (k, set) in fasta_sets.iter().enumerate() {
         let fasta_path = set.fasta.expect("only tables with a FASTA");
         let mut w = std::io::BufWriter::new(
@@ -4672,8 +4803,25 @@ fn assign_reads_and_consensus(
                 .min(seq.len());
             let inf = block.total.round() as usize;
             let n_sites = block_sites.len();
-            let rows = &pileups[k][block_idx];
-            let carried = carried_read_indels(seq, &block.contig, read_indels, rows, CONSENSUS_MIN_DEPTH);
+            let mut contig_rows: Vec<&HapPileup> = Vec::new();
+            let mut target_start = 0usize;
+            for (ob, ob_block) in set.blocks.iter().enumerate() {
+                if ob_block.contig == block.contig {
+                    if ob == block_idx {
+                        target_start = contig_rows.len();
+                    }
+                    contig_rows.extend(pileups[k][ob].iter());
+                }
+            }
+            let target_end = target_start + pileups[k][block_idx].len();
+            let carried = carried_read_indels(
+                seq,
+                &block.contig,
+                read_indels,
+                &contig_rows,
+                target_start..target_end,
+                CONSENSUS_MIN_DEPTH,
+            );
             for (rank, (bits, freq, rlo, rhi)) in block.rows.iter().enumerate() {
                 let rank_num = block.id(rank) + 1;
                 let mol = (freq * block.total).round() as usize;
@@ -4705,6 +4853,18 @@ fn assign_reads_and_consensus(
                 );
                 write_fasta_record(&mut w, &hdr, &cons.seq)?;
             }
+        }
+        for (contig, cons, n_reads) in &clonal_records {
+            let ext_first = cons.ext_start + 1;
+            let ext_last = cons.ext_end;
+            let hdr = format!(
+                "b1_H1 contig={contig} span={ext_first}..{ext_last} sites_span=0..0 frequency=1.000000 ci=1.000000..1.000000 molecules={n_reads} informative_molecules={n_reads} assigned_reads={n_reads} median_depth={} n_sites=0 n_ambig={} uncalled_diffs={} conflicts={}",
+                cons.median_depth,
+                cons.n_ambig,
+                cons.uncalled_diffs,
+                cons.conflicts,
+            );
+            write_fasta_record(&mut w, &hdr, &cons.seq)?;
         }
         w.flush()?;
     }
@@ -5260,7 +5420,7 @@ pub fn run(
         bail!("--error-rate must be greater than 0 and less than 1");
     }
     let threads = cfg.threads.max(1);
-    let (_, reference) = crate::reference::read_fasta(reference_path)?;
+    let (order, reference) = crate::reference::read_fasta(reference_path)?;
     let primers = match &cfg.reads.primers {
         Some(path) => crate::reference::Intervals::read(path, &reference)?,
         None => crate::reference::Intervals::default(),
@@ -5495,6 +5655,7 @@ pub fn run(
     if cfg.read_assignments.is_some() || sets.iter().any(|set| set.fasta.is_some()) {
         assign_reads_and_consensus(
             &mut bam,
+            &order,
             &reference,
             &primers,
             &sites,
@@ -6339,6 +6500,7 @@ mod tests {
         let mut summary = ReconstructSummary::default();
         assign_reads_and_consensus(
             &mut bam,
+            &[],
             &reference,
             &crate::reference::Intervals::default(),
             &sites,
@@ -6704,6 +6866,7 @@ mod tests {
         let mut single_summary = ReconstructSummary::default();
         assign_reads_and_consensus(
             &mut single_bam,
+            &[],
             &single_ref,
             &crate::reference::Intervals::default(),
             &single_sites,
@@ -6759,6 +6922,7 @@ mod tests {
         let mut multi_summary = ReconstructSummary::default();
         assign_reads_and_consensus(
             &mut multi_bam,
+            &[],
             &single_ref,
             &crate::reference::Intervals::default(),
             &single_sites,
@@ -7896,9 +8060,291 @@ mod tests {
         rec.set_pos(0);
         let mut c = cfg();
         c.reads.long_reads = true;
-        let mut pileup = HapPileup::default();
+        let pileup = HapPileup::default();
         let primers = crate::reference::Intervals::default();
+        let mut pileup = pileup;
         accumulate_read(&rec, ref_seq, "c", &c.reads, &primers, (i64::MIN, i64::MAX), &mut pileup);
         assert_eq!(pileup.insertion_count(20, b"TA"), 1);
+    }
+
+    #[test]
+    fn shift_guard_keeps_distinct_nearby_cooccurring_deletion() {
+        let ref_seq = b"ACGTTTAAAGTACTTGATGCAGTCGATCGATCGATCGATCGATCGATCGA";
+        // Active 3-bp deletion at [4, 7) ("TTT") co-occurs with uncalled 8-bp deletion at [10, 18) ("GTACTTGA").
+        let mut pileup = HapPileup::default();
+        pileup.cover(0, ref_seq.len());
+        for (p, c) in pileup.counts.iter_mut().enumerate() {
+            c.depth = 100;
+            c.bases[base_slot(ref_seq[p]).unwrap()] = 100;
+        }
+        for p in 4..7 {
+            pileup.counts[p].bases = [0; 4];
+            pileup.counts[p].del = 95;
+        }
+        for p in 10..18 {
+            pileup.counts[p].bases = [0; 4];
+            pileup.counts[p].del = 94;
+        }
+        for _ in 0..95 {
+            pileup.add_deletion(4, 7);
+        }
+        for _ in 0..94 {
+            pileup.add_deletion(10, 18);
+        }
+        let sites = vec![Site {
+            contig: "c".into(),
+            pos0: 3,
+            reference: ref_seq[3..7].to_vec(),
+            alt: vec![ref_seq[3]],
+            kind: haplotype::Kind::Del,
+            event: (4, ref_seq[4..7].to_vec()),
+            siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
+            af: None,
+        }];
+        let cons = build_consensus_sequence(ref_seq, &sites, &[1], &pileup, 5, 0.8, &[]);
+        let expected = [&ref_seq[..4], &ref_seq[7..10], &ref_seq[18..]].concat();
+        assert_eq!(cons.seq, expected);
+        assert_eq!(cons.n_ambig, 0);
+    }
+
+    #[test]
+    fn modal_clustered_uncalled_deletion_is_applied_across_shifted_spans() {
+        let ref_seq = b"ACGTACGTCTAGCTAGGACTCCTAGCTAGCTGACTGATCGTAGCTGATCGTA";
+        let mut pileup = HapPileup::default();
+        pileup.cover(0, ref_seq.len());
+        for (p, c) in pileup.counts.iter_mut().enumerate() {
+            c.depth = 100;
+            c.bases[base_slot(ref_seq[p]).unwrap()] = 100;
+        }
+        // Modal 6-bp deletion [20, 26) at 75% exact + shifted 7-bp/5-bp spans so per-base del >= 85%.
+        for p in 20..26 {
+            pileup.counts[p].bases = [0; 4];
+            pileup.counts[p].del = 90;
+        }
+        for _ in 0..75 {
+            pileup.add_deletion(20, 26);
+        }
+        for _ in 0..15 {
+            pileup.add_deletion(19, 26);
+        }
+        let sites = vec![Site {
+            contig: "c".into(),
+            pos0: 5,
+            reference: vec![ref_seq[5]],
+            alt: vec![alt_of(ref_seq[5])],
+            kind: haplotype::Kind::Snv,
+            event: (0, Vec::new()),
+            siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
+            af: None,
+        }];
+        let cons = build_consensus_sequence(ref_seq, &sites, &[0], &pileup, 5, 0.8, &[]);
+        let expected = [&ref_seq[..20], &ref_seq[26..]].concat();
+        assert_eq!(cons.seq, expected);
+        assert_eq!(cons.n_ambig, 0);
+    }
+
+    #[test]
+    fn carried_read_indels_supports_cross_block_contrast_and_fixed_indels() {
+        let ref_seq = b"ACGTACGTACGTACGTACGTACGTACGTACGT";
+        let ins_site = Site {
+            contig: "c".into(),
+            pos0: 9,
+            reference: b"T".to_vec(),
+            alt: b"TA".to_vec(),
+            kind: haplotype::Kind::Ins,
+            event: (10, b"A".to_vec()),
+            siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
+            af: None,
+        };
+        let fixed_site = Site {
+            contig: "c".into(),
+            pos0: 19,
+            reference: b"T".to_vec(),
+            alt: b"TG".to_vec(),
+            kind: haplotype::Kind::Ins,
+            event: (20, b"G".to_vec()),
+            siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
+            af: None,
+        };
+        let mut p_block1 = HapPileup::default();
+        p_block1.cover(0, ref_seq.len());
+        for c in &mut p_block1.counts {
+            c.depth = 20;
+        }
+        p_block1.insertions.insert(10, vec![(b"A".to_vec(), 12)]); // 60% -> needs cross-block contrast
+        p_block1.insertions.insert(20, vec![(b"G".to_vec(), 17)]); // 85% -> fixed/consensus
+
+        let mut p_block2_other = HapPileup::default();
+        p_block2_other.cover(0, ref_seq.len());
+        for c in &mut p_block2_other.counts {
+            c.depth = 20;
+        }
+        let read_indels = [ins_site, fixed_site];
+        // When passed only p_block1, fixed_site (85%) passes, ins_site (60%) lacks contrast.
+        let single = carried_read_indels(ref_seq, "c", &read_indels, &[&p_block1], 0..1, 5);
+        assert_eq!(single[0].len(), 1);
+        assert_eq!(single[0][0].event.0, 20);
+        // With p_block2_other across blocks on the same contig, both pass.
+        let cross = carried_read_indels(
+            ref_seq,
+            "c",
+            &read_indels,
+            &[&p_block1, &p_block2_other],
+            0..1,
+            5,
+        );
+        assert_eq!(cross[0].len(), 2);
+    }
+
+    #[test]
+    fn clonal_contig_with_zero_sites_emits_consensus_fasta() {
+        use rust_htslib::bam::{
+            header::{Header, HeaderRecord},
+            record::{Cigar, CigarString, Record},
+            Format, Writer,
+        };
+        let dir = std::env::temp_dir().join(format!("minorcall_clonal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ref_seq: Vec<u8> = b"ACGTACGTAC".iter().copied().cycle().take(120).collect();
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(
+            &ref_path,
+            format!(">ctg\n{}\n", std::str::from_utf8(&ref_seq).unwrap()),
+        )
+        .unwrap();
+        let vcf_path = dir.join("calls.vcf");
+        std::fs::write(
+            &vcf_path,
+            "##fileformat=VCFv4.2\n##contig=<ID=ctg,length=120>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        )
+        .unwrap();
+        let mut header = Header::new();
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "ctg").push_tag(b"LN", 120);
+        header.push_record(&sq);
+        let bam_path = dir.join("reads.bam");
+        {
+            let mut writer = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+            for i in 0..20 {
+                let mut rec = Record::new();
+                rec.set(
+                    format!("r{i}").as_bytes(),
+                    Some(&CigarString(vec![Cigar::Match(120)])),
+                    &ref_seq,
+                    &vec![30u8; 120],
+                );
+                rec.set_tid(0);
+                rec.set_pos(0);
+                rec.set_mapq(60);
+                writer.write(&rec).unwrap();
+            }
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        let out_tsv = dir.join("hap.tsv");
+        let out_fa = dir.join("cons.fa");
+        let mut c = cfg();
+        c.reads.long_reads = true;
+        c.fasta = Some(out_fa.clone());
+        c.fasta_mode = FastaMode::Consensus;
+        let summary = run(&ref_path, &bam_path, &vcf_path, &out_tsv, &c).unwrap();
+        assert_eq!(summary.components, 0);
+        let fastas = read_fasta_records(&out_fa);
+        assert_eq!(fastas.len(), 1);
+        assert!(fastas[0].0.contains("contig=ctg") && fastas[0].0.contains("frequency=1.000000"));
+        assert_eq!(fastas[0].1.as_bytes(), ref_seq.as_slice());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modal_clustered_uncalled_deletion_guard_respects_cooccurrence() {
+        // Unique flanking bases around [15..20) (ATGCA) and [22..26) (CTGA) prevent left-shift.
+        let ref_seq = b"ACGTACGTACGTACGATGCATTCTGATTACGTACGTACGTACGTACGTACGT";
+        let called_site = Site {
+            contig: "c".into(),
+            pos0: 14,
+            reference: ref_seq[14..20].to_vec(),
+            alt: vec![ref_seq[14]],
+            kind: haplotype::Kind::Del,
+            event: (15, ref_seq[15..20].to_vec()),
+            siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
+            af: None,
+        };
+        let make_pileup = |called_n: u32, modal_n: u32, shifted_n: u32| {
+            let mut pileup = HapPileup::default();
+            pileup.cover(0, ref_seq.len());
+            for (p, c) in pileup.counts.iter_mut().enumerate() {
+                c.depth = 100;
+                c.bases[base_slot(ref_seq[p]).unwrap()] = 100;
+            }
+            for p in 15..20 {
+                pileup.counts[p].bases = [0; 4];
+                pileup.counts[p].del = called_n;
+            }
+            for _ in 0..called_n {
+                pileup.add_deletion(15, 20);
+            }
+            for p in 22..26 {
+                pileup.counts[p].bases = [0; 4];
+                pileup.counts[p].del = modal_n + shifted_n;
+            }
+            for _ in 0..modal_n {
+                pileup.add_deletion(22, 26);
+            }
+            for _ in 0..shifted_n {
+                pileup.add_deletion(21, 26);
+            }
+            pileup
+        };
+
+        // Alternative placement (45 + 60 <= 120): modal [22, 26) is blocked beside active [15, 20).
+        let excl = make_pileup(45, 60, 25);
+        let cons_excl = build_consensus_sequence(
+            ref_seq,
+            std::slice::from_ref(&called_site),
+            &[1],
+            &excl,
+            5,
+            0.8,
+            &[],
+        );
+        assert_eq!(
+            cons_excl.seq,
+            [&ref_seq[..15], &ref_seq[20..]].concat(),
+            "alternative deletion near called [15, 20) must not be double-deleted"
+        );
+
+        // Co-occurring deletion (95 + 75 > 120): modal [22, 26) is still applied alongside [15, 20).
+        let coocc = make_pileup(95, 75, 15);
+        let cons_coocc = build_consensus_sequence(
+            ref_seq,
+            std::slice::from_ref(&called_site),
+            &[1],
+            &coocc,
+            5,
+            0.8,
+            &[],
+        );
+        assert_eq!(
+            cons_coocc.seq,
+            [&ref_seq[..15], &ref_seq[20..22], &ref_seq[26..]].concat(),
+            "distinct co-occurring deletion beside [15, 20) must be kept"
+        );
     }
 }
