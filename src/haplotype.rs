@@ -57,7 +57,7 @@ pub struct HaplotypeConfig {
     /// ...and they are at least this fraction of the informative molecules.
     pub min_haplotype_fraction: f64,
     /// Long reads (nanopore): bases beside the join of a split read and substitutions within
-    /// [`NEAR_INDEL`] bases of an indel of the read are not used.
+    /// `NEAR_INDEL` bases of an indel of the read are not used.
     pub long_reads: bool,
     /// BED of primer intervals: the bases of a read that starts or ends in one are the primer, not
     /// the template, and are not used.
@@ -216,10 +216,18 @@ pub(crate) fn load_sites(
         for (alt_idx, alt) in alleles.iter().skip(1).enumerate() {
             let alt = alt.to_ascii_uppercase();
             summary.sites += 1;
-            let in_range = (pos0 as usize + reference_allele.len()) <= seq.len()
+            let valid_bases = reference_allele
+                .iter()
+                .all(|&b| crate::reference::is_acgt(b))
+                && alt.iter().all(|&b| crate::reference::is_acgt(b));
+            let in_range = pos0 >= 0
+                && usize::try_from(pos0)
+                    .ok()
+                    .and_then(|p| p.checked_add(reference_allele.len()))
+                    .is_some_and(|end| end <= seq.len())
                 && seq[pos0 as usize..pos0 as usize + reference_allele.len()]
                     .eq_ignore_ascii_case(&reference_allele);
-            let (kind, event) = if !in_range {
+            let (kind, event) = if !in_range || !valid_bases {
                 (None, (0, Vec::new()))
             } else if reference_allele.len() == 1 && alt.len() == 1 {
                 (Some(Kind::Snv), (0, Vec::new()))
@@ -234,6 +242,21 @@ pub(crate) fn load_sites(
                 (
                     Some(Kind::Del),
                     normalize_event(seq, pos0 + 1, reference_allele[1..].to_vec()),
+                )
+            } else if pos0 == 0
+                && reference_allele.len() == 1
+                && alt.len() > 1
+                && alt.last() == Some(&reference_allele[0])
+            {
+                (Some(Kind::Ins), (0, alt[..alt.len() - 1].to_vec()))
+            } else if pos0 == 0
+                && alt.len() == 1
+                && reference_allele.len() > 1
+                && reference_allele.last() == Some(&alt[0])
+            {
+                (
+                    Some(Kind::Del),
+                    (0, reference_allele[..reference_allele.len() - 1].to_vec()),
                 )
             } else {
                 (None, (0, Vec::new()))
@@ -576,9 +599,9 @@ struct CachedRead {
     /// The read name, hashed: reads of one molecule share it.
     key: u128,
     /// Index of the first allele described, and where its states sit in the cache's arena.
-    first: u32,
-    offset: u32,
-    len: u16,
+    first: usize,
+    offset: usize,
+    len: usize,
 }
 
 /// The usable reads of one stretch of a contig with their state at every allele they can bear on,
@@ -648,6 +671,7 @@ impl ReadCache {
         let mut reads = Vec::new();
         let mut arena: Vec<u8> = Vec::new();
         let mut states: Vec<u8> = Vec::new();
+        let mut mol_scratch: Vec<u8> = Vec::new();
         for rec in bam.records() {
             let rec = rec?;
             if bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
@@ -672,10 +696,10 @@ impl ReadCache {
             reads.push(CachedRead {
                 start: start as i32,
                 end: end as i32,
-                key: crate::read_identity::name_key(rec.qname()),
-                first: (from + first) as u32,
-                offset: arena.len() as u32,
-                len: states.len() as u16,
+                key: crate::read_identity::molecule_key(&mut mol_scratch, &rec),
+                first: from + first,
+                offset: arena.len(),
+                len: states.len(),
             });
             arena.extend_from_slice(&states);
         }
@@ -711,7 +735,7 @@ impl ReadCache {
     }
 
     fn states(&self, read: &CachedRead) -> &[u8] {
-        &self.arena[read.offset as usize..read.offset as usize + usize::from(read.len)]
+        &self.arena[read.offset..read.offset + read.len]
     }
 }
 
@@ -744,7 +768,7 @@ pub(crate) fn window_molecules(
     let mut states = vec![NA; width];
     for read in cache.overlapping(lo, hi) {
         states.fill(NA);
-        let (first, read_states) = (read.first as usize, cache.states(read));
+        let (first, read_states) = (read.first, cache.states(read));
         let (from_site, to_site) = (first.max(i), (first + read_states.len()).min(j + 1));
         if from_site < to_site {
             states[from_site - i..to_site - i]
@@ -1155,5 +1179,120 @@ mod tests {
         );
         read_states(&comm_ins, &sites, reference, &long_cfg, &primers, &mut state);
         assert_eq!(state, vec![NA]);
+    }
+
+    #[test]
+    fn load_sites_handles_bnd_right_padded_del_and_spanning_star() {
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall_load_sites_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Contig starts with G followed by A so right-padded POS=1 GA->A deletes leading G.
+        let ref_seq = b"GATCGTACGTACGTACGT".to_vec();
+        let vcf_path = dir.join("edge.vcf");
+        std::fs::write(
+            &vcf_path,
+            "##fileformat=VCFv4.2\n\
+             ##contig=<ID=ctg,length=18>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             ctg\t0\t.\tG\tG[ctg:5[\t60\tPASS\t.\n\
+             ctg\t1\t.\tGA\tA\t60\tPASS\t.\n\
+             ctg\t5\t.\tG\tC,*\t60\tPASS\t.\n",
+        )
+        .unwrap();
+        let reference = HashMap::from([("ctg".to_owned(), ref_seq)]);
+        let mut summary = HaplotypeSummary::default();
+        let sites = load_sites(&vcf_path, &reference, &mut summary, true).unwrap();
+        assert_eq!(summary.sites, 4);
+        assert_eq!(summary.unsupported, 2, "POS=0 breakend and * placeholder are unsupported");
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites[0].pos0, 0);
+        assert_eq!(sites[0].kind, Kind::Del);
+        assert_eq!(sites[0].event, (0, b"G".to_vec()));
+        assert_eq!(sites[1].pos0, 4);
+        assert_eq!(sites[1].kind, Kind::Snv);
+        assert_eq!(sites[1].alt, b"C");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_cache_handles_more_than_65535_sites_without_wrapping() {
+        use rust_htslib::bam::{
+            header::{Header, HeaderRecord},
+            record::{Cigar, CigarString},
+            Format, Writer,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall_cache_u16_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let n_sites = 65_536usize;
+        let contig_len = 70_000usize;
+        let ref_seq: Vec<u8> = b"ACGTACGTAC".iter().copied().cycle().take(contig_len).collect();
+        let sites: Vec<Site> = (0..n_sites)
+            .map(|p| Site {
+                contig: "ctg".into(),
+                pos0: p as i64,
+                reference: vec![ref_seq[p]],
+                alt: vec![if ref_seq[p] == b'A' { b'G' } else { b'A' }],
+                kind: Kind::Snv,
+                event: (0, Vec::new()),
+                siblings: Vec::new(),
+                ieq: None,
+                od_frac: None,
+                hrun: None,
+                af: None,
+            })
+            .collect();
+
+        let mut header = Header::new();
+        let mut hd = HeaderRecord::new(b"HD");
+        hd.push_tag(b"VN", "1.6").push_tag(b"SO", "coordinate");
+        header.push_record(&hd);
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "ctg").push_tag(b"LN", contig_len);
+        header.push_record(&sq);
+        let bam_path = dir.join("reads.bam");
+        {
+            let mut writer = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+            let qual = vec![30u8; contig_len];
+            let cigar = CigarString(vec![Cigar::Match(contig_len as u32)]);
+            let mut rec = bam::Record::new();
+            rec.set(b"longread", Some(&cigar), &ref_seq, &qual);
+            rec.set_tid(0);
+            rec.set_pos(0);
+            rec.set_mapq(60);
+            writer.write(&rec).unwrap();
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        let reference = HashMap::from([("ctg".to_owned(), ref_seq)]);
+        let mut bam = bam::IndexedReader::from_path(&bam_path).unwrap();
+        let cfg = HaplotypeConfig {
+            long_reads: true,
+            max_span: 70_000,
+            ..HaplotypeConfig::default()
+        };
+        let cache = ReadCache::build(
+            &mut bam,
+            0,
+            &reference,
+            &sites,
+            0,
+            &cfg,
+            &crate::reference::Intervals::default(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(cache.reads.len(), 1);
+        assert_eq!(cache.states(&cache.reads[0]).len(), n_sites);
+        let mols = window_molecules(&cache, 0, 1, 0, 2);
+        assert_eq!(mols.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

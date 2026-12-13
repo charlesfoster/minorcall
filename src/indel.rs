@@ -84,6 +84,17 @@ pub(crate) fn cigar_events_at(
     reference: &[u8],
     max_len: usize,
     too_long: &mut u64,
+    emit: impl FnMut(Event, usize),
+) {
+    cigar_events_in(record, reference, max_len, None, too_long, emit);
+}
+
+pub(crate) fn cigar_events_in(
+    record: &Record,
+    reference: &[u8],
+    max_len: usize,
+    too_long_window: Option<std::ops::Range<usize>>,
+    too_long: &mut u64,
     mut emit: impl FnMut(Event, usize),
 ) {
     let cigar = record.raw_cigar();
@@ -102,7 +113,9 @@ pub(crate) fn cigar_events_at(
                 let flanked =
                     i > 0 && i + 1 < cigar.len() && aligned(cigar[i - 1]) && aligned(cigar[i + 1]);
                 if flanked && len > max_len {
-                    *too_long += 1;
+                    if too_long_window.as_ref().is_none_or(|w| w.contains(&ref_pos)) {
+                        *too_long += 1;
+                    }
                 } else if flanked && insertion {
                     let bases = sequence.get_or_insert_with(|| record.seq().as_bytes());
                     if let Some(inserted) = bases.get(query_pos..query_pos + len) {

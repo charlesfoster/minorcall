@@ -410,8 +410,8 @@ impl ReadDetection {
 /// reads are short; the read-group platform (`PL:ONT`, `PL:PACBIO`, `PL:ILLUMINA`, when every
 /// read group that has one agrees); a minimap2 preset on a `@PG` command line (`map-ont`, `lr:hq`
 /// for Nanopore, `map-hifi`, `map-pb` for PacBio); a median aligned length over
-/// [`LONG_READ_MIN_MEDIAN`] bases is long; else long when the indel rate reaches
-/// [`LONG_READ_INDELS_PER_BASE`] and the [`RECURRING_POSITIONS`] most frequent indel positions
+/// `LONG_READ_MIN_MEDIAN` bases is long; else long when the indel rate reaches
+/// `LONG_READ_INDELS_PER_BASE` and the `RECURRING_POSITIONS` most frequent indel positions
 /// hold under half of it. Nanopore reads carry 5 to 35 indel errors per aligned kb, short accurate
 /// reads 0.1 to 0.3. The rate counts only indel alleles carried by under half of the sampled reads
 /// spanning them, so a reference far from the sample, whose fixed indels every read shows, does

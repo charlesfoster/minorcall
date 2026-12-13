@@ -467,8 +467,8 @@ fn em_step_parallel(
                             terms[h] = ln_pi[h] + ln_pat[i * k + h];
                         }
                         *lse = log_sum_exp(&terms);
-                        for h in 0..k {
-                            let d = terms[h] - *lse;
+                        for (h, &term) in terms.iter().enumerate() {
+                            let d = term - *lse;
                             if d < cuts[i] {
                                 continue;
                             }
@@ -2971,6 +2971,7 @@ const CONSENSUS_MIN_FRACTION: f64 = 0.80;
 fn mask_deleted_sites(
     bam: &mut bam::IndexedReader,
     sites: &mut Vec<Site>,
+    primers: &crate::reference::Intervals,
     reads: &HaplotypeConfig,
 ) -> Result<usize> {
     use bam::record::Cigar;
@@ -3011,29 +3012,48 @@ fn mask_deleted_sites(
         let (first, last) = (coalesced[0].0, coalesced[coalesced.len() - 1].1);
         let width = last - first + 2;
         let (mut del_diff, mut depth_diff) = (vec![0i64; width], vec![0i64; width]);
-        let add = |diff: &mut [i64], start: usize, end: usize| {
-            let (s, e) = (start.max(first), end.min(last + 1));
-            if s < e {
-                diff[s - first] += 1;
-                diff[e - first] -= 1;
-            }
-        };
+        let contig = std::str::from_utf8(header.tid2name(tid)).unwrap_or("");
+        let primer_intervals = primers.of_contig(contig);
         bam.fetch((tid, first as i64, (last + 1) as i64))?;
         for result in bam.records() {
             let record = result?;
             if crate::bam_io::is_unusable(&record, reads.min_mapq, reads.exclude_duplicates) {
                 continue;
             }
-            let mut pos = record.pos().max(0) as usize;
+            let read_start = record.pos().max(0) as u64;
+            let read_end = record.cigar().end_pos().max(0) as u64;
+            let primer_mask = if primer_intervals.is_empty() {
+                (0, u64::MAX)
+            } else {
+                crate::bam_io::primer_mask_for_record(
+                    primer_intervals,
+                    &record,
+                    (read_start, read_end),
+                    reads.long_reads,
+                )
+            };
+            let mask_lo = usize::try_from(primer_mask.0).unwrap_or(usize::MAX);
+            let mask_hi = usize::try_from(primer_mask.1).unwrap_or(usize::MAX);
+            let add_masked = |diff: &mut [i64], start: usize, end: usize| {
+                let (s, e) = (
+                    start.max(first).max(mask_lo),
+                    end.min(last + 1).min(mask_hi),
+                );
+                if s < e {
+                    diff[s - first] += 1;
+                    diff[e - first] -= 1;
+                }
+            };
+            let mut pos = read_start as usize;
             for op in record.cigar().iter() {
                 match *op {
                     Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => {
-                        add(&mut depth_diff, pos, pos + n as usize);
+                        add_masked(&mut depth_diff, pos, pos + n as usize);
                         pos += n as usize;
                     }
                     Cigar::Del(n) => {
-                        add(&mut depth_diff, pos, pos + n as usize);
-                        add(&mut del_diff, pos, pos + n as usize);
+                        add_masked(&mut depth_diff, pos, pos + n as usize);
+                        add_masked(&mut del_diff, pos, pos + n as usize);
                         pos += n as usize;
                     }
                     Cigar::RefSkip(n) => pos += n as usize,
@@ -3392,10 +3412,17 @@ fn accumulate_read(
     }
 
     for (ins_r, qs, qe) in raw_inserts {
-        if ins_r <= 0 || qe <= qs || qe > seq_bytes.len() || qe > qual.len() || ins_r - 1 < from || ins_r >= to {
+        if ins_r < 0
+            || qe <= qs
+            || qe > seq_bytes.len()
+            || qe > qual.len()
+            || (ins_r > 0 && ins_r - 1 < from)
+            || ins_r < from
+            || ins_r >= to
+        {
             continue;
         }
-        if in_primer_at(ins_r - 1) || in_primer_at(ins_r) {
+        if (ins_r > 0 && in_primer_at(ins_r - 1)) || in_primer_at(ins_r) {
             continue;
         }
         // The inserted bases' mean quality: a read whose insertion has one low base still shows
@@ -4315,8 +4342,9 @@ fn assign_reads_and_consensus(
         .max()
         .unwrap_or(1);
     let margin = cfg.reads.max_span + max_ref + 1;
-    let mut names: Vec<Vec<u8>> = Vec::new();
-    let mut ids: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut names: Vec<(Vec<u8>, Option<String>)> = Vec::new();
+    let mut ids: crate::read_identity::KeyMap<usize> = Default::default();
+    let mut mol_scratch: Vec<u8> = Vec::new();
     let mut states: Vec<u8> = Vec::new();
     let mut informed: SparseStates = Vec::new();
     let spans = block_spans(sites, blocks);
@@ -4404,14 +4432,17 @@ fn assign_reads_and_consensus(
                 if informed.is_empty() {
                     continue;
                 }
-                let read = *read.get_or_insert_with(|| match ids.get(rec.qname()) {
-                    Some(&id) => id,
-                    None => {
+                let read = *read.get_or_insert_with(|| {
+                    let key = crate::read_identity::molecule_key(&mut mol_scratch, &rec);
+                    *ids.entry(key).or_insert_with(|| {
                         let id = names.len();
-                        names.push(rec.qname().to_vec());
-                        ids.insert(rec.qname().to_vec(), id);
+                        let rg = match rec.aux(b"RG") {
+                            Ok(bam::record::Aux::String(s)) => Some(s.to_owned()),
+                            _ => None,
+                        };
+                        names.push((rec.qname().to_vec(), rg));
                         id
-                    }
+                    })
                 });
                 let molecules = &mut block_molecules[b];
                 match by_read[g].entry(read) {
@@ -4556,11 +4587,12 @@ fn assign_reads_and_consensus(
         );
         writeln!(
             w,
-            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches\tprimary\tmosaic"
+            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches\tprimary\tmosaic\tread_group"
         )?;
         for (row, &prim) in rows.iter().zip(&is_primary) {
             let b_num = row.block_idx + 1;
-            let name = String::from_utf8_lossy(&names[row.read]);
+            let (ref raw_name, ref rg) = names[row.read];
+            let name = String::from_utf8_lossy(raw_name);
             let (hap, label) = match row.hap {
                 Some(h) => {
                     let id = blocks[row.block_idx].id(h) + 1;
@@ -4570,7 +4602,7 @@ fn assign_reads_and_consensus(
             };
             writeln!(
                 w,
-                "{name}\t{}\t{b_num}\t{hap}\t{label}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}",
+                "{name}\t{}\t{b_num}\t{hap}\t{label}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}\t{}",
                 blocks[row.block_idx].contig,
                 row.posterior,
                 row.margin,
@@ -4578,6 +4610,7 @@ fn assign_reads_and_consensus(
                 row.mismatches,
                 u8::from(prim),
                 row.hap.map_or(".", |h| sets[0].routes[row.block_idx].labels[h].as_str()),
+                rg.as_deref().unwrap_or("."),
             )?;
         }
         w.flush()?;
@@ -4604,10 +4637,15 @@ fn assign_reads_and_consensus(
         let primary_hap = primary[row.read]
             .filter(|&p| p != i)
             .and_then(|p| rows[p].hap.map(|h| (rows[p].block_idx, h)));
-        // Long reads: a molecule builds another block's consensus only where it shares at least
-        // one allele with that haplotype and matches it there (so disjoint blocks do not leak
-        // reads across haplotypes).
-        let agrees = |h: usize| {
+        // Direct assignment: a molecule phased in this block builds its consensus unless its
+        // primary haplotype contradicts it. Shared reads on long reads additionally require at
+        // least one shared phased allele so disjoint blocks do not leak unphased reads.
+        let agrees_direct = |h: usize| {
+            primary_hap.is_none_or(|(pb, ph)| {
+                !haplotypes_contradict(&blocks[pb], ph, &blocks[row.block_idx], h)
+            })
+        };
+        let agrees_shared = |h: usize| {
             primary_hap.is_none_or(|(pb, ph)| {
                 if cfg.reads.long_reads {
                     let (shared, diff) = shared_alleles(&blocks[pb], ph, &blocks[row.block_idx], h);
@@ -4618,20 +4656,20 @@ fn assign_reads_and_consensus(
             })
         };
         if let Some(h) = row.hap {
-            if agrees(h) {
+            if agrees_direct(h) {
                 assigned_by_block[row.block_idx].insert(row.read, vec![h]);
-            }
-            for (k, set) in fasta_sets.iter().enumerate() {
-                match set.routes[row.block_idx].routes[h].as_slice() {
-                    &[(from, to, o)] if from == i64::MIN && to == i64::MAX => {
-                        assigned_counts[k][row.block_idx][o] += 1
-                    }
-                    pieces => {
-                        let mut built: Vec<usize> = pieces.iter().map(|p| p.2).collect();
-                        built.sort_unstable();
-                        built.dedup();
-                        for o in built {
-                            mosaic_counts[k][row.block_idx][o] += 1;
+                for (k, set) in fasta_sets.iter().enumerate() {
+                    match set.routes[row.block_idx].routes[h].as_slice() {
+                        &[(from, to, o)] if from == i64::MIN && to == i64::MAX => {
+                            assigned_counts[k][row.block_idx][o] += 1
+                        }
+                        pieces => {
+                            let mut built: Vec<usize> = pieces.iter().map(|p| p.2).collect();
+                            built.sort_unstable();
+                            built.dedup();
+                            for o in built {
+                                mosaic_counts[k][row.block_idx][o] += 1;
+                            }
                         }
                     }
                 }
@@ -4641,7 +4679,7 @@ fn assign_reads_and_consensus(
         let alike: Vec<usize> = shared_reads[i]
             .iter()
             .copied()
-            .filter(|&h| agrees(h))
+            .filter(|&h| agrees_shared(h))
             .collect();
         if !alike.is_empty() {
             assigned_by_block[row.block_idx].insert(row.read, alike);
@@ -4698,7 +4736,7 @@ fn assign_reads_and_consensus(
             if crate::bam_io::is_unusable(&rec, cfg.reads.min_mapq, cfg.reads.exclude_duplicates) {
                 continue;
             }
-            let Some(&read) = ids.get(rec.qname()) else {
+            let Some(&read) = ids.get(&crate::read_identity::molecule_key(&mut mol_scratch, &rec)) else {
                 continue;
             };
             let (start, end) = (rec.pos(), rec.cigar().end_pos());
@@ -4789,6 +4827,9 @@ fn assign_reads_and_consensus(
                     cons.uncalled_diffs,
                     cons.conflicts,
                 );
+                if cons.seq.is_empty() {
+                    continue;
+                }
                 write_fasta_record(&mut w, &hdr, &cons.seq)?;
             }
         }
@@ -4851,15 +4892,35 @@ fn write_haplotype_fasta(
                         edits.push((idx, idx + 1, vec![s.alt[0].to_ascii_uppercase()]));
                     }
                 } else if s.alt.len() == 1 && s.reference.len() > 1 {
-                    let start = p + 1 - start0;
-                    let end = (p + s.reference.len() - start0).min(seq.len());
+                    let (start, end) = if s.pos0 == 0
+                        && !s.reference[0].eq_ignore_ascii_case(&s.alt[0])
+                        && s.reference
+                            .last()
+                            .is_some_and(|b| b.eq_ignore_ascii_case(&s.alt[0]))
+                    {
+                        (0, (s.reference.len() - 1).min(seq.len()))
+                    } else {
+                        (
+                            p + 1 - start0,
+                            (p + s.reference.len() - start0).min(seq.len()),
+                        )
+                    };
                     if start < end {
                         edits.push((start, end, Vec::new()));
                     }
                 } else if s.reference.len() == 1 && s.alt.len() > 1 {
-                    let at = p + 1 - start0;
+                    let (at, ins) = if s.pos0 == 0
+                        && !s.alt[0].eq_ignore_ascii_case(&s.reference[0])
+                        && s.alt
+                            .last()
+                            .is_some_and(|b| b.eq_ignore_ascii_case(&s.reference[0]))
+                    {
+                        (0, s.alt[..s.alt.len() - 1].to_ascii_uppercase())
+                    } else {
+                        (p + 1 - start0, s.alt[1..].to_ascii_uppercase())
+                    };
                     if at <= seq.len() {
-                        edits.push((at, at, s.alt[1..].to_ascii_uppercase()));
+                        edits.push((at, at, ins));
                     }
                 }
             }
@@ -5465,7 +5526,7 @@ pub fn run(
         bam.set_threads(threads)?;
     }
     let masked = if cfg.reads.long_reads {
-        mask_deleted_sites(&mut bam, &mut sites, &cfg.reads)?
+        mask_deleted_sites(&mut bam, &mut sites, &primers, &cfg.reads)?
     } else {
         0
     };
@@ -6563,8 +6624,8 @@ mod tests {
         .unwrap();
         // Mosaic reads stay on the mosaic, under its own name, labelled with its pieces.
         let rows = std::fs::read_to_string(&assign).unwrap();
-        assert!(rows.lines().any(|l| l.starts_with("m_00\tctg\t1\tH3\tb1/H3\t") && l.ends_with("\tH1/H2:121-181")));
-        assert!(rows.lines().any(|l| l.starts_with("a_00\tctg\t1\tH1\t") && l.ends_with("\t.")));
+        assert!(rows.lines().any(|l| l.starts_with("m_00\tctg\t1\tH3\tb1/H3\t") && l.ends_with("\tH1/H2:121-181\t.")));
+        assert!(rows.lines().any(|l| l.starts_with("a_00\tctg\t1\tH1\t") && l.ends_with("\t.\t.")));
         // Each genome is built from its own reads and the mosaic reads' stretch it gave: H1 is called
         // up to the last site before the switch and stops past it (its 3 reads alone); H2 throughout.
         let text = std::fs::read_to_string(&fasta).unwrap();
@@ -6738,7 +6799,7 @@ mod tests {
         let a_lines: Vec<&str> = assign.lines().collect();
         assert_eq!(
             a_lines[0],
-            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches\tprimary\tmosaic"
+            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches\tprimary\tmosaic\tread_group"
         );
         assert_eq!(a_lines.len(), 103);
         assert!(a_lines
@@ -6864,7 +6925,8 @@ mod tests {
         };
         let mask = |mut sites: Vec<Site>| {
             let mut mask_bam = bam::IndexedReader::from_path(&bam_path).unwrap();
-            mask_deleted_sites(&mut mask_bam, &mut sites, &c.reads).unwrap();
+            let empty_primers = crate::reference::Intervals::default();
+            mask_deleted_sites(&mut mask_bam, &mut sites, &empty_primers, &c.reads).unwrap();
             sites
                 .iter()
                 .map(|s| (s.kind, s.reference.len()))
@@ -7001,18 +7063,29 @@ mod tests {
         assert!(fields
             .iter()
             .any(|f| f[0] == "h1_00" && f[2] == "2" && f[4] == "unassigned" && f[9] == "0"));
-        let multi_fasta_text = std::fs::read_to_string(&multi_fasta).unwrap();
-        let headers: Vec<&str> = multi_fasta_text
-            .lines()
-            .filter(|l| l.starts_with('>'))
-            .collect();
-        assert_eq!(headers.len(), 5);
-        assert!(headers[0].starts_with(">b1_H1 ") && headers[0].contains("assigned_reads=70 "));
-        assert!(headers[1].starts_with(">b1_H2 ") && headers[1].contains("assigned_reads=30 "));
+        let multi_fasta_records = read_fasta_records(&multi_fasta);
+        assert_eq!(multi_fasta_records.len(), 3);
         assert!(
-            headers[2].contains("assigned_reads=0 ") && headers[3].contains("assigned_reads=0 ")
+            multi_fasta_records[0].0.starts_with("b1_H1 ")
+                && multi_fasta_records[0].0.contains("assigned_reads=70 ")
+                && !multi_fasta_records[0].1.is_empty()
         );
-        assert!(headers[4].starts_with(">b2_H3 ") && headers[4].contains("assigned_reads=30 "));
+        assert!(
+            multi_fasta_records[1].0.starts_with("b1_H2 ")
+                && multi_fasta_records[1].0.contains("assigned_reads=30 ")
+                && !multi_fasta_records[1].1.is_empty()
+        );
+        assert!(
+            multi_fasta_records[2].0.starts_with("b2_H3 ")
+                && multi_fasta_records[2].0.contains("assigned_reads=30 ")
+                && !multi_fasta_records[2].1.is_empty()
+        );
+        assert!(
+            !multi_fasta_records
+                .iter()
+                .any(|(h, _)| h.starts_with("b2_H1 ") || h.starts_with("b2_H2 ")),
+            "uncovered empty haplotypes b2_H1/b2_H2 must be omitted from FASTA"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8288,7 +8361,7 @@ mod tests {
                     format!("r{i}").as_bytes(),
                     Some(&CigarString(vec![Cigar::Match(120)])),
                     &ref_seq,
-                    &vec![30u8; 120],
+                    &[30u8; 120],
                 );
                 rec.set_tid(0);
                 rec.set_pos(0);
@@ -8393,5 +8466,338 @@ mod tests {
             [&ref_seq[..15], &ref_seq[20..22], &ref_seq[26..]].concat(),
             "distinct co-occurring deletion beside [15, 20) must be kept"
         );
+    }
+
+    #[test]
+    fn two_disjoint_blocks_shared_reads_emit_nonempty_fasta() {
+        use rust_htslib::bam::{
+            header::{Header, HeaderRecord},
+            record::{Cigar, CigarString, Record},
+            Format, Writer,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall_two_blocks_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let contig_len = 300usize;
+        let ref_seq: Vec<u8> = b"ACGTACGTAC".iter().copied().cycle().take(contig_len).collect();
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(
+            &ref_path,
+            format!(">ctg\n{}\n", std::str::from_utf8(&ref_seq).unwrap()),
+        )
+        .unwrap();
+        let alt_of = |b: u8| match b {
+            b'A' => b'C',
+            b'C' => b'G',
+            b'G' => b'T',
+            _ => b'A',
+        };
+        let sites_pos = [30usize, 50, 230, 250];
+        let mut vcf_body = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=ctg,length=300>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        );
+        for &p in &sites_pos {
+            vcf_body.push_str(&format!(
+                "ctg\t{}\t.\t{}\t{}\t60\tPASS\tAF=0.5\n",
+                p + 1,
+                ref_seq[p] as char,
+                alt_of(ref_seq[p]) as char,
+            ));
+        }
+        let vcf_path = dir.join("calls.vcf");
+        std::fs::write(&vcf_path, vcf_body).unwrap();
+
+        let mut header = Header::new();
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "ctg").push_tag(b"LN", contig_len);
+        header.push_record(&sq);
+        let bam_path = dir.join("reads.bam");
+        {
+            let mut writer = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+            let qual = vec![30u8; contig_len];
+            let cigar = CigarString(vec![Cigar::Match(contig_len as u32)]);
+            for i in 0..40usize {
+                let mut seq = ref_seq.clone();
+                if i / 10 % 2 == 1 {
+                    seq[30] = alt_of(ref_seq[30]);
+                    seq[50] = alt_of(ref_seq[50]);
+                }
+                if (i / 20) == 1 {
+                    seq[230] = alt_of(ref_seq[230]);
+                    seq[250] = alt_of(ref_seq[250]);
+                }
+                let mut rec = Record::new();
+                rec.set(format!("m{i}").as_bytes(), Some(&cigar), &seq, &qual);
+                rec.set_tid(0);
+                rec.set_pos(0);
+                rec.set_mapq(60);
+                writer.write(&rec).unwrap();
+            }
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        let out_tsv = dir.join("hap.tsv");
+        let out_fa = dir.join("cons.fa");
+        let mut c = cfg();
+        c.reads.long_reads = true;
+        c.reads.max_span = 40;
+        c.fasta = Some(out_fa.clone());
+        c.fasta_mode = FastaMode::Consensus;
+        let summary = run(&ref_path, &bam_path, &vcf_path, &out_tsv, &c).unwrap();
+        assert_eq!(summary.components, 2, "expected two independent phase blocks");
+        let fastas = read_fasta_records(&out_fa);
+        assert_eq!(fastas.len(), 4, "expected 2 haplotypes in each of 2 blocks");
+        for (hdr, seq) in &fastas {
+            assert!(!seq.is_empty(), "empty consensus sequence for {hdr}");
+            assert!(!hdr.contains("span=1..0"), "impossible span in {hdr}");
+            assert!(!hdr.contains("median_depth=0 "), "zero depth in {hdr}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mask_deleted_sites_ignores_deletions_in_masked_primer_end() {
+        use rust_htslib::bam::{
+            header::{Header, HeaderRecord},
+            record::{Cigar, CigarString, Record},
+            Format, Writer,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall_mask_primer_del_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ref_seq: Vec<u8> = b"ACGTACGTAC".iter().copied().cycle().take(200).collect();
+        let bed_path = dir.join("primers.bed");
+        std::fs::write(&bed_path, "ctg\t0\t65\tL1\n").unwrap();
+        let refs = HashMap::from([("ctg".to_owned(), ref_seq.clone())]);
+        let primers = crate::reference::Intervals::read(&bed_path, &refs).unwrap();
+
+        let mut header = Header::new();
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "ctg").push_tag(b"LN", 200);
+        header.push_record(&sq);
+        let bam_path = dir.join("reads.bam");
+        {
+            let mut writer = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+            let seq = [ref_seq[..55].to_vec(), ref_seq[63..].to_vec()].concat();
+            let qual = vec![30u8; seq.len()];
+            let cigar = CigarString(vec![Cigar::Match(55), Cigar::Del(8), Cigar::Match(137)]);
+            for i in 0..20usize {
+                let mut rec = Record::new();
+                rec.set(format!("r{i}").as_bytes(), Some(&cigar), &seq, &qual);
+                rec.set_tid(0);
+                rec.set_pos(0);
+                rec.set_mapq(60);
+                writer.write(&rec).unwrap();
+            }
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        let site = Site {
+            contig: "ctg".into(),
+            pos0: 70,
+            reference: vec![ref_seq[70]],
+            alt: vec![b'T'],
+            kind: haplotype::Kind::Snv,
+            event: (0, Vec::new()),
+            siblings: Vec::new(),
+            ieq: None,
+            od_frac: None,
+            hrun: None,
+            af: None,
+        };
+        let mut reads_cfg = cfg().reads;
+        reads_cfg.long_reads = true;
+
+        let mut with_primers = vec![site.clone()];
+        let mut bam1 = bam::IndexedReader::from_path(&bam_path).unwrap();
+        let dropped = mask_deleted_sites(&mut bam1, &mut with_primers, &primers, &reads_cfg).unwrap();
+        assert_eq!(dropped, 0);
+        assert_eq!(with_primers.len(), 1);
+
+        let mut without_primers = vec![site];
+        let mut bam2 = bam::IndexedReader::from_path(&bam_path).unwrap();
+        let empty = crate::reference::Intervals::default();
+        let dropped_unmasked = mask_deleted_sites(&mut bam2, &mut without_primers, &empty, &reads_cfg).unwrap();
+        assert_eq!(dropped_unmasked, 1);
+        assert!(without_primers.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_qname_in_distinct_read_groups_phases_as_distinct_molecules() {
+        use rust_htslib::bam::{
+            header::{Header, HeaderRecord},
+            record::{Aux, Cigar, CigarString, Record},
+            Format, Writer,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall_rg_qname_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let contig_len = 150usize;
+        let ref_seq: Vec<u8> = b"ACGTACGTAC".iter().copied().cycle().take(contig_len).collect();
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(
+            &ref_path,
+            format!(">ctg\n{}\n", std::str::from_utf8(&ref_seq).unwrap()),
+        )
+        .unwrap();
+        let alt_of = |b: u8| match b {
+            b'A' => b'C',
+            b'C' => b'G',
+            b'G' => b'T',
+            _ => b'A',
+        };
+        let vcf_path = dir.join("calls.vcf");
+        std::fs::write(
+            &vcf_path,
+            format!(
+                "##fileformat=VCFv4.2\n##contig=<ID=ctg,length=150>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                 ctg\t41\t.\t{}\t{}\t60\tPASS\tAF=0.5\n\
+                 ctg\t81\t.\t{}\t{}\t60\tPASS\tAF=0.5\n",
+                ref_seq[40] as char,
+                alt_of(ref_seq[40]) as char,
+                ref_seq[80] as char,
+                alt_of(ref_seq[80]) as char,
+            ),
+        )
+        .unwrap();
+
+        let mut header = Header::new();
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "ctg").push_tag(b"LN", contig_len);
+        header.push_record(&sq);
+        let bam_path = dir.join("reads.bam");
+        {
+            let mut writer = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+            let qual = vec![30u8; contig_len];
+            let cigar = CigarString(vec![Cigar::Match(contig_len as u32)]);
+            let mut alt_seq = ref_seq.clone();
+            alt_seq[40] = alt_of(ref_seq[40]);
+            alt_seq[80] = alt_of(ref_seq[80]);
+            for i in 0..20usize {
+                for (rg, seq) in [("rg1", &ref_seq), ("rg2", &alt_seq)] {
+                    let mut rec = Record::new();
+                    rec.set(format!("dup_{i}").as_bytes(), Some(&cigar), seq, &qual);
+                    rec.set_tid(0);
+                    rec.set_pos(0);
+                    rec.set_mapq(60);
+                    rec.push_aux(b"RG", Aux::String(rg)).unwrap();
+                    writer.write(&rec).unwrap();
+                }
+            }
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        let out_tsv = dir.join("hap.tsv");
+        let out_fa = dir.join("cons.fa");
+        let out_assign = dir.join("assign.tsv");
+        let mut c = cfg();
+        c.fasta = Some(out_fa.clone());
+        c.fasta_mode = FastaMode::Consensus;
+        c.read_assignments = Some(out_assign.clone());
+        let summary = run(&ref_path, &bam_path, &vcf_path, &out_tsv, &c).unwrap();
+        assert_eq!(summary.components, 1, "distinct read groups must not collapse");
+        let fastas = read_fasta_records(&out_fa);
+        assert_eq!(fastas.len(), 2);
+
+        let assign_text = std::fs::read_to_string(&out_assign).unwrap();
+        let mut seen = HashSet::new();
+        let mut rgs_by_pair: HashMap<(String, String), String> = HashMap::new();
+        for line in assign_text.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 12);
+            let key = (cols[0].to_owned(), cols[11].to_owned(), cols[1].to_owned(), cols[2].to_owned());
+            assert!(seen.insert(key), "duplicate molecule key row: {line}");
+            assert_eq!(cols[9], "1");
+            rgs_by_pair.insert((cols[0].to_owned(), cols[11].to_owned()), cols[4].to_owned());
+        }
+        assert_eq!(seen.len(), 40);
+        assert_ne!(
+            rgs_by_pair[&("dup_0".to_owned(), "rg1".to_owned())],
+            rgs_by_pair[&("dup_0".to_owned(), "rg2".to_owned())]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clonal_contig_keeps_leading_insertion_in_both_fasta_modes() {
+        use rust_htslib::bam::{
+            header::{Header, HeaderRecord},
+            record::{Cigar, CigarString, Record},
+            Format, Writer,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall_leading_ins_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tail: Vec<u8> = b"ACGTACGTAC".iter().copied().cycle().take(119).collect();
+        let mut ref_seq = Vec::with_capacity(120);
+        ref_seq.push(b'G');
+        ref_seq.extend_from_slice(&tail);
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(
+            &ref_path,
+            format!(">ctg\n{}\n", std::str::from_utf8(&ref_seq).unwrap()),
+        )
+        .unwrap();
+        let vcf_path = dir.join("calls.vcf");
+        std::fs::write(
+            &vcf_path,
+            "##fileformat=VCFv4.2\n\
+             ##contig=<ID=ctg,length=120>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             ctg\t1\t.\tG\tAG\t60\tPASS\tAF=1.0\n",
+        )
+        .unwrap();
+
+        let mut header = Header::new();
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "ctg").push_tag(b"LN", 120);
+        header.push_record(&sq);
+        let bam_path = dir.join("reads.bam");
+        let mut read_seq = Vec::with_capacity(121);
+        read_seq.push(b'A');
+        read_seq.extend_from_slice(&ref_seq);
+        {
+            let mut writer = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+            let qual = vec![30u8; 121];
+            let cigar = CigarString(vec![Cigar::Ins(1), Cigar::Match(120)]);
+            for i in 0..20usize {
+                let mut rec = Record::new();
+                rec.set(format!("r{i}").as_bytes(), Some(&cigar), &read_seq, &qual);
+                rec.set_tid(0);
+                rec.set_pos(0);
+                rec.set_mapq(60);
+                writer.write(&rec).unwrap();
+            }
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        for (mode, long_reads) in [(FastaMode::Consensus, true), (FastaMode::Sites, false)] {
+            let out_tsv = dir.join("hap.tsv");
+            let out_fa = dir.join("cons.fa");
+            let mut c = cfg();
+            c.reads.long_reads = long_reads;
+            c.fasta = Some(out_fa.clone());
+            c.fasta_mode = mode;
+            run(&ref_path, &bam_path, &vcf_path, &out_tsv, &c).unwrap();
+            let fastas = read_fasta_records(&out_fa);
+            assert_eq!(fastas.len(), 1);
+            assert_eq!(fastas[0].1.len(), 121);
+            assert_eq!(fastas[0].1.as_bytes(), read_seq.as_slice());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

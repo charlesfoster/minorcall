@@ -147,7 +147,7 @@ struct AnnotateArgs {
     include_duplicates: bool,
     /// Radius (bp) for counting nearby PASS alleles in INFO/MCDENS.
     #[arg(long, default_value_t = 50, hide = true)]
-    cluster_window: i64,
+    cluster_window: u64,
     /// Set INFO/MCCLUSTER when INFO/MCDENS reaches this count (0 = off).
     #[arg(long, default_value_t = 0, hide = true)]
     cluster_min: usize,
@@ -612,6 +612,23 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
     let also_split = matches!(args.chimeras, ChimerasArg::Both).then(|| {
         (named(&format!(".split.{extension}")), (!args.no_fasta).then(|| named(".split.fasta")))
     });
+    let mut inputs: Vec<(&str, &Path)> = vec![
+        ("--reference", &reference),
+        ("--bam", &bam),
+        ("--vcf", &vcf),
+    ];
+    if let Some(p) = args.primers.as_deref() {
+        inputs.push(("--primers", p));
+    }
+    check_reconstruct_output_paths(
+        &inputs,
+        &args.output,
+        fasta.as_deref(),
+        also_split
+            .as_ref()
+            .map(|(t, f)| (t.as_path(), f.as_deref())),
+        args.read_assignments.as_deref(),
+    )?;
     let detection = long_reads(&args.platform, &bam, args.quiet)?;
     let long_reads = detection.reads == ReadKind::Long;
     let window = match (args.max_span, long_reads) {
@@ -970,7 +987,8 @@ fn run_call(args: CallArgs) -> Result<()> {
         max_indel_len: args.max_indel_len,
         // Short-read linkage needs independent molecules; amplicon reads are PCR copies of a few
         // templates, so errors on one template travel together and look like a haplotype.
-        linkage_rescue: !args.disable_linkage_rescue && !(reads == ReadKind::Short && args.primers.is_some()),
+        linkage_rescue: !args.disable_linkage_rescue
+            && (reads != ReadKind::Short || args.primers.is_none()),
         emit_filtered: args.keep_filtered,
         output_format,
         min_af,
@@ -1150,4 +1168,168 @@ fn run_call(args: CallArgs) -> Result<()> {
         eprint!("{}", render(args.verbose || log_path.is_none(), &style));
     }
     Ok(())
+}
+
+fn resolve_path(p: &Path) -> Result<PathBuf> {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(p)
+    };
+    let mut norm = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(norm.components().next_back(), Some(std::path::Component::Normal(_))) {
+                    norm.pop();
+                }
+            }
+            other => norm.push(other),
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(&norm) {
+        return Ok(canon);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = norm.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { break };
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return Ok(canon);
+        }
+        cur = parent;
+    }
+    Ok(norm)
+}
+
+fn check_reconstruct_output_paths(
+    inputs: &[(&str, &Path)],
+    output: &Path,
+    fasta: Option<&Path>,
+    also_split: Option<(&Path, Option<&Path>)>,
+    read_assignments: Option<&Path>,
+) -> Result<()> {
+    let mut outputs: Vec<(&str, PathBuf)> = vec![("--output", resolve_path(output)?)];
+    if let Some(p) = fasta {
+        outputs.push(("derived FASTA", resolve_path(p)?));
+    }
+    if let Some((split_tsv, split_fasta)) = also_split {
+        outputs.push(("derived split TSV", resolve_path(split_tsv)?));
+        if let Some(p) = split_fasta {
+            outputs.push(("derived split FASTA", resolve_path(p)?));
+        }
+    }
+    if let Some(p) = read_assignments {
+        outputs.push(("--read-assignments", resolve_path(p)?));
+    }
+    for (i, (label_a, path_a)) in outputs.iter().enumerate() {
+        for (label_b, path_b) in &outputs[i + 1..] {
+            if path_a == path_b {
+                anyhow::bail!(
+                    "reconstruct output path collision: {label_a} and {label_b} both resolve to {}",
+                    path_a.display()
+                );
+            }
+        }
+    }
+    for (in_label, in_path) in inputs {
+        let resolved_in = resolve_path(in_path)?;
+        for (out_label, out_path) in &outputs {
+            if out_path == &resolved_in {
+                anyhow::bail!(
+                    "reconstruct output path collision: {out_label} would overwrite input {in_label} at {}",
+                    out_path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconstruct_rejects_colliding_output_and_input_paths() {
+        let out = PathBuf::from("collision.fasta");
+        let mut derived = out.with_extension("").into_os_string();
+        derived.push(".fasta");
+        let fasta = PathBuf::from(derived);
+        let err = check_reconstruct_output_paths(&[], &out, Some(&fasta), None, None).unwrap_err();
+        assert!(
+            err.to_string().contains("collision"),
+            "unexpected error: {err}"
+        );
+
+        let dir = std::env::temp_dir().join(format!("minorcall_paths_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ref_fa = dir.join("sample.fasta");
+        std::fs::write(&ref_fa, ">c\nACGT\n").unwrap();
+        let err_ref = check_reconstruct_output_paths(
+            &[("--reference", &ref_fa)],
+            &dir.join("sample.tsv"),
+            Some(&ref_fa),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err_ref.to_string().contains("overwrite input --reference"),
+            "unexpected error: {err_ref}"
+        );
+
+        let cwd = std::env::current_dir().unwrap();
+        let rel_out = PathBuf::from("rel_assign_check.tsv");
+        let abs_assign = cwd.join("rel_assign_check.tsv");
+        let err_rel = check_reconstruct_output_paths(
+            &[],
+            &rel_out,
+            Some(&dir.join("rel_assign_check.fasta")),
+            None,
+            Some(&abs_assign),
+        )
+        .unwrap_err();
+        assert!(
+            err_rel.to_string().contains("collision"),
+            "unexpected error: {err_rel}"
+        );
+
+        assert!(check_reconstruct_output_paths(
+            &[("--reference", &ref_fa)],
+            &dir.join("haplotypes.tsv"),
+            Some(&dir.join("haplotypes.fasta")),
+            Some((
+                &dir.join("haplotypes.split.tsv"),
+                Some(&dir.join("haplotypes.split.fasta")),
+            )),
+            Some(&dir.join("assign.tsv")),
+        )
+        .is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn annotate_rejects_negative_cluster_window() {
+        let parsed = Cli::try_parse_from([
+            "minorcall",
+            "annotate",
+            "-r",
+            "ref.fa",
+            "-g",
+            "genes.gff",
+            "-v",
+            "calls.vcf",
+            "-o",
+            "ann.vcf",
+            "--cluster-window=-1",
+        ]);
+        assert!(parsed.is_err());
+    }
 }

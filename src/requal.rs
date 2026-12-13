@@ -5,10 +5,10 @@
 //! doubtful. Most doubtful bases can be told from the alignment alone. On reads with real
 //! qualities, three in four bases next to an indel are below Q20 (R9.4.1; one in four elsewhere),
 //! as are bases beside a sporadic mismatch or sporadic indel and bases of reads with many sporadic
-//! differences. Each base gets Q10 when it sits in or beside a sporadic indel (within [`INDEL_REACH`]),
-//! within [`MISMATCH_REACH`] of another base's sporadic mismatch, or in a read with more than
-//! [`MAX_READ_DIFFERENCES`] sporadic mismatches or indels per aligned base; otherwise Q30. A mismatch
-//! or indel is sporadic when under [`SPORADIC_SHARE`] of the reads at its position show it, so true
+//! differences. Each base gets Q10 when it sits in or beside a sporadic indel (within `INDEL_REACH`),
+//! within `MISMATCH_REACH` of another base's sporadic mismatch, or in a read with more than
+//! `MAX_READ_DIFFERENCES` sporadic mismatches or indels per aligned base; otherwise Q30. A mismatch
+//! or indel is sporadic when under `SPORADIC_SHARE` of the reads at its position show it, so true
 //! variants and divergent strains, even clustered minor ones, do not mark their reads or neighbours.
 //! Short reads keep both classes (their base-quality threshold is Q10), and the error model learns the
 //! two classes' rates from the sample. Long reads keep only the Q30 class: their threshold is Q20, so

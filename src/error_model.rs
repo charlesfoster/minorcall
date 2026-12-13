@@ -769,14 +769,14 @@ pub struct ContextSummary {
 /// does not depend on the base-call error rate). Both keep their meaning when reads are thinned, so
 /// the fit does not depend on sequencing depth. A sample's own variants too rare to look variant-like
 /// are training sites too, and their counts cannot be told from an excess; so excesses on
-/// [`EXCESS_SPLIT`] or more of the molecules are set aside as possible variants, not counted as error.
+/// `EXCESS_SPLIT` or more of the molecules are set aside as possible variants, not counted as error.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SiteMixing {
     /// Variance of the site's error-rate multiplier.
     pub phi: f64,
     /// `(share of molecules, weight)` of a site's excess, share 0 for none; the weights sum to 1.
     pub excess: Vec<(f64, f64)>,
-    /// Share of training sites with an excess on [`EXCESS_SPLIT`] or more of their molecules.
+    /// Share of training sites with an excess on `EXCESS_SPLIT` or more of their molecules.
     pub set_aside: f64,
 }
 

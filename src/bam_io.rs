@@ -190,8 +190,8 @@ pub(crate) fn junction_test(record: &Record) -> impl Fn(usize) -> bool {
 /// as starting or ending in it (ragged ends, a base of adapter).
 const PRIMER_SLACK: u64 = 5;
 /// A long read whose end is soft-clipped (adapter and barcode) can carry some of that sequence
-/// aligned this far outside a primer. Read off the held-out variabel ARTIC runs (overhangs of 1 to
-/// 25 bases); on the development ARTIC runs false SNVs fall with the slack up to 25 and are the
+/// aligned this far outside a primer. Chosen from long-read ARTIC amplicon runs (overhangs of 1 to
+/// 25 bases); on development ARTIC runs false SNVs fall with the slack up to 25 and are the
 /// same at 60.
 const LONG_READ_OVERHANG_SLACK: u64 = 25;
 

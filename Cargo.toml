@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Auditable single-sample low-frequency SNV and indel caller"
 license = "MIT"
+repository = "https://github.com/charlesfoster/minorcall"
 readme = "README.md"
 keywords = ["variant-calling", "bioinformatics", "genomics", "sequencing", "low-frequency"]
 categories = ["science::bioinformatics", "command-line-utilities"]

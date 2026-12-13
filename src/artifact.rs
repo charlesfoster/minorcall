@@ -110,7 +110,7 @@ pub struct ReadEvidence {
     /// would put that haplotype's own variants near an "end".
     pub end_distance: u16,
     /// Read-geometry stratum (see [`ReadEvidence::from_record`]).
-    pub stratum: u32,
+    pub stratum: u64,
 }
 
 /// An alignment that starts or ends this close outside a primer interval still
@@ -119,10 +119,10 @@ const PRIMER_SLACK: i64 = 5;
 
 /// The merged primer interval within [`PRIMER_SLACK`] of position `x`,
 /// counted from one, or zero for none.
-fn primer_index(primers: &[(u64, u64)], x: i64) -> u32 {
+fn primer_index(primers: &[(u64, u64)], x: i64) -> u64 {
     let i = primers.partition_point(|&(start, _)| start as i64 <= x + PRIMER_SLACK);
     if i > 0 && x < primers[i - 1].1 as i64 + PRIMER_SLACK {
-        i as u32
+        i as u64
     } else {
         0
     }
@@ -133,7 +133,7 @@ fn frag_and_stratum(
     start: i64,
     ref_pos: i64,
     primers: &[(u64, u64)],
-) -> ((i64, i64), u32) {
+) -> ((i64, i64), u64) {
     let frag = if rec.is_paired() && !rec.is_mate_unmapped() && rec.mtid() == rec.tid() {
         let tlen = rec.insert_size();
         if tlen > 0 {
@@ -155,7 +155,7 @@ fn frag_and_stratum(
         // Only fragments anchored in primers at both ends form an amplicon stratum; overhang or
         // unanchored reads collapse to stratum 0 so they do not form private one-strand strata.
         let span = crate::bam_io::fragment_span(rec).unwrap_or(frag);
-        let n = primers.len() as u32 + 1;
+        let n = primers.len() as u64 + 1;
         let pl = primer_index(primers, span.0);
         let pr = primer_index(primers, span.1 - 1);
         if pl > 0 && pr > 0 {
@@ -171,7 +171,7 @@ fn frag_and_stratum(
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReadGeometry {
     frag: (i64, i64),
-    stratum: u32,
+    stratum: u64,
     lead: i64,
     trail_base: i64,
 }
@@ -245,14 +245,14 @@ impl ReadEvidence {
 /// Forward and reverse counts of the other molecules and of the alternate
 /// ones, by read-geometry stratum.
 #[derive(Default)]
-pub(crate) struct StrandTable(Vec<(u32, [usize; 4])>);
+pub(crate) struct StrandTable(Vec<(u64, [usize; 4])>);
 
 /// At most this many alternate molecules in informative strata get the exact
 /// stratified test; more get the Cochran-Mantel-Haenszel approximation.
 const EXACT_MAX_ALT: usize = 200;
 
 impl StrandTable {
-    pub(crate) fn add(&mut self, stratum: u32, reverse: bool, alternate: bool) {
+    pub(crate) fn add(&mut self, stratum: u64, reverse: bool, alternate: bool) {
         let cell = usize::from(alternate) * 2 + usize::from(reverse);
         match self.0.iter_mut().find(|(s, _)| *s == stratum) {
             Some((_, t)) => t[cell] += 1,
@@ -382,7 +382,7 @@ impl StrandTable {
 pub(crate) struct MatePairs {
     /// Per stratum: other molecules seen on one strand, on both; alternate
     /// molecules seen on one strand, on both.
-    strata: Vec<(u32, [usize; 4])>,
+    strata: Vec<(u64, [usize; 4])>,
     /// Pairs on opposite strands whose mates disagree, one showing the allele.
     pub(crate) disagree: usize,
 }
@@ -391,7 +391,7 @@ pub(crate) struct MatePairs {
 const MIN_MATE_PAIRS: usize = 3;
 
 impl MatePairs {
-    pub(crate) fn add(&mut self, stratum: u32, both_strands: bool, alternate: bool) {
+    pub(crate) fn add(&mut self, stratum: u64, both_strands: bool, alternate: bool) {
         let cell = usize::from(alternate) * 2 + usize::from(both_strands);
         match self.strata.iter_mut().find(|(s, _)| *s == stratum) {
             Some((_, t)) => t[cell] += 1,
@@ -551,7 +551,7 @@ fn position_p(alt: &[&ReadEvidence], pool: &[&ReadEvidence], rng: &mut Rng) -> (
         return (mean, mean, 1.0);
     }
     let all: Vec<u16> = pool.iter().map(|e| e.end_distance).collect();
-    let mut strata: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
+    let mut strata: BTreeMap<u64, Vec<u16>> = BTreeMap::new();
     for e in pool {
         strata.entry(e.stratum).or_default().push(e.end_distance);
     }
@@ -837,5 +837,29 @@ mod tests {
         }
         let res_single = single.test();
         assert!(res_single.p < 1e-4 && res_single.sor > 3.0);
+    }
+
+    #[test]
+    fn many_primers_do_not_overflow_or_alias_stratum() {
+        use rust_htslib::bam::record::{Cigar, CigarString};
+        let primers: Vec<(u64, u64)> = (0..66_000u64)
+            .map(|i| (i * 100, i * 100 + 25))
+            .collect();
+        let seq = vec![b'A'; 125];
+        let qual = vec![30u8; 125];
+        let make = |pos: i64, len: u32| {
+            let mut r = Record::new();
+            let cig = CigarString(vec![Cigar::Match(len)]);
+            r.set(b"r", Some(&cig), &seq, &qual);
+            r.set_pos(pos);
+            r
+        };
+        let r1 = make(0, 125); // primers 1 and 2
+        let r2 = make(65_900 * 100, 125); // primers 65901 and 65902
+        let ev1 = ReadEvidence::from_record(&r1, 0, &primers);
+        let ev2 = ReadEvidence::from_record(&r2, 65_900 * 100, &primers);
+        assert_eq!(ev1.stratum, 66_001 + 2);
+        assert_eq!(ev2.stratum, 65_901 * 66_001 + 65_902);
+        assert_ne!(ev1.stratum, ev2.stratum);
     }
 }

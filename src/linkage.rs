@@ -250,7 +250,8 @@ pub(crate) fn exemption_eligible(
     depth: usize,
     strand_balance: f64,
 ) -> bool {
-    if cfg.reads != crate::config::ReadKind::Short
+    if !cfg.linkage_rescue
+        || cfg.reads != crate::config::ReadKind::Short
         || strand_balance < EXEMPT_MIN_BALANCE
         || filters.is_empty()
         || count < EXEMPT_MIN_COUNT
@@ -1031,7 +1032,8 @@ pub(crate) fn long_snv_linkage_eligible(
     strand_balance: f64,
 ) -> bool {
     let reverse = count.saturating_sub(forward);
-    cfg.reads == ReadKind::Long
+    cfg.linkage_rescue
+        && cfg.reads == ReadKind::Long
         && forward >= 2
         && reverse >= 2
         && strand_balance >= EXEMPT_MIN_BALANCE
@@ -1363,6 +1365,38 @@ mod tests {
         assert!(!eligible(&long, &["ERROR_TEST"], 9, 4));
         assert!(!eligible(&long, &["ERROR_TEST", "READ_END"], 20, 10));
         assert!(!eligible(&CallerConfig::default(), &["ERROR_TEST"], 20, 10));
+        let disabled_long = CallerConfig {
+            reads: ReadKind::Long,
+            linkage_rescue: false,
+            ..CallerConfig::default()
+        };
+        assert!(!eligible(&disabled_long, &["ERROR_TEST"], 20, 10));
+        let short_enabled = CallerConfig {
+            reads: ReadKind::Short,
+            linkage_rescue: true,
+            ..CallerConfig::default()
+        };
+        let short_disabled = CallerConfig {
+            reads: ReadKind::Short,
+            linkage_rescue: false,
+            ..CallerConfig::default()
+        };
+        assert!(exemption_eligible(
+            &short_enabled,
+            &["ERROR_TEST"],
+            20,
+            (10, 10),
+            1000,
+            0.5,
+        ));
+        assert!(!exemption_eligible(
+            &short_disabled,
+            &["ERROR_TEST"],
+            20,
+            (10, 10),
+            1000,
+            0.5,
+        ));
     }
 
     #[test]

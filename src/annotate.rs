@@ -116,14 +116,23 @@ impl Transcript {
     }
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
@@ -431,12 +440,41 @@ struct Edit {
 
 /// The coding-sequence edits an allele makes in a transcript; `None` when it does not
 /// touch the CDS, is not a substitution or simple indel, or its REF disagrees with the reference.
-fn edits_of(t: &Transcript, a: &Allele, group: usize) -> Option<Vec<Edit>> {
+fn edits_of(t: &Transcript, a: &Allele, reference: &[u8], group: usize) -> Option<Vec<Edit>> {
+    let Ok(pos0) = usize::try_from(a.pos0) else {
+        return None;
+    };
+    if a.reference.is_empty()
+        || a.alt.is_empty()
+        || !a.reference.iter().all(|&b| crate::reference::is_acgt(b))
+        || !a.alt.iter().all(|&b| crate::reference::is_acgt(b))
+    {
+        return None;
+    }
+    let ref_end = pos0.checked_add(a.reference.len())?;
+    let ref_slice = reference.get(pos0..ref_end)?;
+    if !ref_slice.eq_ignore_ascii_case(&a.reference) {
+        return None;
+    }
     let ref_len = a.reference.len();
     let alt_len = a.alt.len();
     let snv = ref_len == 1 && alt_len == 1;
-    let ins = ref_len == 1 && alt_len > 1 && a.alt[0] == a.reference[0];
-    let del = alt_len == 1 && ref_len > 1 && a.alt[0] == a.reference[0];
+    let left_ins = ref_len == 1 && alt_len > 1 && a.alt[0].eq_ignore_ascii_case(&a.reference[0]);
+    let right_ins = a.pos0 == 0
+        && !left_ins
+        && ref_len == 1
+        && alt_len > 1
+        && a.alt
+            .last()
+            .is_some_and(|b| b.eq_ignore_ascii_case(&a.reference[0]));
+    let left_del = alt_len == 1 && ref_len > 1 && a.alt[0].eq_ignore_ascii_case(&a.reference[0]);
+    let right_del = a.pos0 == 0
+        && !left_del
+        && alt_len == 1
+        && ref_len > 1
+        && a.reference
+            .last()
+            .is_some_and(|b| b.eq_ignore_ascii_case(&a.alt[0]));
     if snv {
         let touched = t.indices(a.pos0);
         if touched.is_empty() {
@@ -473,8 +511,8 @@ fn edits_of(t: &Transcript, a: &Allele, group: usize) -> Option<Vec<Edit>> {
                 .collect(),
         );
     }
-    if del {
-        let start = a.pos0 + 1;
+    if left_del || right_del {
+        let start = if left_del { a.pos0 + 1 } else { 0 };
         let end = start + (ref_len as i64 - 1);
         let mut idx: Vec<usize> = Vec::new();
         for p in start..end {
@@ -501,7 +539,7 @@ fn edits_of(t: &Transcript, a: &Allele, group: usize) -> Option<Vec<Edit>> {
             ),
         }]);
     }
-    if ins {
+    if left_ins {
         // Insertion between pos0 and pos0 + 1 in genome orientation.
         let (left, right) = (t.indices(a.pos0), t.indices(a.pos0 + 1));
         if left.len() != 1 || right.len() != 1 {
@@ -534,6 +572,31 @@ fn edits_of(t: &Transcript, a: &Allele, group: usize) -> Option<Vec<Edit>> {
             text,
         }]);
     }
+    if right_ins {
+        let right = t.indices(0);
+        if right.len() != 1 {
+            return None;
+        }
+        let ins_seq = &a.alt[..alt_len - 1];
+        let (at, seq) = if t.strand == b'-' {
+            (right[0] + 1, revcomp(ins_seq))
+        } else {
+            (right[0], ins_seq.to_ascii_uppercase())
+        };
+        let text = format!(
+            "c.{}_{}ins{}",
+            at.saturating_sub(t.phase),
+            at + 1 - t.phase.min(at),
+            String::from_utf8_lossy(&seq)
+        );
+        return Some(vec![Edit {
+            start: at,
+            end: at,
+            replacement: seq,
+            group,
+            text,
+        }]);
+    }
     None
 }
 
@@ -551,15 +614,15 @@ fn severity(consequence: &str) -> u8 {
     }
 }
 
-fn effect_of(t: &Transcript, a: &Allele, _reference: &[u8]) -> Option<Effect> {
-    effect_alleles(t, &[a])
+fn effect_of(t: &Transcript, a: &Allele, reference: &[u8]) -> Option<Effect> {
+    effect_alleles(t, &[a], reference)
 }
 
 /// Joint effect of several alleles carried together (one molecule or haplotype).
-fn effect_alleles(t: &Transcript, alleles: &[&Allele]) -> Option<Effect> {
+fn effect_alleles(t: &Transcript, alleles: &[&Allele], reference: &[u8]) -> Option<Effect> {
     let mut edits: Vec<Edit> = Vec::new();
     for (g, a) in alleles.iter().enumerate() {
-        edits.extend(edits_of(t, a, g)?);
+        edits.extend(edits_of(t, a, reference, g)?);
     }
     if edits.is_empty() {
         return None;
@@ -785,7 +848,7 @@ pub struct AnnotateOptions {
     /// Phasing command to run for `--phase`.
     pub phase_mode: PhaseMode,
     /// Other PASS alleles within this many bases are counted in INFO/MCDENS.
-    pub cluster_window: i64,
+    pub cluster_window: u64,
     /// Set INFO/MCCLUSTER when at least this many are found (0 = never).
     pub cluster_min: usize,
 }
@@ -956,6 +1019,7 @@ fn observe_codons(
             .max()
             .unwrap_or(3);
         let mut molecules: Vec<HashMap<u128, [u8; 3]>> = vec![HashMap::new(); chunk.len()];
+        let mut mol_scratch: Vec<u8> = Vec::new();
         bam.fetch((tid, lo, hi))?;
         for rec in bam.records() {
             let rec = rec?;
@@ -992,7 +1056,9 @@ fn observe_codons(
                 if bases.iter().all(Option::is_none) {
                     continue;
                 }
-                let key = *name.get_or_insert_with(|| crate::read_identity::name_key(rec.qname()));
+                let key = *name.get_or_insert_with(|| {
+                    crate::read_identity::molecule_key(&mut mol_scratch, &rec)
+                });
                 let entry = molecules[begin + offset].entry(key).or_insert([0; 3]);
                 for (slot, base) in entry.iter_mut().zip(bases) {
                     if let Some(b) = base {
@@ -1053,6 +1119,7 @@ fn parse_site(s: &str) -> Option<Allele> {
 fn write_haplotype_effects(
     haplotypes: &Path,
     output: &Path,
+    reference: &HashMap<String, Vec<u8>>,
     transcripts: &[Transcript],
     summary: &mut AnnotateSummary,
 ) -> Result<()> {
@@ -1114,21 +1181,22 @@ fn write_haplotype_effects(
             continue;
         }
         for t in transcripts.iter().filter(|t| t.contig == f[c_contig]) {
+            let ref_seq = reference.get(&t.contig).map(Vec::as_slice).unwrap_or(&[]);
             let touching: Vec<&Allele> = chosen
                 .iter()
                 .copied()
-                .filter(|a| edits_of(t, a, 0).is_some())
+                .filter(|a| edits_of(t, a, ref_seq, 0).is_some())
                 .collect();
             if touching.is_empty() {
                 continue;
             }
-            let Some(joint) = effect_alleles(t, &touching) else {
+            let Some(joint) = effect_alleles(t, &touching, ref_seq) else {
                 continue;
             };
             let singles: Vec<(String, Effect)> = touching
                 .iter()
                 .filter_map(|a| {
-                    effect_alleles(t, &[*a]).map(|e| {
+                    effect_alleles(t, &[*a], ref_seq).map(|e| {
                         (
                             format!(
                                 "{}:{}>{}",
@@ -1277,7 +1345,13 @@ pub fn annotate(
         let Ok(pos) = f[1].parse::<i64>() else {
             continue;
         };
+        if pos <= 0 {
+            continue;
+        }
         for alt in f[4].split(',') {
+            if alt == "*" {
+                continue;
+            }
             pass_positions.entry(f[0].to_owned()).or_default().push(pos);
             let allele = Allele {
                 pos0: pos - 1,
@@ -1480,12 +1554,12 @@ pub fn annotate(
                 crate::reconstruct::run(reference_path, bam_path, vcf, &table.0, &rec)?;
             }
         }
-        write_haplotype_effects(&table.0, out_path, &transcripts, &mut summary)?;
+        write_haplotype_effects(&table.0, out_path, &reference, &transcripts, &mut summary)?;
     } else if let Some(path) = &opts.haplotypes {
         let Some(out_path) = &opts.haplotype_effects else {
             bail!("--haplotypes needs --haplotype-effects (where to write the combined effects)");
         };
-        write_haplotype_effects(path, out_path, &transcripts, &mut summary)?;
+        write_haplotype_effects(path, out_path, &reference, &transcripts, &mut summary)?;
     }
     let mut out = VcfSink::create(output)?;
     for line in &lines {
@@ -1505,7 +1579,13 @@ pub fn annotate(
             continue;
         }
         if line.starts_with('#') {
-            writeln!(out, "{line}")?;
+            if !line.starts_with("##minorcall_annotation=")
+                && !line.starts_with("##INFO=<ID=MCSQ,")
+                && !line.starts_with("##INFO=<ID=MCDENS,")
+                && !line.starts_with("##INFO=<ID=MCCLUSTER,")
+            {
+                writeln!(out, "{line}")?;
+            }
             continue;
         }
         summary.records += 1;
@@ -1517,15 +1597,16 @@ pub fn annotate(
         let pos: i64 = f[1].parse().unwrap_or(0);
         let mut additions: Vec<String> = Vec::new();
         // Density of PASS alleles around this record, not counting its own alleles.
+        let w = i64::try_from(opts.cluster_window).unwrap_or(i64::MAX);
         let nearby = pass_positions.get(&f[0]).map_or(0, |v| {
-            let lo = v.partition_point(|&p| p < pos - opts.cluster_window);
-            let hi = v.partition_point(|&p| p <= pos + opts.cluster_window);
-            let own = if f[6] == "PASS" || f[6] == "." {
-                f[4].split(',').count()
+            let lo = v.partition_point(|&p| p < pos.saturating_sub(w));
+            let hi = v.partition_point(|&p| p <= pos.saturating_add(w));
+            let own = if pos > 0 && (f[6] == "PASS" || f[6] == ".") {
+                f[4].split(',').filter(|a| *a != "*").count()
             } else {
                 0
             };
-            (hi - lo).saturating_sub(own)
+            hi.saturating_sub(lo).saturating_sub(own)
         });
         additions.push(format!("MCDENS={nearby}"));
         if opts.cluster_min > 0 && nearby >= opts.cluster_min {
@@ -1534,6 +1615,9 @@ pub fn annotate(
         }
         let mut entries: Vec<String> = Vec::new();
         for (ai, alt) in f[4].clone().split(',').enumerate() {
+            if pos <= 0 || alt == "*" {
+                continue;
+            }
             let allele = Allele {
                 pos0: pos - 1,
                 reference: f[3].as_bytes().to_vec(),
@@ -1628,10 +1712,22 @@ pub fn annotate(
             summary.entries += entries.len() as u64;
             additions.push(format!("MCSQ={}", entries.join(",")));
         }
-        f[7] = if f[7] == "." {
-            additions.join(";")
+        let mut info_parts: Vec<String> = f[7]
+            .split(';')
+            .filter(|k| {
+                !k.is_empty()
+                    && *k != "."
+                    && *k != "MCCLUSTER"
+                    && !k.starts_with("MCSQ=")
+                    && !k.starts_with("MCDENS=")
+            })
+            .map(str::to_owned)
+            .collect();
+        info_parts.extend(additions);
+        f[7] = if info_parts.is_empty() {
+            ".".to_owned()
         } else {
-            format!("{};{}", f[7], additions.join(";"))
+            info_parts.join(";")
         };
         writeln!(out, "{}", f.join("\t"))?;
     }
@@ -1716,4 +1812,165 @@ pub fn render_summary(s: &AnnotateSummary, style: &crate::report::Style) -> Stri
         out.push_str(&format!("  {} {w}\n", style.warn()));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_malformed_percent_utf8_does_not_panic() {
+        assert_eq!(decode("Name=%日"), "Name=%日");
+        assert_eq!(decode("a%3Bb%20c"), "a;b c");
+    }
+
+    #[test]
+    fn annotate_skips_spanning_star_and_strips_prior_annotation_on_rerun() {
+        let dir = std::env::temp_dir().join(format!("minorcall_ann_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ref_path = dir.join("ref.fa");
+        // Start with ATG (M), AAA (K), TTT (F), TAA (*). Position 4..6 is AAA -> CAA (Q).
+        std::fs::write(&ref_path, ">ctg\nATGAAATTTTAA\n").unwrap();
+        let gff_path = dir.join("genes.gff3");
+        std::fs::write(
+            &gff_path,
+            "##gff-version 3\n\
+             ctg\t.\tgene\t1\t12\t.\t+\t.\tID=g1;Name=G1%日\n\
+             ctg\t.\tCDS\t1\t12\t.\t+\t0\tID=c1;Parent=g1\n",
+        )
+        .unwrap();
+        let vcf_path = dir.join("in.vcf");
+        std::fs::write(
+            &vcf_path,
+            "##fileformat=VCFv4.2\n\
+             ##contig=<ID=ctg,length=12>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             ctg\t4\t.\tA\tC,*\t60\tPASS\tDP=50\n",
+        )
+        .unwrap();
+        let out1 = dir.join("ann1.vcf");
+        let out2 = dir.join("ann2.vcf");
+        let opts = AnnotateOptions {
+            cluster_min: 0,
+            cluster_window: 100,
+            bam: None,
+            min_mapq: 20,
+            min_baseq: 20,
+            exclude_duplicates: true,
+            platform: None,
+            primers: None,
+            codon_table: None,
+            phase: false,
+            phase_mode: PhaseMode::Haplotype,
+            haplotype_effects: None,
+            haplotypes: None,
+        };
+        let sum1 = annotate(&vcf_path, &ref_path, &gff_path, &out1, &opts).unwrap();
+        assert_eq!(sum1.skipped_alleles, 0);
+        assert_eq!(sum1.entries, 1);
+
+        let body1 = std::fs::read_to_string(&out1).unwrap();
+        let rec1 = body1.lines().find(|l| !l.starts_with('#')).unwrap();
+        assert!(rec1.contains("MCSQ=1|missense_variant|"), "rec1: {rec1}");
+        assert!(!rec1.contains("MCSQ=2|"), "spanning star must not emit MCSQ");
+
+        let sum2 = annotate(&out1, &ref_path, &gff_path, &out2, &opts).unwrap();
+        assert_eq!(sum2.entries, 1);
+        let body2 = std::fs::read_to_string(&out2).unwrap();
+        assert_eq!(
+            body2.lines().filter(|l| l.starts_with("##INFO=<ID=MCSQ,")).count(),
+            1
+        );
+        assert_eq!(
+            body2.lines().filter(|l| l.starts_with("##INFO=<ID=MCDENS,")).count(),
+            1
+        );
+        assert_eq!(
+            body2.lines().filter(|l| l.starts_with("##minorcall_annotation=")).count(),
+            1
+        );
+        let rec2 = body2.lines().find(|l| !l.starts_with('#')).unwrap();
+        let info2 = rec2.split('\t').nth(7).unwrap();
+        assert_eq!(info2.matches("MCSQ=").count(), 1, "info2: {info2}");
+        assert_eq!(info2.matches("MCDENS=").count(), 1, "info2: {info2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn annotate_ignores_discordant_indel_ref_and_keeps_concordant_first_base_del() {
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall_ann_ref_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ref_path = dir.join("ref.fa");
+        // Starts with GA (ref bases 0..2), so GA->A at POS=1 is concordant while CA->A is discordant.
+        std::fs::write(&ref_path, ">ctg\nGAAATTTTATAG\n").unwrap();
+        let gff_path = dir.join("genes.gff3");
+        std::fs::write(
+            &gff_path,
+            "##gff-version 3\n\
+             ctg\t.\tgene\t1\t12\t.\t+\t.\tID=g1;Name=G1\n\
+             ctg\t.\tCDS\t1\t12\t.\t+\t0\tID=c1;Parent=g1\n",
+        )
+        .unwrap();
+        let opts = AnnotateOptions {
+            cluster_min: 0,
+            cluster_window: 50,
+            bam: None,
+            min_mapq: 20,
+            min_baseq: 20,
+            exclude_duplicates: true,
+            platform: None,
+            primers: None,
+            codon_table: None,
+            phase: false,
+            phase_mode: PhaseMode::Haplotype,
+            haplotype_effects: None,
+            haplotypes: None,
+        };
+
+        // Discordant indels: POS=1 CA>A (right-padded), POS=2 TT>T (left-padded), POS=2 T>TC (ins).
+        let bad_vcf = dir.join("bad.vcf");
+        std::fs::write(
+            &bad_vcf,
+            "##fileformat=VCFv4.2\n\
+             ##contig=<ID=ctg,length=12>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             ctg\t1\t.\tCA\tA\t60\tPASS\tDP=50\n\
+             ctg\t2\t.\tTT\tT\t60\tPASS\tDP=50\n\
+             ctg\t2\t.\tT\tTC\t60\tPASS\tDP=50\n",
+        )
+        .unwrap();
+        let bad_out = dir.join("bad_ann.vcf");
+        let bad_sum = annotate(&bad_vcf, &ref_path, &gff_path, &bad_out, &opts).unwrap();
+        assert_eq!(bad_sum.entries, 0);
+        assert_eq!(bad_sum.skipped_alleles, 3);
+        let bad_body = std::fs::read_to_string(&bad_out).unwrap();
+        assert!(!bad_body.contains("MCSQ="), "unexpected MCSQ in {bad_body}");
+
+        // Concordant first-base right-padded deletion POS=1 GA>A.
+        let good_vcf = dir.join("good.vcf");
+        std::fs::write(
+            &good_vcf,
+            "##fileformat=VCFv4.2\n\
+             ##contig=<ID=ctg,length=12>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             ctg\t1\t.\tGA\tA\t60\tPASS\tDP=50\n",
+        )
+        .unwrap();
+        let good_out = dir.join("good_ann.vcf");
+        let good_sum = annotate(&good_vcf, &ref_path, &gff_path, &good_out, &opts).unwrap();
+        assert_eq!(good_sum.entries, 1);
+        let good_body = std::fs::read_to_string(&good_out).unwrap();
+        assert!(
+            good_body.contains("MCSQ=1|frameshift_variant|") && good_body.contains("|c.1_1del|"),
+            "unexpected good_body: {good_body}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

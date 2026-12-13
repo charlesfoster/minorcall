@@ -17,7 +17,7 @@ use crate::chunk::Chunk;
 use crate::config::{CallerConfig, ReadKind};
 use crate::depth_cap::DepthCap;
 use crate::error_model::{block_size, estimate_dispersion_censored, fold_of, Censoring, FOLDS};
-use crate::indel::{cigar_events_at, haplotype, left_aligned, Event};
+use crate::indel::{cigar_events_in, haplotype, left_aligned, Event};
 use crate::reference::{base_index, is_acgt, Intervals};
 use crate::run_length::{self, Run, RunEvidence, RunLengthModel};
 use anyhow::{Context, Result};
@@ -488,7 +488,7 @@ struct Scan {
     del_depth: Vec<u32>,
     /// Junction-unmasked depth (including primer ends) for event-spanning shares.
     span_depth: Vec<u32>,
-    /// Alignments ending at each position (exclusive reference end).
+    /// Alignments whose last covered reference base falls at each offset (`j_ref_end - 1`).
     ends: Vec<u32>,
     /// Reads showing each base other than the reference's, per position.
     other: Vec<[u32; 4]>,
@@ -502,14 +502,15 @@ struct Scan {
 /// Aligned bases a read needs on both sides of an event's stretch to count as spanning it.
 pub(crate) const SPAN_FLANK: usize = 8;
 
-/// Reads covering all of `[a, b)`: those covering `a` less those of them that end before `b`
-/// (a read lying wholly inside the stretch is subtracted too, which only errs low).
+/// Reads covering all of `[a, b)`: those covering `a` less those of them whose last covered base
+/// is strictly before `b - 1` (a read lying wholly inside the stretch is subtracted too, which
+/// only errs low).
 fn spanning(depth: &[u32], ends: &[u32], a: usize, b: usize) -> u32 {
     let Some(&at) = depth.get(a) else {
         return 0;
     };
     let ended: u32 = ends
-        .get(a + 1..b.min(ends.len()))
+        .get(a..b.saturating_sub(1).min(ends.len()))
         .map_or(0, |e| e.iter().sum());
     at.saturating_sub(ended)
 }
@@ -653,16 +654,17 @@ fn scan_chunk(
                 span_steps[slo - start] += 1;
                 span_steps[shi - start] -= 1;
             }
-            if (start..end).contains(&j_ref_end) {
-                scan.ends[j_ref_end - start] += 1;
+            if j_ref_end > start && j_ref_end <= end {
+                scan.ends[j_ref_end - 1 - start] += 1;
             }
         }
         if has_indel {
             let events = &mut scan.events;
-            cigar_events_at(
+            cigar_events_in(
                 &record,
                 chunk.seq,
                 cfg.max_indel_len,
+                Some(start..end),
                 &mut scan.too_long,
                 |e, q| {
                     if q < junction.0 || q >= junction.1 {

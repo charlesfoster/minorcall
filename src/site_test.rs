@@ -206,7 +206,7 @@ mod tests {
         long_strand_bias(&res, 1.0, 3.0, &nanopore())
     }
 
-    fn from_table(strata: &[(u32, usize, usize, usize, usize)]) -> (crate::artifact::StrandResult, bool) {
+    fn from_table(strata: &[(u64, usize, usize, usize, usize)]) -> (crate::artifact::StrandResult, bool) {
         let mut table = StrandTable::default();
         let (mut other_tot, mut alt_tot) = (0usize, 0usize);
         for &(stratum, ref_fw, ref_rv, alt_fw, alt_rv) in strata {

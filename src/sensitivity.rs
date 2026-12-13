@@ -56,7 +56,7 @@ pub struct Inputs<'a> {
     pub min_af: f64,
     /// Site-to-site variation of the error rate (`None` = none).
     pub site_mixing: Option<&'a crate::error_model::SiteMixing>,
-    /// Sampled sites and alleles by [`limit_bin`] of their smallest detectable fraction.
+    /// Sampled sites and alleles by `limit_bin` of their smallest detectable fraction.
     pub site_limits: &'a BTreeMap<i32, u64>,
 }
 

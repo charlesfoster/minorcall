@@ -658,17 +658,22 @@ pub fn call_to_vcf_with_progress(
         indel_model::train(bam_path, &chunks, targets.as_ref(), &primers, cfg, &call_cap)?;
     // Only the bases deep enough to be called are tested, so only they are corrected for: a panel
     // that covers a tenth of the genome has a tenth of the tests.
-    summary.tested_reference_bases = indel_model.tested_bases.clamp(1, callable);
+    summary.tested_reference_bases = indel_model.tested_bases.min(callable);
     summary.dropouts = indel_model.dropouts.clone();
+    let header_tests = summary
+        .tested_reference_bases
+        .checked_mul(3)
+        .ok_or_else(|| anyhow!("too many tests"))?;
     let ntests = summary
         .tested_reference_bases
+        .max(1)
         .checked_mul(3)
         .ok_or_else(|| anyhow!("too many tests"))?;
     write_header(
         &mut out,
         &order,
         &reference,
-        ntests,
+        header_tests,
         sample,
         cfg,
         summary.depth_capping,
@@ -838,6 +843,204 @@ mod tests {
                 "VCF at -t {threads} differs from -t 1"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunk_boundary_indel_and_too_long_are_thread_invariant() {
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall_boundary_indel_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let contig_len = 1_000usize;
+        let mut ref_seq: Vec<u8> = b"ACGTACGTAC".iter().copied().cycle().take(contig_len).collect();
+        // Make bases around 500..506 non-homopolymer so POS=501 G->GAAA is crisp.
+        ref_seq[498..508].copy_from_slice(b"ACGTCGATCG");
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(
+            &ref_path,
+            format!(">c\n{}\n", std::str::from_utf8(&ref_seq).unwrap()),
+        )
+        .unwrap();
+
+        let mut header = Header::new();
+        let mut hd = HeaderRecord::new(b"HD");
+        hd.push_tag(b"VN", "1.6").push_tag(b"SO", "coordinate");
+        header.push_record(&hd);
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "c").push_tag(b"LN", contig_len);
+        header.push_record(&sq);
+
+        let bam_path = dir.join("reads.bam");
+        {
+            let mut writer = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+            let qual30 = vec![30u8; contig_len];
+            // 47 reads ending strictly at ref 500 (exclusive boundary of chunk 0..500 at -t 2).
+            let cigar_end500 = CigarString(vec![Cigar::Match(500)]);
+            for i in 0..47usize {
+                let mut rec = Record::new();
+                rec.set(
+                    format!("e{i}").as_bytes(),
+                    Some(&cigar_end500),
+                    &ref_seq[..500],
+                    &qual30[..500],
+                );
+                rec.set_tid(0);
+                rec.set_pos(0);
+                rec.set_mapq(60);
+                writer.write(&rec).unwrap();
+            }
+            // 47 reference reads spanning full contig.
+            let cigar_full = CigarString(vec![Cigar::Match(contig_len as u32)]);
+            for i in 0..47usize {
+                let mut rec = Record::new();
+                rec.set(
+                    format!("f{i}").as_bytes(),
+                    Some(&cigar_full),
+                    &ref_seq,
+                    &qual30,
+                );
+                rec.set_tid(0);
+                rec.set_pos(0);
+                rec.set_mapq(60);
+                writer.write(&rec).unwrap();
+            }
+            // 5 reads with 3-bp insertion at pos0=500 (VCF POS=501 G->GAAA).
+            let mut ins_seq = Vec::with_capacity(contig_len + 3);
+            ins_seq.extend_from_slice(&ref_seq[..501]);
+            ins_seq.extend_from_slice(b"AAA");
+            ins_seq.extend_from_slice(&ref_seq[501..]);
+            let ins_qual = vec![30u8; ins_seq.len()];
+            let cigar_ins = CigarString(vec![
+                Cigar::Match(501),
+                Cigar::Ins(3),
+                Cigar::Match((contig_len - 501) as u32),
+            ]);
+            for i in 0..5usize {
+                let mut rec = Record::new();
+                rec.set(
+                    format!("i{i}").as_bytes(),
+                    Some(&cigar_ins),
+                    &ins_seq,
+                    &ins_qual,
+                );
+                rec.set_tid(0);
+                rec.set_pos(0);
+                rec.set_mapq(60);
+                writer.write(&rec).unwrap();
+            }
+            // 1 spanning read carrying one overlength deletion (> max_indel_len=50) across 500.
+            let del_len = 60usize;
+            let mut del_seq = Vec::with_capacity(contig_len - del_len);
+            del_seq.extend_from_slice(&ref_seq[..480]);
+            del_seq.extend_from_slice(&ref_seq[480 + del_len..]);
+            let cigar_del = CigarString(vec![
+                Cigar::Match(480),
+                Cigar::Del(del_len as u32),
+                Cigar::Match((contig_len - 480 - del_len) as u32),
+            ]);
+            let mut rec = Record::new();
+            rec.set(
+                b"longdel0",
+                Some(&cigar_del),
+                &del_seq,
+                &qual30[..del_seq.len()],
+            );
+            rec.set_tid(0);
+            rec.set_pos(0);
+            rec.set_mapq(60);
+            writer.write(&rec).unwrap();
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        let mut vcfs: Vec<(usize, String)> = Vec::new();
+        let mut skipped: Vec<(usize, u64)> = Vec::new();
+        for &threads in &[1usize, 2, 4, 8] {
+            let vcf_path = dir.join(format!("calls_t{threads}.vcf"));
+            let cfg = CallerConfig {
+                reads: ReadKind::Short,
+                chunk_size: 500,
+                threads,
+                ..CallerConfig::default()
+            };
+            let summary = call_to_vcf_with_progress(
+                &ref_path,
+                &bam_path,
+                &vcf_path,
+                None,
+                None,
+                "smp",
+                &cfg,
+                None,
+            )
+            .unwrap();
+            vcfs.push((threads, std::fs::read_to_string(&vcf_path).unwrap()));
+            skipped.push((threads, summary.indel_model.unwrap().skipped_long_events));
+        }
+
+        let (_, baseline) = &vcfs[0];
+        assert!(
+            baseline.lines().any(|l| {
+                !l.starts_with('#')
+                    && l.split('\t').nth(1) == Some("501")
+                    && l.split('\t').nth(4) == Some("GAAA")
+                    && l.split('\t').nth(6) == Some("PASS")
+            }),
+            "expected PASS insertion 501 G->GAAA in baseline VCF:\n{baseline}"
+        );
+        for &(threads, ref body) in &vcfs[1..] {
+            assert_eq!(body, baseline, "VCF at -t {threads} differs from -t 1");
+        }
+        for &(threads, count) in &skipped {
+            assert_eq!(count, 1, "skipped_long_events at -t {threads} was {count}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_read_bam_reports_zero_tested_bases_and_bonferroni_tests() {
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall_zero_bam_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(&ref_path, ">c\nACGTACGTACGTACGTACGT\n").unwrap();
+        let mut header = Header::new();
+        let mut hd = HeaderRecord::new(b"HD");
+        hd.push_tag(b"VN", "1.6").push_tag(b"SO", "coordinate");
+        header.push_record(&hd);
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "c").push_tag(b"LN", 20);
+        header.push_record(&sq);
+        let bam_path = dir.join("empty.bam");
+        {
+            let _writer = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        let vcf_path = dir.join("out.vcf");
+        let cfg = CallerConfig::default();
+        let summary = call_to_vcf_with_progress(
+            &ref_path,
+            &bam_path,
+            &vcf_path,
+            None,
+            None,
+            "smp",
+            &cfg,
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary.tested_reference_bases, 0);
+        let body = std::fs::read_to_string(&vcf_path).unwrap();
+        assert!(body.contains("##minorcall_bonferroni_tests=0\n"));
+        assert!(body.contains("##minorcall_indel_bonferroni_tests=0\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
