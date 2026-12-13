@@ -2,7 +2,7 @@
 
 use crate::bam_io;
 use crate::depth_cap::DepthCap;
-use crate::read_identity::molecule_key;
+use crate::read_identity::molecule_key_at;
 use anyhow::{Context, Result};
 use rust_htslib::{bam, bam::Read};
 
@@ -36,6 +36,7 @@ fn span_and_hard_clips(rec: &bam::Record) -> (i64, u32, u32) {
 
 struct PendingRead {
     rec: bam::Record,
+    voff: i64,
     end_pos: i64,
     lead_hard_clip: u32,
     trail_hard_clip: u32,
@@ -263,6 +264,7 @@ impl<'r, 'c> ColumnPileup<'r, 'c> {
         };
         while let Some(res) = self.reader.read(&mut self.rec_buf) {
             res.with_context(|| format!("reading pileup tid {}", self.tid))?;
+            let voff = self.reader.tell();
             if self.rec_buf.is_unmapped() || self.rec_buf.pos() < 0 {
                 continue;
             }
@@ -281,12 +283,13 @@ impl<'r, 'c> ColumnPileup<'r, 'c> {
             if end_pos <= self.rec_buf.pos() || end_pos <= self.start {
                 continue;
             }
-            if !self.cap.keep_record(&self.rec_buf, &mut self.cap_scratch) {
+            if !self.cap.keep_record_at(&self.rec_buf, Some(voff), &mut self.cap_scratch) {
                 continue;
             }
             let rec = std::mem::replace(&mut self.rec_buf, bam::Record::new());
             self.pending = Some(PendingRead {
                 rec,
+                voff,
                 end_pos,
                 lead_hard_clip,
                 trail_hard_clip,
@@ -316,7 +319,7 @@ impl<'r, 'c> ColumnPileup<'r, 'c> {
                 let p = self.pending.take().expect("checked");
                 let uid = self.next_uid;
                 self.next_uid += 1;
-                let molecule = molecule_key(&mut self.cap_scratch, &p.rec);
+                let molecule = molecule_key_at(&mut self.cap_scratch, &p.rec, Some(p.voff));
                 self.active.push(ActiveRead::new(
                     uid,
                     molecule,

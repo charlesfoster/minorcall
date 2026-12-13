@@ -550,8 +550,9 @@ fn scan_chunk(
     let mut record = bam::Record::new();
     while let Some(result) = reader.read(&mut record) {
         result?;
+        let voff = reader.tell();
         if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates)
-            || !depth_cap.keep_record(&record, &mut cap_scratch)
+            || !depth_cap.keep_record_at(&record, Some(voff), &mut cap_scratch)
         {
             continue;
         }

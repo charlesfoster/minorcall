@@ -9,7 +9,7 @@
 
 use crate::bam_io;
 use crate::config::{CallerConfig, ReadKind};
-use crate::read_identity::{molecule_key, KeyMap};
+use crate::read_identity::{molecule_key_at, KeyMap};
 use anyhow::Result;
 use rust_htslib::bam::{self, Read};
 
@@ -137,6 +137,7 @@ pub(crate) fn snv_counts(
     let long_reads = cfg.reads == ReadKind::Long;
     while let Some(result) = control.read(&mut record) {
         result?;
+        let voff = control.tell();
         if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates)
             || (!primers.is_empty()
                 && bam_io::in_primer_end_rec(
@@ -188,7 +189,7 @@ pub(crate) fn snv_counts(
             continue;
         }
         bases
-            .entry(molecule_key(&mut scratch, &record))
+            .entry(molecule_key_at(&mut scratch, &record, Some(voff)))
             .and_modify(|seen| {
                 if *seen != Some(base) {
                     *seen = None;

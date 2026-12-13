@@ -20,7 +20,7 @@ use crate::error_model;
 use crate::indel::{self, cigar_events, cigar_events_at, haplotype, left_aligned, mapping_error, Event};
 use crate::indel_candidate::IndelCandidate;
 use crate::indel_model::{Candidate, IndelModel, SPAN_FLANK};
-use crate::read_identity::{molecule_key, KeyMap};
+use crate::read_identity::{molecule_key_at, KeyMap};
 use crate::reference::{base_index, is_acgt};
 use crate::site_test::{self, artifact_info, candidate_test, lperr_from_ln, statistical_filters};
 use crate::summary::CallSummary;
@@ -1143,6 +1143,7 @@ fn gather(
     let contig_primers = ctx.primers.of_contig(chunk.id);
     while let Some(result) = bam.read(&mut record) {
         result?;
+        let voff = bam.tell();
         let pos = record.pos();
         let mut k = 0;
         while k < active.len() {
@@ -1154,7 +1155,7 @@ fn gather(
             }
         }
         if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates)
-            || cap.is_some_and(|c| !c.keep_record(&record, &mut cap_scratch))
+            || cap.is_some_and(|c| !c.keep_record_at(&record, Some(voff), &mut cap_scratch))
         {
             continue;
         }
@@ -1242,7 +1243,7 @@ fn gather(
                     ctx.primers.of_contig(chunk.id),
                 ),
             };
-            let key = *key.get_or_insert_with(|| molecule_key(&mut scratch, &record));
+            let key = *key.get_or_insert_with(|| molecule_key_at(&mut scratch, &record, Some(voff)));
             match locus.molecules.entry(key) {
                 Entry::Vacant(slot) => {
                     slot.insert(molecule);
@@ -1331,8 +1332,9 @@ fn observe_combinations<'a>(
     let mut cap_scratch = Vec::new();
     while let Some(result) = bam.read(&mut record) {
         result?;
+        let voff = bam.tell();
         if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates)
-            || cap.is_some_and(|c| !c.keep_record(&record, &mut cap_scratch))
+            || cap.is_some_and(|c| !c.keep_record_at(&record, Some(voff), &mut cap_scratch))
         {
             continue;
         }

@@ -9,7 +9,7 @@ use crate::indel_caller::{Shows, INDEL_WIDENING_MAX_AF};
 use crate::indel_candidate::IndelCandidate;
 use crate::indel_model::IndelModel;
 use crate::pileup::ColumnPileup;
-use crate::read_identity::{molecule_key, KeyMap};
+use crate::read_identity::{molecule_key_at, KeyMap};
 use crate::reference::Intervals;
 use crate::stats;
 use anyhow::Result;
@@ -84,12 +84,14 @@ pub(crate) fn linkage_evidence(
     };
     let mut molecules: HashMap<u128, Molecule> = HashMap::new();
     let mut scratch = Vec::new();
-    for rec in bam.records() {
-        let rec = rec?;
+    let mut rec = bam::Record::new();
+    while let Some(res) = bam.read(&mut rec) {
+        res?;
+        let voff = bam.tell();
         if bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
             continue;
         }
-        let key = molecule_key(&mut scratch, &rec);
+        let key = molecule_key_at(&mut scratch, &rec, Some(voff));
         let Some(&shows) = carriers.get(&key) else {
             continue;
         };
@@ -345,7 +347,6 @@ pub(crate) fn snv_linkage(
     let contig_primers = ctx.primers.of_contig(chunk.id);
     let long_reads = cfg.reads == ReadKind::Long;
     let mut molecules: KeyMap<WindowMolecule> = KeyMap::default();
-    let mut scratch = Vec::new();
     for aln in pileup.entries() {
         let Some(qpos) = aln.qpos else {
             continue;
@@ -376,9 +377,7 @@ pub(crate) fn snv_linkage(
             continue;
         }
         let shows = read_seq[qpos].to_ascii_uppercase() == alt;
-        let m = molecules
-            .entry(molecule_key(&mut scratch, rec))
-            .or_default();
+        let m = molecules.entry(aln.molecule).or_default();
         m.alternate = match m.alternate {
             Some(x) if x != shows => None,
             None if !m.blocks.is_empty() => None,
@@ -836,6 +835,7 @@ pub(crate) fn haplotype_linkage_batch(
 
         while let Some(res) = bam.read(&mut record) {
             res?;
+            let voff = bam.tell();
             if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates) {
                 continue;
             }
@@ -849,7 +849,7 @@ pub(crate) fn haplotype_linkage_batch(
                 })
                 .sum();
             let rec_end = rec_start + rec_ref_len;
-            let key = molecule_key(&mut scratch, &record);
+            let key = molecule_key_at(&mut scratch, &record, Some(voff));
             let span = if contig_primers.is_empty() {
                 (0, 0)
             } else {
@@ -1195,8 +1195,9 @@ pub(crate) fn snv_haplotype_linkage_batch(
 
         while let Some(res) = bam.read(&mut record) {
             res?;
+            let voff = bam.tell();
             if bam_io::is_unusable(&record, cfg.min_mapq, cfg.exclude_duplicates)
-                || !ctx.depth_cap.keep_record(&record, &mut cap_scratch)
+                || !ctx.depth_cap.keep_record_at(&record, Some(voff), &mut cap_scratch)
             {
                 continue;
             }
@@ -1244,7 +1245,7 @@ pub(crate) fn snv_haplotype_linkage_batch(
             if read_snvs.len() <= 1 {
                 continue;
             }
-            let key = molecule_key(&mut scratch, &record);
+            let key = molecule_key_at(&mut scratch, &record, Some(voff));
             let rev = usize::from(record.is_reverse());
             let first_idx = read_snvs[0].0;
             let last_idx = read_snvs[read_snvs.len() - 1].0;

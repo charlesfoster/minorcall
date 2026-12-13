@@ -518,7 +518,7 @@ fn scan_contig_depth(
     cfg: &ConsensusConfig,
     primers: &crate::reference::Intervals,
 ) -> Result<ContigDepth> {
-    use crate::read_identity::{molecule_key, KeyMap};
+    use crate::read_identity::{molecule_key_at, KeyMap};
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
 
@@ -563,8 +563,10 @@ fn scan_contig_depth(
         }
     };
 
-    for result in bam.records() {
-        let rec = result?;
+    let mut rec = bam::Record::new();
+    while let Some(result) = bam.read(&mut rec) {
+        result?;
+        let voff = bam.tell();
         if crate::bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
             continue;
         }
@@ -656,7 +658,7 @@ fn scan_contig_depth(
             }
         }
         if paired && !obs_buf.is_empty() {
-            let key = molecule_key(&mut scratch, &rec);
+            let key = molecule_key_at(&mut scratch, &rec, Some(voff));
             let mol_end = i64::from(obs_buf[obs_buf.len() - 1].0) + 1;
             match active.get_mut(&key) {
                 None => {

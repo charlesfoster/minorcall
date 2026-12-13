@@ -8,7 +8,7 @@ use crate::error_model::{ErrorModel, SiteContext};
 use crate::indel;
 use crate::linkage;
 use crate::pileup::ColumnPileup;
-use crate::read_identity::{molecule_key, KeyMap, SiteMolecules};
+use crate::read_identity::{KeyMap, SiteMolecules};
 use crate::reference::{base_index, is_acgt};
 use crate::sensitivity;
 use crate::site_test::{
@@ -128,7 +128,6 @@ pub(crate) struct AlignmentCache {
     by_read: KeyMap<CachedAlignment>,
     by_end: BTreeMap<u64, Vec<u128>>,
     molecules: KeyMap<u32>,
-    scratch: Vec<u8>,
 }
 impl AlignmentCache {
     pub(crate) fn expire(&mut self, pos: u64) {
@@ -150,6 +149,7 @@ impl AlignmentCache {
     pub(crate) fn get(
         &mut self,
         uid: u64,
+        mol_key: u128,
         r: &Record,
         end_pos: u64,
         lead_hard_clip: u32,
@@ -178,7 +178,7 @@ impl AlignmentCache {
                 let next_id = self.molecules.len() as u32;
                 let molecule = *self
                     .molecules
-                    .entry(molecule_key(&mut self.scratch, r))
+                    .entry(mol_key)
                     .or_insert(next_id);
                 match self.by_end.entry(end_pos) {
                     btree_map::Entry::Occupied(mut o) => o.get_mut().push(key),
@@ -606,6 +606,7 @@ impl SnvCaller {
             });
             let alignment = self.cache.get(
                 aln.uid,
+                aln.molecule,
                 rec,
                 aln.end_pos,
                 aln.lead_hard_clip,

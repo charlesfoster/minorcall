@@ -1221,6 +1221,13 @@ fn deepest_existing_dir(p: &Path) -> Option<&Path> {
 }
 
 fn resolve_path(p: &Path) -> Result<PathBuf> {
+    resolve_path_inner(p, 0)
+}
+
+fn resolve_path_inner(p: &Path, depth: usize) -> Result<PathBuf> {
+    if depth > 40 {
+        anyhow::bail!("too many levels of symbolic links resolving {}", p.display());
+    }
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -1236,6 +1243,16 @@ fn resolve_path(p: &Path) -> Result<PathBuf> {
             std::path::Component::ParentDir => {
                 if let Ok(canon) = std::fs::canonicalize(&cur) {
                     cur = canon;
+                } else if std::fs::symlink_metadata(&cur)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    let target = std::fs::read_link(&cur)?;
+                    let next = if target.is_absolute() {
+                        target
+                    } else {
+                        cur.parent().map_or_else(PathBuf::new, Path::to_path_buf).join(target)
+                    };
+                    cur = resolve_path_inner(&next, depth + 1)?;
                 }
                 if matches!(cur.components().next_back(), Some(std::path::Component::Normal(_))) {
                     cur.pop();
@@ -1245,11 +1262,53 @@ fn resolve_path(p: &Path) -> Result<PathBuf> {
                 cur.push(other);
                 if let Ok(canon) = std::fs::canonicalize(&cur) {
                     cur = canon;
+                } else if std::fs::symlink_metadata(&cur)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    let target = std::fs::read_link(&cur)?;
+                    let next = if target.is_absolute() {
+                        target
+                    } else {
+                        cur.parent().map_or_else(PathBuf::new, Path::to_path_buf).join(target)
+                    };
+                    cur = resolve_path_inner(&next, depth + 1)?;
                 }
             }
         }
     }
     Ok(cur)
+}
+
+struct TempProbeFile(PathBuf);
+
+impl Drop for TempProbeFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn non_existing_paths_alias_in_fs(a: &Path, b: &Path) -> bool {
+    if !a.parent().is_some_and(Path::is_dir) || !b.parent().is_some_and(Path::is_dir) {
+        return false;
+    }
+    let Ok(_guard) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(a)
+        .map(|_| TempProbeFile(a.to_path_buf()))
+    else {
+        return false;
+    };
+    if let (Some(id_a), Some(id_b)) = (existing_file_id(a), existing_file_id(b)) {
+        return id_a == id_b;
+    }
+    matches!(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(b),
+        Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists
+    )
 }
 
 fn paths_collide(raw_a: &Path, res_a: &Path, raw_b: &Path, res_b: &Path) -> bool {
@@ -1268,7 +1327,7 @@ fn paths_collide(raw_a: &Path, res_a: &Path, raw_b: &Path, res_b: &Path) -> bool
             }
         }
     }
-    false
+    non_existing_paths_alias_in_fs(res_a, res_b)
 }
 
 fn check_reconstruct_output_paths(
@@ -1417,6 +1476,45 @@ mod tests {
                 err_case.to_string().contains("collision"),
                 "unexpected error: {err_case}"
             );
+        }
+
+        // Dangling symlink pointing to non-yet-created -o target must be rejected.
+        #[cfg(unix)]
+        {
+            let haps = dir.join("haps.tsv");
+            let latest = dir.join("latest.tsv");
+            std::os::unix::fs::symlink(&haps, &latest).unwrap();
+            let err_dangling = check_reconstruct_output_paths(
+                &[],
+                &haps,
+                Some(&dir.join("haps.fasta")),
+                None,
+                Some(&latest),
+            )
+            .unwrap_err();
+            assert!(
+                err_dangling.to_string().contains("collision"),
+                "unexpected error: {err_dangling}"
+            );
+        }
+
+        // Unicode NFC vs NFD (composed vs decomposed café.tsv) must be rejected on normalization-insensitive FS.
+        let nfc = dir.join("caf\u{00e9}.tsv");
+        let nfd = dir.join("cafe\u{0301}.tsv");
+        if non_existing_paths_alias_in_fs(&nfc, &nfd) {
+            let err_unicode = check_reconstruct_output_paths(
+                &[],
+                &nfc,
+                Some(&dir.join("cafe.fasta")),
+                None,
+                Some(&nfd),
+            )
+            .unwrap_err();
+            assert!(
+                err_unicode.to_string().contains("collision"),
+                "unexpected error: {err_unicode}"
+            );
+            assert!(!nfc.exists() && !nfd.exists(), "probe must leave no temporary files");
         }
 
         assert!(check_reconstruct_output_paths(

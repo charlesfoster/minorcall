@@ -1021,8 +1021,10 @@ fn observe_codons(
         let mut molecules: Vec<HashMap<u128, [u8; 3]>> = vec![HashMap::new(); chunk.len()];
         let mut mol_scratch: Vec<u8> = Vec::new();
         bam.fetch((tid, lo, hi))?;
-        for rec in bam.records() {
-            let rec = rec?;
+        let mut rec = bam::Record::new();
+        while let Some(res) = bam.read(&mut rec) {
+            res?;
+            let voff = bam.tell();
             if bam_io::is_unusable(&rec, opts.min_mapq, opts.exclude_duplicates) {
                 continue;
             }
@@ -1057,7 +1059,7 @@ fn observe_codons(
                     continue;
                 }
                 let key = *name.get_or_insert_with(|| {
-                    crate::read_identity::molecule_key(&mut mol_scratch, &rec)
+                    crate::read_identity::molecule_key_at(&mut mol_scratch, &rec, Some(voff))
                 });
                 let entry = molecules[begin + offset].entry(key).or_insert([0; 3]);
                 for (slot, base) in entry.iter_mut().zip(bases) {

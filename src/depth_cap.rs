@@ -2,7 +2,7 @@
 
 use crate::bam_io;
 use crate::config::CallerConfig;
-use crate::read_identity::molecule_key;
+use crate::read_identity::molecule_key_at;
 use crate::reference::Reference;
 use anyhow::{Context, Result};
 use rust_htslib::{bam, bam::Read};
@@ -258,7 +258,12 @@ impl DepthCap {
     /// Deterministic hash decision on `rec`. Molecules spanning any uncapped bin keep 100% of
     /// reads (`max` over overlapped bins); paired mates share `molecule_key` across passes.
     #[inline]
-    pub(crate) fn keep_record(&self, rec: &bam::Record, scratch: &mut Vec<u8>) -> bool {
+    pub(crate) fn keep_record_at(
+        &self,
+        rec: &bam::Record,
+        record_offset: Option<i64>,
+        scratch: &mut Vec<u8>,
+    ) -> bool {
         let Ok(tid) = usize::try_from(rec.tid()) else {
             return true;
         };
@@ -272,7 +277,13 @@ impl DepthCap {
         if thresh == u64::MAX {
             return true;
         }
-        (molecule_key(scratch, rec) as u64) <= thresh
+        (molecule_key_at(scratch, rec, record_offset) as u64) <= thresh
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn keep_record(&self, rec: &bam::Record, scratch: &mut Vec<u8>) -> bool {
+        self.keep_record_at(rec, None, scratch)
     }
 }
 

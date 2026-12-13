@@ -672,8 +672,10 @@ impl ReadCache {
         let mut arena: Vec<u8> = Vec::new();
         let mut states: Vec<u8> = Vec::new();
         let mut mol_scratch: Vec<u8> = Vec::new();
-        for rec in bam.records() {
-            let rec = rec?;
+        let mut rec = bam::Record::new();
+        while let Some(res) = bam.read(&mut rec) {
+            res?;
+            let voff = bam.tell();
             if bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
                 continue;
             }
@@ -696,7 +698,7 @@ impl ReadCache {
             reads.push(CachedRead {
                 start: start as i32,
                 end: end as i32,
-                key: crate::read_identity::molecule_key(&mut mol_scratch, &rec),
+                key: crate::read_identity::molecule_key_at(&mut mol_scratch, &rec, Some(voff)),
                 first: from + first,
                 offset: arena.len(),
                 len: states.len(),

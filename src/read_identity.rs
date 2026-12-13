@@ -73,9 +73,20 @@ pub(crate) fn murmur3_x64_128(data: &[u8]) -> u128 {
     (h1 as u128) | ((h2 as u128) << 64)
 }
 
-/// Identity of the sequenced molecule a record belongs to: its name, read
-/// group, and, for unpaired reads, its start. Mates of one pair share it.
-pub(crate) fn molecule_key(scratch: &mut Vec<u8>, record: &Record) -> u128 {
+/// Whether a read name represents an unavailable SAM QNAME (`*` or empty).
+#[inline]
+pub(crate) fn is_anonymous(name: &[u8]) -> bool {
+    name.is_empty() || name == b"*"
+}
+
+/// Identity of the sequenced molecule a record belongs to: its name, read group, and (for named
+/// unpaired reads) contig and start; anonymous reads (`*`) include contig, start, and BAM virtual
+/// offset so distinct molecules at the same start never collapse.
+pub(crate) fn molecule_key_at(
+    scratch: &mut Vec<u8>,
+    record: &Record,
+    record_offset: Option<i64>,
+) -> u128 {
     scratch.clear();
     let name = record.qname();
     scratch.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -88,10 +99,22 @@ pub(crate) fn molecule_key(scratch: &mut Vec<u8>, record: &Record) -> u128 {
         }
         _ => scratch.push(0),
     }
-    if record.is_paired() {
+    if is_anonymous(name) {
+        scratch.push(2);
+        scratch.extend_from_slice(&record.tid().to_le_bytes());
+        scratch.extend_from_slice(&record.pos().to_le_bytes());
+        match record_offset {
+            Some(off) => {
+                scratch.push(1);
+                scratch.extend_from_slice(&off.to_le_bytes());
+            }
+            None => scratch.push(0),
+        }
+    } else if record.is_paired() {
         scratch.push(0);
     } else {
         scratch.push(1);
+        scratch.extend_from_slice(&record.tid().to_le_bytes());
         scratch.extend_from_slice(&record.pos().to_le_bytes());
     }
     murmur3_x64_128(scratch)
@@ -285,5 +308,39 @@ mod tests {
         site.collect(&mut out, &mut Vec::new());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].base, b'T');
+    }
+
+    #[test]
+    fn molecule_key_distinguishes_contigs_and_anonymous_offsets() {
+        use rust_htslib::bam::record::{Cigar, CigarString};
+        let mut scratch = Vec::new();
+        let make = |qname: &[u8], tid: i32, pos: i64, paired: bool| {
+            let mut r = Record::new();
+            let cig = CigarString(vec![Cigar::Match(10)]);
+            r.set(qname, Some(&cig), &[b'A'; 10], &[30u8; 10]);
+            r.set_tid(tid);
+            r.set_pos(pos);
+            if paired {
+                r.set_paired();
+            }
+            r
+        };
+        let u0 = make(b"r1", 0, 100, false);
+        let u1 = make(b"r1", 1, 100, false);
+        assert_ne!(
+            molecule_key_at(&mut scratch, &u0, Some(10)),
+            molecule_key_at(&mut scratch, &u1, Some(10))
+        );
+
+        let a1 = make(b"*", 0, 100, false);
+        let a2 = make(b"*", 0, 100, true);
+        assert_ne!(
+            molecule_key_at(&mut scratch, &a1, Some(100)),
+            molecule_key_at(&mut scratch, &a1, Some(200))
+        );
+        assert_ne!(
+            molecule_key_at(&mut scratch, &a2, Some(100)),
+            molecule_key_at(&mut scratch, &a2, Some(200))
+        );
     }
 }
