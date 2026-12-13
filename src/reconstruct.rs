@@ -4342,7 +4342,13 @@ fn assign_reads_and_consensus(
         .max()
         .unwrap_or(1);
     let margin = cfg.reads.max_span + max_ref + 1;
-    let mut names: Vec<(Vec<u8>, Option<String>, Option<i64>)> = Vec::new();
+    struct ReadMeta {
+        qname: Vec<u8>,
+        rg: Option<String>,
+        pos: Option<i64>,
+        mol_key: u128,
+    }
+    let mut names: Vec<ReadMeta> = Vec::new();
     let mut ids: crate::read_identity::KeyMap<usize> = Default::default();
     let mut mol_scratch: Vec<u8> = Vec::new();
     let mut states: Vec<u8> = Vec::new();
@@ -4443,7 +4449,12 @@ fn assign_reads_and_consensus(
                             _ => None,
                         };
                         let pos = (!rec.is_paired()).then(|| rec.pos() + 1);
-                        names.push((rec.qname().to_vec(), rg, pos));
+                        names.push(ReadMeta {
+                            qname: rec.qname().to_vec(),
+                            rg,
+                            pos,
+                            mol_key: key,
+                        });
                         id
                     })
                 });
@@ -4590,11 +4601,16 @@ fn assign_reads_and_consensus(
         );
         writeln!(
             w,
-            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches\tprimary\tmosaic\tread_group\tpos"
+            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches\tprimary\tmosaic\tread_group\tpos\tmolecule"
         )?;
         for (row, &prim) in rows.iter().zip(&is_primary) {
             let b_num = row.block_idx + 1;
-            let (ref raw_name, ref rg, pos) = names[row.read];
+            let ReadMeta {
+                qname: ref raw_name,
+                ref rg,
+                pos,
+                mol_key,
+            } = names[row.read];
             let name = String::from_utf8_lossy(raw_name);
             let (hap, label) = match row.hap {
                 Some(h) => {
@@ -4605,7 +4621,7 @@ fn assign_reads_and_consensus(
             };
             writeln!(
                 w,
-                "{name}\t{}\t{b_num}\t{hap}\t{label}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{name}\t{}\t{b_num}\t{hap}\t{label}\t{:.6}\t{:.6}\t{}\t{}\t{}\t{}\t{}\t{}\t{mol_key:032x}",
                 blocks[row.block_idx].contig,
                 row.posterior,
                 row.margin,
@@ -5524,6 +5540,7 @@ pub fn run(
     output: &Path,
     cfg: &ReconstructConfig,
 ) -> Result<ReconstructSummary> {
+    cfg.reads.validate()?;
     if !cfg.error_rate.is_finite() || !(0.0..1.0).contains(&cfg.error_rate) || cfg.error_rate == 0.0
     {
         bail!("--error-rate must be greater than 0 and less than 1");
@@ -6815,7 +6832,7 @@ mod tests {
         let a_lines: Vec<&str> = assign.lines().collect();
         assert_eq!(
             a_lines[0],
-            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches\tprimary\tmosaic\tread_group\tpos"
+            "read\tcontig\tblock\thaplotype\tassignment\tposterior\tmargin\tinformative_sites\tmismatches\tprimary\tmosaic\tread_group\tpos\tmolecule"
         );
         assert_eq!(a_lines.len(), 103);
         assert!(a_lines
@@ -8730,7 +8747,7 @@ mod tests {
         let mut rgs_by_pair: HashMap<(String, String), String> = HashMap::new();
         for line in assign_text.lines().skip(1) {
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 13);
+            assert_eq!(cols.len(), 14);
             let key = (
                 cols[0].to_owned(),
                 cols[11].to_owned(),
@@ -9041,19 +9058,13 @@ mod tests {
         let mut counts_by_hap: HashMap<String, usize> = HashMap::new();
         for line in assign_text.lines().skip(1) {
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 13);
+            assert_eq!(cols.len(), 14);
             assert_eq!(cols[0], "*");
             assert_eq!(cols[11], ".");
             assert_ne!(cols[12], ".");
+            assert_eq!(cols[13].len(), 32);
             assert_eq!(cols[9], "1");
-            let key = (
-                cols[0].to_owned(),
-                cols[11].to_owned(),
-                cols[12].to_owned(),
-                cols[1].to_owned(),
-                cols[2].to_owned(),
-            );
-            assert!(seen.insert(key), "duplicate exported molecule key: {line}");
+            assert!(seen.insert(cols[13].to_owned()), "duplicate exported molecule key: {line}");
             *counts_by_hap.entry(cols[4].to_owned()).or_insert(0) += 1;
         }
         assert_eq!(seen.len(), 64);
@@ -9254,12 +9265,182 @@ mod tests {
         assert_eq!(rows.len(), 128);
         for line in rows {
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 13);
+            assert_eq!(cols.len(), 14);
             assert_eq!(cols[9], "1", "expected primary=1 on row: {line}");
             *prim_by_contig.entry(cols[1].to_owned()).or_insert(0) += 1;
         }
         assert_eq!(prim_by_contig.get("ctg1"), Some(&64));
         assert_eq!(prim_by_contig.get("ctg2"), Some(&64));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anonymous_paired_proper_mates_merge_and_export_distinct_molecules() {
+        use rust_htslib::bam::{
+            header::{Header, HeaderRecord},
+            record::{Cigar, CigarString},
+            Format, Record, Writer,
+        };
+        let dir = std::env::temp_dir().join(format!("minorcall_anon_paired_mol_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let len = 300usize;
+        let ref_seq = vec![b'A'; len];
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(&ref_path, format!(">ctg\n{}\n", String::from_utf8_lossy(&ref_seq))).unwrap();
+        let vcf_path = dir.join("sites.vcf");
+        std::fs::write(
+            &vcf_path,
+            "##fileformat=VCFv4.2\n##contig=<ID=ctg,length=300>\n\
+             ##INFO=<ID=AF,Number=A,Type=Float,Description=\"AF\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             ctg\t46\t.\tA\tC\t60\tPASS\tAF=0.5\n\
+             ctg\t181\t.\tA\tG\t60\tPASS\tAF=0.5\n",
+        )
+        .unwrap();
+
+        let bam_path = dir.join("reads.bam");
+        let mut hdr = Header::new();
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "ctg").push_tag(b"LN", len);
+        hdr.push_record(&sq);
+        let mut hd = HeaderRecord::new(b"HD");
+        hd.push_tag(b"VN", "1.6").push_tag(b"SO", "coordinate");
+        hdr.push_record(&hd);
+        {
+            let mut writer = Writer::from_path(&bam_path, &hdr, Format::Bam).unwrap();
+            let qual = vec![30u8; 80];
+            let cigar = CigarString(vec![Cigar::Match(80)]);
+            // Write coordinate-sorted R1 reads then R2 reads, all with QNAME="*".
+            for i in 0..32usize {
+                let r1_pos = 10 + i;
+                let r2_pos = 140 + i;
+                let mut seq = vec![b'A'; 80];
+                if i >= 16 {
+                    seq[45 - r1_pos] = b'C';
+                }
+                let mut r1 = Record::new();
+                r1.set(b"*", Some(&cigar), &seq, &qual);
+                r1.set_tid(0);
+                r1.set_pos(r1_pos as i64);
+                r1.set_mtid(0);
+                r1.set_mpos(r2_pos as i64);
+                r1.set_paired();
+                r1.set_first_in_template();
+                r1.set_mapq(60);
+                writer.write(&r1).unwrap();
+            }
+            for i in 0..32usize {
+                let r1_pos = 10 + i;
+                let r2_pos = 140 + i;
+                let mut seq = vec![b'A'; 80];
+                if i >= 16 {
+                    seq[180 - r2_pos] = b'G';
+                }
+                let mut r2 = Record::new();
+                r2.set(b"*", Some(&cigar), &seq, &qual);
+                r2.set_tid(0);
+                r2.set_pos(r2_pos as i64);
+                r2.set_mtid(0);
+                r2.set_mpos(r1_pos as i64);
+                r2.set_paired();
+                r2.set_last_in_template();
+                r2.set_mapq(60);
+                writer.write(&r2).unwrap();
+            }
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        let out_tsv = dir.join("hap.tsv");
+        let out_assign = dir.join("assign.tsv");
+        let mut c = cfg();
+        c.read_assignments = Some(out_assign.clone());
+        let summary = run(&ref_path, &bam_path, &vcf_path, &out_tsv, &c).unwrap();
+        assert_eq!(summary.assigned_reads, 32, "32 anonymous pairs should yield 32 molecules, not 64");
+
+        let assign_text = std::fs::read_to_string(&out_assign).unwrap();
+        let mut molecules = HashSet::new();
+        let rows: Vec<&str> = assign_text.lines().skip(1).collect();
+        assert_eq!(rows.len(), 32);
+        for line in rows {
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 14);
+            assert_eq!(cols[9], "1");
+            assert_eq!(cols[12], ".");
+            assert!(molecules.insert(cols[13].to_owned()), "duplicate molecule ID: {line}");
+        }
+        assert_eq!(molecules.len(), 32);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anonymous_unpaired_same_start_exports_distinct_molecules() {
+        use rust_htslib::bam::{
+            header::{Header, HeaderRecord},
+            record::{Cigar, CigarString},
+            Format, Record, Writer,
+        };
+        let dir = std::env::temp_dir().join(format!("minorcall_anon_unpaired_same_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let len = 200usize;
+        let ref_seq = vec![b'A'; len];
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(&ref_path, format!(">ctg\n{}\n", String::from_utf8_lossy(&ref_seq))).unwrap();
+        let vcf_path = dir.join("sites.vcf");
+        std::fs::write(
+            &vcf_path,
+            "##fileformat=VCFv4.2\n##contig=<ID=ctg,length=200>\n\
+             ##INFO=<ID=AF,Number=A,Type=Float,Description=\"AF\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             ctg\t41\t.\tA\tC\t60\tPASS\tAF=0.5\n\
+             ctg\t81\t.\tA\tG\t60\tPASS\tAF=0.5\n",
+        )
+        .unwrap();
+
+        let bam_path = dir.join("reads.bam");
+        let mut hdr = Header::new();
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "ctg").push_tag(b"LN", len);
+        hdr.push_record(&sq);
+        let mut hd = HeaderRecord::new(b"HD");
+        hd.push_tag(b"VN", "1.6").push_tag(b"SO", "coordinate");
+        hdr.push_record(&hd);
+        {
+            let mut writer = Writer::from_path(&bam_path, &hdr, Format::Bam).unwrap();
+            let qual = vec![30u8; len];
+            let cigar = CigarString(vec![Cigar::Match(len as u32)]);
+            for i in 0..64usize {
+                let mut seq = ref_seq.clone();
+                if i >= 32 {
+                    seq[40] = b'C';
+                    seq[80] = b'G';
+                }
+                let mut rec = Record::new();
+                rec.set(b"*", Some(&cigar), &seq, &qual);
+                rec.set_tid(0);
+                rec.set_pos(0);
+                rec.set_mapq(60);
+                writer.write(&rec).unwrap();
+            }
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        let out_tsv = dir.join("hap.tsv");
+        let out_assign = dir.join("assign.tsv");
+        let mut c = cfg();
+        c.read_assignments = Some(out_assign.clone());
+        let summary = run(&ref_path, &bam_path, &vcf_path, &out_tsv, &c).unwrap();
+        assert_eq!(summary.assigned_reads, 64);
+
+        let assign_text = std::fs::read_to_string(&out_assign).unwrap();
+        let mut molecules = HashSet::new();
+        for line in assign_text.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 14);
+            assert!(molecules.insert(cols[13].to_owned()), "duplicate molecule ID: {line}");
+        }
+        assert_eq!(molecules.len(), 64);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

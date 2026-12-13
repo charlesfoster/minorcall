@@ -28,7 +28,32 @@ use std::path::Path;
 use crate::vcf_io::VcfSink;
 use rust_htslib::{bam, bam::Read};
 
-const CODE: &[u8; 64] = b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG";
+fn genetic_code(table: u8) -> Option<&'static [u8; 64]> {
+    // Codon index is base1 * 16 + base2 * 4 + base3 with T=0, C=1, A=2, G=3 (NCBI tables).
+    Some(match table {
+        1 | 11 => b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+        2 => b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSS**VVVVAAAADDEEGGGG",
+        3 => b"FFLLSSSSYY**CCWWTTTTPPPPHHQQRRRRIIMMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+        4 => b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+        5 => b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSSSVVVVAAAADDEEGGGG",
+        6 => b"FFLLSSSSYYQQCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+        9 => b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG",
+        10 => b"FFLLSSSSYY**CCCWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+        12 => b"FFLLSSSSYY**CC*WLLLSPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+        13 => b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSGGVVVVAAAADDEEGGGG",
+        14 => b"FFLLSSSSYYY*CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG",
+        15 => b"FFLLSSSSYY*QCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+        16 => b"FFLLSSSSYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+        21 => b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNNKSSSSVVVVAAAADDEEGGGG",
+        22 => b"FFLLSS*SYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+        23 => b"FF*LSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+        24 => b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSSKVVVVAAAADDEEGGGG",
+        25 => b"FFLLSSSSYY**CCGWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+        26 => b"FFLLSSSSYY**CC*WLLLAPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+        33 => b"FFLLSSSSYYY*CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSSKVVVVAAAADDEEGGGG",
+        _ => return None,
+    })
+}
 
 fn base_index(b: u8) -> Option<usize> {
     match b.to_ascii_uppercase() {
@@ -54,7 +79,8 @@ fn revcomp(s: &[u8]) -> Vec<u8> {
     s.iter().rev().map(|&b| complement(b)).collect()
 }
 
-fn translate(cds: &[u8], phase: usize) -> Vec<u8> {
+fn translate(cds: &[u8], phase: usize, table: u8) -> Vec<u8> {
+    let code = genetic_code(table).expect("validated transl_table");
     let mut protein = Vec::with_capacity(cds.len() / 3);
     let mut i = phase;
     while i + 3 <= cds.len() {
@@ -63,7 +89,7 @@ fn translate(cds: &[u8], phase: usize) -> Vec<u8> {
             base_index(cds[i + 1]),
             base_index(cds[i + 2]),
         ) {
-            (Some(a), Some(b), Some(c)) => CODE[a * 16 + b * 4 + c],
+            (Some(a), Some(b), Some(c)) => code[a * 16 + b * 4 + c],
             _ => b'X',
         };
         protein.push(aa);
@@ -89,6 +115,7 @@ struct Transcript {
     /// Genomic [start, end) segments in transcription order.
     segments: Vec<(i64, i64)>,
     phase: usize,
+    transl_table: u8,
     cds: Vec<u8>,
     protein_seq: Vec<u8>,
     peptides: Vec<Peptide>,
@@ -184,13 +211,24 @@ fn parse_gff(path: &Path) -> Result<Vec<Feature>> {
                 attrs.insert(k.trim().to_owned(), decode(v.trim()));
             }
         }
+        let phase = match f[7] {
+            "." => None,
+            "0" => Some(0),
+            "1" => Some(1),
+            "2" => Some(2),
+            other => bail!(
+                "{}:{}: invalid GFF3 phase '{other}' (expected '.', '0', '1', or '2')",
+                path.display(),
+                n + 1
+            ),
+        };
         features.push(Feature {
             contig: f[0].to_owned(),
             kind: f[2].to_owned(),
             start,
             end,
             strand: f[6].bytes().next().unwrap_or(b'.'),
-            phase: f[7].parse().ok(),
+            phase,
             attrs,
         });
     }
@@ -246,6 +284,18 @@ fn peptide_label(f: &Feature) -> String {
     "peptide".to_owned()
 }
 
+fn parent_list(f: &Feature) -> Vec<&str> {
+    f.attrs
+        .get("Parent")
+        .map(|p| {
+            p.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn load_transcripts(
     gff: &Path,
     reference: &HashMap<String, Vec<u8>>,
@@ -253,9 +303,11 @@ fn load_transcripts(
 ) -> Result<Vec<Transcript>> {
     let features = parse_gff(gff)?;
     let mut gene_names: HashMap<String, String> = HashMap::new();
+    let mut gene_features: HashMap<&str, &Feature> = HashMap::new();
     for f in &features {
         if f.kind == "gene" {
             if let Some(id) = f.attrs.get("ID") {
+                gene_features.insert(id.as_str(), f);
                 let name = f.attrs.get("Name").or_else(|| f.attrs.get("gene")).cloned();
                 if let Some(name) = name {
                     gene_names.insert(id.clone(), name);
@@ -265,31 +317,42 @@ fn load_transcripts(
     }
     // The segments of one protein are joined by their Parent when that is a
     // transcript feature (mRNA, transcript: Ensembl, bcftools csq), otherwise by a
-    // shared ID (NCBI: Parent is the gene, segments repeat the CDS ID).
-    let transcript_ids: std::collections::HashSet<&str> = features
-        .iter()
-        .filter(|f| {
-            matches!(
-                f.kind.as_str(),
-                "mRNA" | "transcript" | "ncRNA" | "lnc_RNA" | "rRNA" | "tRNA"
-            )
-        })
-        .filter_map(|f| f.attrs.get("ID").map(String::as_str))
-        .collect();
-    let cds_key = |f: &Feature| -> String {
-        match (f.attrs.get("Parent"), f.attrs.get("ID")) {
-            (Some(parent), _) if transcript_ids.contains(parent.as_str()) => parent.clone(),
-            (_, Some(id)) => id.clone(),
-            (Some(parent), None) => parent.clone(),
-            _ => format!("cds_{}_{}", f.contig, f.start),
+    // shared ID (NCBI: Parent is the gene, segments repeat the CDS ID). Comma-separated
+    // Parent values map a shared CDS to each listed parent transcript individually.
+    let mut transcript_features: HashMap<&str, &Feature> = HashMap::new();
+    for f in &features {
+        if matches!(
+            f.kind.as_str(),
+            "mRNA" | "transcript" | "ncRNA" | "lnc_RNA" | "rRNA" | "tRNA"
+        ) {
+            if let Some(id) = f.attrs.get("ID") {
+                transcript_features.insert(id.as_str(), f);
+            }
         }
+    }
+    let cds_keys = |f: &Feature| -> Vec<String> {
+        let parents = parent_list(f);
+        if !parents.is_empty()
+            && (parents.len() > 1
+                || parents
+                    .iter()
+                    .any(|p| transcript_features.contains_key(p)))
+        {
+            return parents.into_iter().map(str::to_owned).collect();
+        }
+        if let Some(id) = f.attrs.get("ID") {
+            return vec![id.clone()];
+        }
+        if !parents.is_empty() {
+            return parents.into_iter().map(str::to_owned).collect();
+        }
+        vec![format!("cds_{}_{}", f.contig, f.start)]
     };
     let mut groups: BTreeMap<(String, String), Vec<&Feature>> = BTreeMap::new();
     for f in features.iter().filter(|f| f.kind == "CDS") {
-        groups
-            .entry((f.contig.clone(), cds_key(f)))
-            .or_default()
-            .push(f);
+        for key in cds_keys(f) {
+            groups.entry((f.contig.clone(), key)).or_default().push(f);
+        }
     }
     let mut transcripts = Vec::new();
     for ((contig, key), mut segs) in groups {
@@ -331,22 +394,71 @@ fn load_transcripts(
             continue;
         }
         let first = segs[0];
-        let parent_gene = first.attrs.get("Parent").and_then(|p| gene_names.get(p));
-        let gene = first
-            .attrs
-            .get("gene")
+        let tx = transcript_features.get(key.as_str()).copied();
+        let parent_gene_lookup = |f: &Feature| {
+            parent_list(f)
+                .into_iter()
+                .find_map(|id| gene_names.get(id))
+        };
+        let parent_gene = tx
+            .and_then(|tf| tf.attrs.get("gene").or_else(|| parent_gene_lookup(tf)))
+            .or_else(|| {
+                segs.iter()
+                    .filter(|s| parent_list(s).len() <= 1)
+                    .find_map(|s| parent_gene_lookup(s))
+            })
+            .or_else(|| parent_gene_lookup(first));
+        let own_attr = |attr: &str| {
+            segs.iter()
+                .filter(|s| parent_list(s).len() <= 1)
+                .find_map(|s| s.attrs.get(attr))
+                .or_else(|| segs.iter().find_map(|s| s.attrs.get(attr)))
+        };
+        let gene = own_attr("gene")
             .or(parent_gene)
-            .or_else(|| first.attrs.get("Name"))
-            .or_else(|| first.attrs.get("locus_tag"))
+            .or_else(|| gene_names.get(&key))
+            .or_else(|| tx.and_then(|tf| tf.attrs.get("Name")))
+            .or_else(|| own_attr("Name"))
+            .or_else(|| own_attr("locus_tag"))
             .map(|s| clean(s))
             .unwrap_or_else(|| clean(&key));
-        let protein = first
-            .attrs
-            .get("protein_id")
-            .or_else(|| first.attrs.get("Name"))
+        let protein = own_attr("protein_id")
+            .or_else(|| tx.and_then(|tf| tf.attrs.get("protein_id").or_else(|| tf.attrs.get("Name"))))
+            .or_else(|| own_attr("Name"))
             .map(|s| clean(s))
             .unwrap_or_else(|| clean(&key));
-        let protein_seq = translate(&cds, phase);
+        let parse_table = |raw: &str| -> Result<u8> {
+            let t = raw
+                .parse::<u8>()
+                .ok()
+                .filter(|&id| genetic_code(id).is_some());
+            t.ok_or_else(|| anyhow::anyhow!("CDS {key}: unsupported GFF3 transl_table={raw}"))
+        };
+        let mut raw_tables = segs
+            .iter()
+            .filter_map(|s| s.attrs.get("transl_table").map(String::as_str));
+        let transl_table = if let Some(first_tt) = raw_tables.next() {
+            let t = parse_table(first_tt)?;
+            for other_tt in raw_tables {
+                if parse_table(other_tt)? != t {
+                    bail!("CDS {key} has conflicting transl_table values");
+                }
+            }
+            t
+        } else if let Some(tx_tt) = tx.and_then(|tf| tf.attrs.get("transl_table")) {
+            parse_table(tx_tt)?
+        } else if let Some(gene_tt) = tx
+            .into_iter()
+            .flat_map(|tf| parent_list(tf))
+            .chain(parent_list(first))
+            .filter_map(|id| gene_features.get(id).and_then(|gf| gf.attrs.get("transl_table")))
+            .next()
+        {
+            parse_table(gene_tt)?
+        } else {
+            1
+        };
+        let protein_seq = translate(&cds, phase, transl_table);
         if cds.len().saturating_sub(phase) % 3 != 0 {
             warnings.push(format!(
                 "CDS {key} ({gene}) is not a multiple of 3; the last partial codon is ignored"
@@ -359,6 +471,7 @@ fn load_transcripts(
             strand,
             segments,
             phase,
+            transl_table,
             cds,
             protein_seq,
             peptides: Vec::new(),
@@ -381,7 +494,8 @@ fn load_transcripts(
         for t in transcripts.iter_mut().filter(|t| t.contig == contig) {
             let owns = features.iter().any(|c| {
                 c.kind == "CDS"
-                    && (cds_key(c) == parent || c.attrs.get("ID").map(String::as_str) == Some(parent))
+                    && (cds_keys(c).iter().any(|k| k == parent)
+                        || c.attrs.get("ID").map(String::as_str) == Some(parent))
                     && c.contig == t.contig
                     && t.segments.contains(&(c.start - 1, c.end))
             });
@@ -631,11 +745,33 @@ fn effect_alleles(t: &Transcript, alleles: &[&Allele], reference: &[u8]) -> Opti
     if edits.windows(2).any(|w| w[0].end > w[1].start) {
         return None; // overlapping edits cannot be applied together
     }
+    let translated_start = t.phase;
+    let translated_end = t.phase + t.protein_seq.len() * 3;
+    let touches_translated = |e: &Edit| {
+        if e.start < e.end {
+            e.start < translated_end && e.end > translated_start
+        } else if t.phase == 0 {
+            e.start < translated_end
+        } else {
+            e.start > translated_start && e.start < translated_end
+        }
+    };
+    if !edits.iter().any(touches_translated) {
+        return None;
+    }
     let mut alt_cds = t.cds.clone();
     for e in edits.iter().rev() {
         alt_cds.splice(e.start..e.end, e.replacement.iter().copied());
     }
-    let first_idx = edits[0].start;
+    let in_frame_idx = edits.iter().find_map(|e| {
+        if e.start < translated_end
+            && (e.end > translated_start || (e.start == e.end && e.start >= translated_start))
+        {
+            Some(e.start.max(translated_start))
+        } else {
+            None
+        }
+    })?;
     let mut seen_group = std::collections::HashSet::new();
     let cds_change = edits
         .iter()
@@ -647,9 +783,9 @@ fn effect_alleles(t: &Transcript, alleles: &[&Allele], reference: &[u8]) -> Opti
     if edits
         .iter()
         .all(|e| e.end == e.start + 1 && e.replacement.len() == 1)
-        && first_idx >= t.phase
+        && in_frame_idx >= translated_start
     {
-        let c0 = t.phase + (first_idx - t.phase) / 3 * 3;
+        let c0 = translated_start + (in_frame_idx - translated_start) / 3 * 3;
         if c0 + 3 <= t.cds.len() && c0 + 3 <= alt_cds.len() {
             codon_change = format!(
                 "{}>{}",
@@ -658,7 +794,7 @@ fn effect_alleles(t: &Transcript, alleles: &[&Allele], reference: &[u8]) -> Opti
             );
         }
     }
-    let alt_protein = translate(&alt_cds, t.phase);
+    let alt_protein = translate(&alt_cds, t.phase, t.transl_table);
     let refp = &t.protein_seq;
     let length_change = alt_cds.len() as i64 - t.cds.len() as i64;
     let mut codons = Vec::new();
@@ -685,9 +821,10 @@ fn effect_alleles(t: &Transcript, alleles: &[&Allele], reference: &[u8]) -> Opti
             .filter(|&i| refp[i] != alt_protein[i])
             .collect();
         if diffs.is_empty() {
-            let c = (first_idx.saturating_sub(t.phase)) / 3;
+            let c = (in_frame_idx - translated_start) / 3;
+            let &ref_aa = refp.get(c)?;
             consequence = "synonymous_variant";
-            aa_change = format!("{}{}=", aa(refp.get(c).copied().unwrap_or(b'X')), c + 1);
+            aa_change = format!("{}{}=", aa(ref_aa), c + 1);
             peptide = peptide_of(t, c, None);
             codons.push(c);
         } else {
@@ -1099,7 +1236,7 @@ fn observe_codons(
             *obs.codons
                 .entry(String::from_utf8_lossy(&coding).into_owned())
                 .or_default() += n;
-            *obs.residues.entry(translate(&coding, 0)[0]).or_default() += n;
+            *obs.residues.entry(translate(&coding, 0, t.transl_table)[0]).or_default() += n;
         }
         observed.insert((ti, codon), obs);
     }
@@ -1315,6 +1452,27 @@ fn collapse_entries(entries: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// Validate conflicting or incomplete `annotate` option combinations before reading inputs
+/// or creating any output file.
+pub fn validate_options(opts: &AnnotateOptions) -> Result<()> {
+    if opts.haplotype_effects.is_some() && !opts.phase && opts.haplotypes.is_none() {
+        bail!("--haplotype-effects requires --haplotypes or --phase");
+    }
+    if opts.phase && (opts.bam.is_none() || opts.haplotype_effects.is_none()) {
+        bail!("--phase needs --bam and --haplotype-effects");
+    }
+    if opts.phase && opts.haplotypes.is_some() {
+        bail!("--phase and --haplotypes are alternatives: one computes the haplotypes, the other reads them");
+    }
+    if opts.haplotypes.is_some() && opts.haplotype_effects.is_none() {
+        bail!("--haplotypes needs --haplotype-effects (where to write the combined effects)");
+    }
+    if opts.codon_table.is_some() && opts.bam.is_none() {
+        bail!("--codon-table needs --bam");
+    }
+    Ok(())
+}
+
 pub fn annotate(
     vcf: &Path,
     reference_path: &Path,
@@ -1322,6 +1480,7 @@ pub fn annotate(
     output: &Path,
     opts: &AnnotateOptions,
 ) -> Result<AnnotateSummary> {
+    validate_options(opts)?;
     let (_, reference) = crate::reference::read_fasta(reference_path)?;
     let mut summary = AnnotateSummary::default();
     let transcripts = load_transcripts(gff, &reference, &mut summary.warnings)?;
@@ -1462,7 +1621,7 @@ pub fn annotate(
                     if *n < 2 && *codon != ref_codon {
                         continue;
                     }
-                    let residue = translate(codon.as_bytes(), 0)[0] as char;
+                    let residue = translate(codon.as_bytes(), 0, t.transl_table)[0] as char;
                     let sig = format!("{}|{}|{}|{}", t.gene, t.strand as char, key.1 + 1, codon);
                     let text = format!(
                         "{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}",
@@ -1973,6 +2132,187 @@ mod tests {
             good_body.contains("MCSQ=1|frameshift_variant|") && good_body.contains("|c.1_1del|"),
             "unexpected good_body: {good_body}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn default_opts() -> AnnotateOptions {
+        AnnotateOptions {
+            cluster_min: 0,
+            cluster_window: 50,
+            bam: None,
+            min_mapq: 20,
+            min_baseq: 20,
+            exclude_duplicates: true,
+            platform: None,
+            primers: None,
+            codon_table: None,
+            phase: false,
+            phase_mode: PhaseMode::Haplotype,
+            haplotype_effects: None,
+            haplotypes: None,
+        }
+    }
+
+    #[test]
+    fn shared_cds_with_comma_separated_parent_annotates_each_transcript() {
+        let dir = std::env::temp_dir().join(format!("minorcall_ann_shared_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ref_path = dir.join("ref.fa");
+        // 1..6: ATGTTT (t1 start), 7..15: GATGCTTAA (shared: D A * in frame)
+        // Position 10 (GAT=D in t1 codon 3, t2 codon 2? Let's make t2 start at pos 4: TTT GATGCTTAA)
+        // ctg: 1..3 ATG (M), 4..6 ATG (M), 7..9 GAT (D -> GCT = A at pos 8 A>C), 10..12 TAA (*)
+        // For t1: CDS 1..12 -> M M D * => pos 8 A>C is D3A!
+        // For t2: CDS 4..12 -> M D *   => pos 8 A>C is D2A!
+        std::fs::write(&ref_path, ">ctg\nATGATGGATTAA\n").unwrap();
+        let gff_path = dir.join("shared.gff3");
+        std::fs::write(
+            &gff_path,
+            "##gff-version 3\n\
+             ctg\t.\tgene\t1\t12\t.\t+\t.\tID=g1;Name=G1\n\
+             ctg\t.\tmRNA\t1\t12\t.\t+\t.\tID=t1;Parent=g1;protein_id=P1\n\
+             ctg\t.\tmRNA\t4\t12\t.\t+\t.\tID=t2;Parent=g1;protein_id=P2\n\
+             ctg\t.\tCDS\t1\t6\t.\t+\t0\tID=c1;Parent=t1\n\
+             ctg\t.\tCDS\t4\t6\t.\t+\t0\tID=c2;Parent=t2\n\
+             ctg\t.\tCDS\t7\t12\t.\t+\t0\tID=c_shared;Parent=t1,t2\n",
+        )
+        .unwrap();
+        let vcf_path = dir.join("in.vcf");
+        std::fs::write(
+            &vcf_path,
+            "##fileformat=VCFv4.2\n##contig=<ID=ctg,length=12>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             ctg\t8\t.\tA\tC\t60\tPASS\t.\n",
+        )
+        .unwrap();
+        let out_vcf = dir.join("out.vcf");
+        annotate(&vcf_path, &ref_path, &gff_path, &out_vcf, &default_opts()).unwrap();
+        let body = std::fs::read_to_string(&out_vcf).unwrap();
+        assert!(body.contains("|G1|P1|+|D3A|"), "missing P1 D3A: {body}");
+        assert!(body.contains("|G1|P2|+|D2A|"), "missing P2 D2A: {body}");
+        assert!(!body.contains("t1_t2"), "unexpected merged t1_t2: {body}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_cds_ignores_bases_before_phase_and_in_incomplete_terminal_codon() {
+        let dir = std::env::temp_dir().join(format!("minorcall_ann_part_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ref_path = dir.join("ref.fa");
+        // 8 bases: A | ATG | AAA | T  (phase=1 -> protein MA; base 1 is before phase, base 8 is partial codon)
+        std::fs::write(&ref_path, ">ctg\nAATGAAAT\n").unwrap();
+        let gff_path = dir.join("partial.gff3");
+        std::fs::write(
+            &gff_path,
+            "##gff-version 3\n\
+             ctg\t.\tCDS\t1\t8\t.\t+\t1\tID=p1;gene=G\n",
+        )
+        .unwrap();
+        let vcf_path = dir.join("in.vcf");
+        std::fs::write(
+            &vcf_path,
+            "##fileformat=VCFv4.2\n##contig=<ID=ctg,length=8>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             ctg\t1\t.\tA\tC\t60\tPASS\t.\n\
+             ctg\t7\t.\tA\tG\t60\tPASS\t.\n\
+             ctg\t8\t.\tT\tC\t60\tPASS\t.\n",
+        )
+        .unwrap();
+        let out_vcf = dir.join("out.vcf");
+        let sum = annotate(&vcf_path, &ref_path, &gff_path, &out_vcf, &default_opts()).unwrap();
+        assert_eq!(sum.entries, 1);
+        let body = std::fs::read_to_string(&out_vcf).unwrap();
+        let data: Vec<&str> = body.lines().filter(|l| !l.starts_with('#')).collect();
+        assert!(!data[0].contains("MCSQ="), "base before phase annotated: {}", data[0]);
+        assert!(data[1].contains("|synonymous_variant|") && data[1].contains("|K2=|"), "in-frame codon failed: {}", data[1]);
+        assert!(!data[2].contains("MCSQ="), "partial terminal codon annotated: {}", data[2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transl_table_2_translates_tga_as_tryptophan() {
+        let dir = std::env::temp_dir().join(format!("minorcall_ann_tt2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ref_path = dir.join("ref.fa");
+        // ATG TGG TAA (M W *); mutating TGG -> TGA at pos 6 retains W under transl_table=2.
+        std::fs::write(&ref_path, ">ctg\nATGTGGTAA\n").unwrap();
+        let gff_path = dir.join("mt.gff3");
+        std::fs::write(
+            &gff_path,
+            "##gff-version 3\n\
+             ctg\t.\tCDS\t1\t9\t.\t+\t0\tID=mt;gene=MT;transl_table=2\n",
+        )
+        .unwrap();
+        let vcf_path = dir.join("in.vcf");
+        std::fs::write(
+            &vcf_path,
+            "##fileformat=VCFv4.2\n##contig=<ID=ctg,length=9>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             ctg\t6\t.\tG\tA\t60\tPASS\t.\n",
+        )
+        .unwrap();
+        let out_vcf = dir.join("out.vcf");
+        annotate(&vcf_path, &ref_path, &gff_path, &out_vcf, &default_opts()).unwrap();
+        let body = std::fs::read_to_string(&out_vcf).unwrap();
+        assert!(
+            body.contains("|synonymous_variant|") && body.contains("|W2=|"),
+            "expected synonymous W2= under transl_table=2: {body}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn haplotype_effects_without_source_is_rejected_before_creating_vcf() {
+        let dir = std::env::temp_dir().join(format!("minorcall_ann_heff_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_vcf = dir.join("out.vcf");
+        let opts = AnnotateOptions {
+            haplotype_effects: Some(dir.join("effects.tsv")),
+            ..default_opts()
+        };
+        let err = annotate(
+            &dir.join("missing.vcf"),
+            &dir.join("missing.fa"),
+            &dir.join("missing.gff"),
+            &out_vcf,
+            &opts,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--haplotype-effects requires"), "{err}");
+        assert!(!out_vcf.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gff_rejects_invalid_phase_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("minorcall_ann_badphase_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(&ref_path, ">ctg\nATGTTTTAA\n").unwrap();
+        for bad_phase in ["18446744073709551615", "3", "-1"] {
+            let gff_path = dir.join("bad.gff3");
+            std::fs::write(
+                &gff_path,
+                format!("##gff-version 3\nctg\t.\tCDS\t1\t9\t.\t+\t{bad_phase}\tID=c1\n"),
+            )
+            .unwrap();
+            let vcf_path = dir.join("in.vcf");
+            std::fs::write(
+                &vcf_path,
+                "##fileformat=VCFv4.2\n##contig=<ID=ctg,length=9>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+            )
+            .unwrap();
+            let err = annotate(&vcf_path, &ref_path, &gff_path, &dir.join("out.vcf"), &default_opts())
+                .unwrap_err();
+            assert!(err.to_string().contains("invalid GFF3 phase"), "{err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

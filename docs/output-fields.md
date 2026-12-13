@@ -235,6 +235,7 @@ With `--read-assignments PATH`, writes a tab-separated table with one row per mo
 | `mosaic` | For a molecule assigned to a mosaic, its pieces as in the table at `-o` (`H1/H2:2881-3157`); `.` otherwise. With `--chimeras split` alone, that includes mosaics found only once others were split. The mosaic is not in the split table; its `absorbed` entries there show where its share went. |
 | `read_group` | BAM `RG` tag identifying the molecule's read group alongside `read`, or `.` if the read has no `RG` tag. |
 | `pos` | 1-based alignment start (`POS`) distinguishing unpaired molecules that share `read` and `read_group`, or `.` for paired reads whose mates combine by `(read, read_group)`. |
+| `molecule` | 32-hex-character internal molecule identifier shared across all blocks for the same molecule, distinguishing individual molecules even when `read` is `*` or coordinates repeat. |
 
 ### Which haplotypes are real
 

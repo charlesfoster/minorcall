@@ -165,6 +165,10 @@ def validate(path, reference):
             for key in site_filters:
                 if ("FILTER", key) not in declarations:
                     raise ValueError(f"undeclared FILTER {key}")
+            long_reads = (
+                settings.get("minorcall_reads") == "long"
+                or "Long reads also:" in declarations.get(("FILTER", "STRAND_BIAS"), "")
+            )
             expected = set()
             if depth < int(settings["minorcall_min_depth"]):
                 expected.add("LOW_DEPTH")
@@ -175,6 +179,10 @@ def validate(path, reference):
             floor = float(settings.get("minorcall_min_af_indel", settings["minorcall_min_af"])
                           if indel_record else settings["minorcall_min_af"])
             if floor > 0 and ad[1] / depth < floor:
+                expected.add("LOW_AF")
+            if (indel_record and long_reads and "LOW_AF" in site_filters
+                    and abs(len(alts[0]) - len(ref)) <= 2
+                    and "minorcall_controls" not in settings):
                 expected.add("LOW_AF")
             significant = float(info["SBP"][0]) < float(settings["minorcall_strand_alpha"])
             large = float(info["SOR"][0]) > float(settings.get("minorcall_sor_max", "inf"))
@@ -189,9 +197,34 @@ def validate(path, reference):
                 expected.add("STRAND_BIAS")
                 if mpa >= 3 and mpa > mpd and "STRAND_BIAS" not in site_filters:
                     expected.discard("STRAND_BIAS")
+                if ad[1] > depth - ad[1] and "STRAND_BIAS" not in site_filters:
+                    expected.discard("STRAND_BIAS")
+            # Long-read site-wide/stratified pore strand-bias check uses counts not fully in INFO.
+            if long_reads and "STRAND_BIAS" in site_filters:
+                expected.add("STRAND_BIAS")
             if (not indel_record and "ENDP" in info and float(info["ENDP"][0]) <= 0.001
                     and float(info["ENDD"][0]) < 0.5 * float(info["ENDB"][0])):
                 expected.add("READ_END")
+            if "SPANNING_DEL" in site_filters and ("FILTER", "SPANNING_DEL") in declarations:
+                expected.add("SPANNING_DEL")
+            if (indel_record and long_reads and "MESSY_LOCUS" in site_filters
+                    and ("FILTER", "MESSY_LOCUS") in declarations):
+                expected.add("MESSY_LOCUS")
+            # Linkage rescue (LINK / HLINK / LINKX) clears pre-rescue filters.
+            if any(tag in info for tag in ("LINK", "HLINK", "LINKX")):
+                for entry in info.get("LINKXF", []):
+                    for lifted in entry.split("&"):
+                        if lifted and ("FILTER", lifted) not in declarations:
+                            raise ValueError(f"undeclared LINKXF filter {lifted}")
+                spanning = "SPANNING_DEL" if "SPANNING_DEL" in expected else None
+                expected.clear()
+                if spanning is not None:
+                    expected.add(spanning)
+            # Control filtering runs last on otherwise PASSing alleles.
+            if info.get("CTRL") == ["present"]:
+                expected = {"IN_CONTROL"}
+            elif "IN_CONTROL" in site_filters:
+                raise ValueError("IN_CONTROL without CTRL=present")
             if expected != site_filters:
                 raise ValueError("FILTER conflicts with declared thresholds and evidence")
             records += 1

@@ -213,6 +213,7 @@ class EndToEnd(unittest.TestCase):
                 "-o", str(vcf), "--min-alt-count", "3", "--keep-filtered", "--no-indels", "-q",
             ], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(validate(vcf, fasta), len(records(vcf)))
             audit_doc = json.loads(pathlib.Path(str(vcf) + ".audit.json").read_text())
             self.assertEqual(audit_doc["platform"]["base_qualities"], {"kind": "constant", "value": 20})
             by_pos = {int(r[1]): r[6] for r in records(vcf)}
@@ -253,7 +254,7 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(len(rec_rows), 2, rec_rows)
             self.assertGreater(sum(1 for l in rec_fa.read_text().splitlines() if l.startswith(">")), 0)
             assign_lines = rec_reads.read_text().splitlines()
-            self.assertIn("\tprimary\tmosaic\tread_group\tpos\n", assign_lines[0] + "\n")
+            self.assertIn("\tprimary\tmosaic\tread_group\tpos\tmolecule\n", assign_lines[0] + "\n")
             self.assertEqual(len(assign_lines), 61)
             for mode in ("haplotype", "reconstruct"):
                 eff, ann = d / f"eff_{mode}.tsv", d / f"ann_{mode}.vcf"
@@ -357,6 +358,62 @@ class EndToEnd(unittest.TestCase):
             ], capture_output=True, text=True)
             self.assertNotEqual(star_proc.returncode, 0)
             self.assertIn("no base qualities", star_proc.stderr)
+
+    def test_validator_handles_long_read_strand_bias_and_linkx_in_control(self):
+        """Semantic validator accepts long-read STRAND_BIAS and LINKX->IN_CONTROL and rejects bogus IN_CONTROL."""
+        with tempfile.TemporaryDirectory() as name:
+            d = pathlib.Path(name)
+            ref_fa = d / "ref.fa"
+            ref_fa.write_text(">ctg\n" + ("ACGT" * 25) + "\n")
+            vcf = d / "lr.vcf"
+            vcf.write_text(
+                "##fileformat=VCFv4.5\n"
+                "##minorcall_bonferroni_tests=300\n"
+                "##minorcall_min_depth=10\n"
+                "##minorcall_min_alt_count=2\n"
+                "##minorcall_alpha=0.05\n"
+                "##minorcall_strand_alpha=0.001\n"
+                "##minorcall_min_af=0\n"
+                "##minorcall_reads=long\n"
+                "##minorcall_controls=1\n"
+                "##contig=<ID=ctg,length=100>\n"
+                "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n"
+                "##INFO=<ID=AD,Number=R,Type=Integer,Description=\"AD\">\n"
+                "##INFO=<ID=OD,Number=1,Type=Integer,Description=\"OD\">\n"
+                "##INFO=<ID=AF,Number=A,Type=Float,Description=\"AF\">\n"
+                "##INFO=<ID=PERR,Number=A,Type=Float,Description=\"PERR\">\n"
+                "##INFO=<ID=PCORR,Number=A,Type=Float,Description=\"PCORR\">\n"
+                "##INFO=<ID=PMETHOD,Number=A,Type=String,Description=\"PMETHOD\">\n"
+                "##INFO=<ID=SBP,Number=A,Type=Float,Description=\"SBP\">\n"
+                "##INFO=<ID=SOR,Number=A,Type=Float,Description=\"SOR\">\n"
+                "##INFO=<ID=SAF,Number=A,Type=Integer,Description=\"SAF\">\n"
+                "##INFO=<ID=SAR,Number=A,Type=Integer,Description=\"SAR\">\n"
+                "##INFO=<ID=MBQ,Number=A,Type=Integer,Description=\"MBQ\">\n"
+                "##INFO=<ID=MMQ,Number=A,Type=Integer,Description=\"MMQ\">\n"
+                "##INFO=<ID=MAQ,Number=A,Type=Float,Description=\"MAQ\">\n"
+                "##INFO=<ID=AS_FILTER,Number=A,Type=String,Description=\"AS_FILTER\">\n"
+                "##INFO=<ID=LINKX,Number=1,Type=String,Description=\"LINKX\">\n"
+                "##INFO=<ID=LINKXF,Number=1,Type=String,Description=\"LINKXF\">\n"
+                "##INFO=<ID=CTRL,Number=1,Type=String,Description=\"CTRL\">\n"
+                "##INFO=<ID=CDP,Number=1,Type=Integer,Description=\"CDP\">\n"
+                "##INFO=<ID=CAD,Number=A,Type=Integer,Description=\"CAD\">\n"
+                "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n"
+                "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"AD\">\n"
+                "##FORMAT=<ID=OD,Number=1,Type=Integer,Description=\"OD\">\n"
+                "##FORMAT=<ID=AF,Number=A,Type=Float,Description=\"AF\">\n"
+                "##FILTER=<ID=ERROR_TEST,Description=\"err\">\n"
+                "##FILTER=<ID=STRAND_BIAS,Description=\"sb. Long reads also: site\">\n"
+                "##FILTER=<ID=IN_CONTROL,Description=\"ctrl\">\n"
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"
+                "ctg\t5\t.\tA\tG\t.\tSTRAND_BIAS\tDP=50;AD=40,10;OD=0;AF=0.2;PERR=1e-6;PCORR=3e-4;PMETHOD=EXACT;SBP=0.05;SOR=1.2;SAF=10;SAR=0;MBQ=25;MMQ=60;MAQ=0.01;AS_FILTER=STRAND_BIAS\tDP:AD:OD:AF\t50:40,10:0:0.2\n"
+                "ctg\t20\t.\tT\tC\t.\tIN_CONTROL\tDP=50;AD=45,5;OD=0;AF=0.1;PERR=0.1;PCORR=1;PMETHOD=EXACT;SBP=0.5;SOR=0.5;SAF=3;SAR=2;MBQ=25;MMQ=60;MAQ=0.01;AS_FILTER=IN_CONTROL;LINKX=25:G>T;LINKXF=ERROR_TEST;CTRL=present;CDP=50;CAD=5\tDP:AD:OD:AF\t50:45,5:0:0.1\n"
+            )
+            self.assertEqual(validate(vcf, ref_fa), 2)
+
+            bad_vcf = d / "bad.vcf"
+            bad_vcf.write_text(vcf.read_text().replace("CTRL=present", "CTRL=absent"))
+            with self.assertRaises(ValueError):
+                validate(bad_vcf, ref_fa)
 
 
 if __name__ == "__main__":

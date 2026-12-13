@@ -66,6 +66,21 @@ pub struct HaplotypeConfig {
     pub tuning: crate::platform::PlatformTuning,
 }
 
+impl HaplotypeConfig {
+    /// Validate numeric bounds before reading the BAM or phasing sites.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_span <= 0 || self.max_span > i64::from(i32::MAX) {
+            bail!("--max-span must be between 1 and {}", i32::MAX);
+        }
+        if !self.min_haplotype_fraction.is_finite()
+            || !(0.0..=1.0).contains(&self.min_haplotype_fraction)
+        {
+            bail!("--min-haplotype-fraction must be a finite fraction in [0, 1]");
+        }
+        Ok(())
+    }
+}
+
 /// Long reads: a substitution this close to an insertion or deletion of the same read is taken
 /// as misaligned, not as a state of the read.
 const NEAR_INDEL: i64 = 2;
@@ -161,12 +176,10 @@ pub(crate) fn load_sites(
     let mut record = reader.empty_record();
     while let Some(result) = reader.read(&mut record) {
         result?;
-        if record
-            .filters()
-            .any(|id| record.header().id_to_name(id) != b"PASS")
-        {
+        if !vcf_io::is_explicit_pass(&record) {
             continue;
         }
+        let as_filters = vcf_io::as_filters(&mut record);
         let Some(contig) = vcf_io::contig_of(&record)? else {
             continue;
         };
@@ -214,6 +227,13 @@ pub(crate) fn load_sites(
             .map(|v| v.to_vec())
             .unwrap_or_default();
         for (alt_idx, alt) in alleles.iter().skip(1).enumerate() {
+            if as_filters
+                .as_ref()
+                .and_then(|v| v.get(alt_idx))
+                .is_some_and(|tag| tag.as_slice() != b"PASS")
+            {
+                continue;
+            }
             let alt = alt.to_ascii_uppercase();
             summary.sites += 1;
             let valid_bases = reference_allele
@@ -638,10 +658,11 @@ impl ReadCache {
         bam.fetch((tid, sites[from].pos0.max(0), probe_hi))?;
         let density = bam.records().filter_map(Result::ok).count() as f64 / PROBE_BP as f64;
         let span = if density > 0.0 {
+            let two_span = cfg.max_span.saturating_mul(2);
             ((CACHE_READS as f64 / density) as i64)
-                .clamp((2 * cfg.max_span).max(1_000), 5_000.max(2 * cfg.max_span))
+                .clamp(two_span.max(1_000), 5_000.max(two_span))
         } else {
-            5_000.max(2 * cfg.max_span)
+            5_000.max(cfg.max_span.saturating_mul(2))
         };
         let mut to = from;
         while to < sites.len()
@@ -799,6 +820,7 @@ pub fn run(
     output: &Path,
     cfg: &HaplotypeConfig,
 ) -> Result<HaplotypeSummary> {
+    cfg.validate()?;
     let (_, reference) = crate::reference::read_fasta(reference_path)?;
     let primers = match &cfg.primers {
         Some(path) => crate::reference::Intervals::read(path, &reference)?,
@@ -1295,6 +1317,52 @@ mod tests {
         assert_eq!(cache.states(&cache.reads[0]).len(), n_sites);
         let mols = window_molecules(&cache, 0, 1, 0, 2);
         assert_eq!(mols.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn haplotype_config_rejects_invalid_span_and_nan_fraction() {
+        for bad_span in [0, -10, i64::MAX] {
+            let cfg = HaplotypeConfig {
+                max_span: bad_span,
+                ..HaplotypeConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "expected error for max_span={bad_span}");
+        }
+        for bad_frac in [f64::NAN, f64::INFINITY, -0.1, 1.5] {
+            let cfg = HaplotypeConfig {
+                min_haplotype_fraction: bad_frac,
+                ..HaplotypeConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "expected error for min_haplotype_fraction={bad_frac}");
+        }
+    }
+
+    #[test]
+    fn load_sites_rejects_dot_filter_and_non_pass_as_filter_alleles() {
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall_as_filter_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ref_seq = b"ACGTACGTAC".to_vec();
+        let vcf_path = dir.join("sites.vcf");
+        std::fs::write(
+            &vcf_path,
+            "##fileformat=VCFv4.2\n##contig=<ID=ctg,length=10>\n\
+             ##INFO=<ID=AF,Number=A,Type=Float,Description=\"AF\">\n\
+             ##INFO=<ID=AS_FILTER,Number=A,Type=String,Description=\"Per-ALT filter\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             ctg\t2\t.\tC\tA,G\t60\tPASS\tAF=0.1,0.9;AS_FILTER=PASS,LOW_DEPTH\n\
+             ctg\t5\t.\tA\tT\t60\t.\tAF=0.5\n",
+        )
+        .unwrap();
+        let reference = HashMap::from([("ctg".to_owned(), ref_seq)]);
+        let mut summary = HaplotypeSummary::default();
+        let sites = load_sites(&vcf_path, &reference, &mut summary, true).unwrap();
+        assert_eq!(sites.len(), 1);
+        assert_eq!((sites[0].pos0, sites[0].alt.as_slice()), (1, b"A".as_slice()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

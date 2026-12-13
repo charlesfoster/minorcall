@@ -161,23 +161,72 @@ fn ln_tail_tilted(probabilities: &[f64], k: usize) -> f64 {
     (cumulant - t * target + weighted.ln()).min(0.0)
 }
 
+fn ln_factorial(k: u128) -> f64 {
+    if k <= 1 {
+        return 0.0;
+    }
+    if k <= 32 {
+        return (2..=k).map(|i| (i as f64).ln()).sum();
+    }
+    // Lanczos approximation (g = 7, n = 9) for ln Gamma(k + 1) in O(1) space and time.
+    const G: f64 = 7.0;
+    const P: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let z = k as f64;
+    let mut x = P[0];
+    for (i, &c) in P.iter().enumerate().skip(1) {
+        x += c / (z + i as f64);
+    }
+    let t = z + G + 0.5;
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + x.ln()
+}
+
+fn ln_choose(a: u128, b: u128) -> f64 {
+    ln_factorial(a) - ln_factorial(b) - ln_factorial(a - b)
+}
+
+const FISHER_EXACT_SUPPORT_CAP: u128 = 100_000;
+
 /// Two-sided Fisher exact test with the usual probability-ordering definition.
+/// Runs in O(1) memory using Stirling/Lanczos log-factorials, switching to the
+/// continuity-corrected hypergeometric normal approximation when the support
+/// exceeds `100_000` states.
 pub fn fisher_two_sided(ref_fw: usize, ref_rv: usize, alt_fw: usize, alt_rv: usize) -> f64 {
-    let n = ref_fw + ref_rv + alt_fw + alt_rv;
+    let n = ref_fw as u128 + ref_rv as u128 + alt_fw as u128 + alt_rv as u128;
     if n == 0 {
         return 1.0;
     }
-    let fw = ref_fw + alt_fw;
-    let alt = alt_fw + alt_rv;
+    let fw = ref_fw as u128 + alt_fw as u128;
+    let alt = alt_fw as u128 + alt_rv as u128;
     let min_x = alt.saturating_sub(n - fw);
     let max_x = alt.min(fw);
-    let mut lf = vec![0.0; n + 1];
-    for i in 2..=n {
-        lf[i] = lf[i - 1] + (i as f64).ln();
+    if min_x == max_x {
+        return 1.0;
     }
-    let choose = |a: usize, b: usize| -> f64 { lf[a] - lf[b] - lf[a - b] };
-    let logp = |x: usize| -> f64 { choose(fw, x) + choose(n - fw, alt - x) - choose(n, alt) };
-    let observed = logp(alt_fw);
+    if max_x - min_x + 1 > FISHER_EXACT_SUPPORT_CAP {
+        let n_f = n as f64;
+        let fw_f = fw as f64;
+        let alt_f = alt as f64;
+        let expected = alt_f * fw_f / n_f;
+        let variance = alt_f * (n_f - alt_f) * fw_f * (n_f - fw_f) / (n_f * n_f * (n_f - 1.0));
+        if variance <= 0.0 {
+            return 1.0;
+        }
+        let deviation = ((alt_fw as f64 - expected).abs() - 0.5).max(0.0);
+        return erfc(deviation / (2.0 * variance).sqrt()).clamp(1e-300, 1.0);
+    }
+    let denom = ln_choose(n, alt);
+    let logp = |x: u128| -> f64 { ln_choose(fw, x) + ln_choose(n - fw, alt - x) - denom };
+    let observed = logp(alt_fw as u128);
     let mut sum = 0.0;
     for x in min_x..=max_x {
         let lp = logp(x);
@@ -295,26 +344,37 @@ pub fn binomial_two_sided(k: usize, n: usize, p: f64) -> f64 {
 /// One-sided Fisher exact test: the probability, with all margins fixed, of
 /// at least `a` in the first cell of the 2x2 table `[[a, b], [c, d]]`.
 pub fn fisher_upper(a: usize, b: usize, c: usize, d: usize) -> f64 {
-    let n = a + b + c + d;
-    let row = a + b;
-    let col = a + c;
+    let n = a as u128 + b as u128 + c as u128 + d as u128;
+    let row = a as u128 + b as u128;
+    let col = a as u128 + c as u128;
     if n == 0 {
         return 1.0;
     }
-    let mut lf = vec![0.0; n + 1];
-    for i in 2..=n {
-        lf[i] = lf[i - 1] + (i as f64).ln();
-    }
-    let choose = |x: usize, y: usize| -> f64 { lf[x] - lf[y] - lf[x - y] };
     let max_x = row.min(col);
-    let min_x = a.max((row + col).saturating_sub(n));
-    let terms: Vec<f64> = (min_x..=max_x)
-        .map(|x| choose(row, x) + choose(n - row, col - x) - choose(n, col))
-        .collect();
-    let m = terms.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    (m + terms.iter().map(|t| (t - m).exp()).sum::<f64>().ln())
-        .exp()
-        .min(1.0)
+    let min_x = (a as u128).max((row + col).saturating_sub(n));
+    if min_x > max_x {
+        return 0.0;
+    }
+    if max_x - min_x + 1 > FISHER_EXACT_SUPPORT_CAP {
+        let n_f = n as f64;
+        let row_f = row as f64;
+        let col_f = col as f64;
+        let expected = row_f * col_f / n_f;
+        let variance = row_f * (n_f - row_f) * col_f * (n_f - col_f) / (n_f * n_f * (n_f - 1.0));
+        if variance <= 0.0 {
+            return 1.0;
+        }
+        let z = (a as f64 - 0.5 - expected) / (2.0 * variance).sqrt();
+        return (0.5 * erfc(z)).clamp(1e-300, 1.0);
+    }
+    let denom = ln_choose(n, col);
+    let logp = |x: u128| -> f64 { ln_choose(row, x) + ln_choose(n - row, col - x) - denom };
+    let mut m = f64::NEG_INFINITY;
+    for x in min_x..=max_x {
+        m = m.max(logp(x));
+    }
+    let total: f64 = (min_x..=max_x).map(|x| (logp(x) - m).exp()).sum();
+    (m + total.ln()).exp().min(1.0)
 }
 
 /// Wilson 95% score interval for `k` successes in `n` trials.
@@ -466,5 +526,41 @@ mod tests {
         let biased = [[3000, 2900, 50, 500], [300, 290, 5, 50]];
         assert!(mantel_haenszel(&biased) < 1e-20);
         assert!((erfc(0.0) - 1.0).abs() < 1e-7 && (erfc(1.0) - 0.157_299_2).abs() < 1e-6);
+    }
+    #[test]
+    fn fisher_matches_naive_and_handles_extreme_depth_in_constant_space() {
+        let naive = |rf: usize, rr: usize, af: usize, ar: usize| -> f64 {
+            let n = rf + rr + af + ar;
+            let fw = rf + af;
+            let alt = af + ar;
+            let lf = ln_factorials(n);
+            let choose = |a: usize, b: usize| lf[a] - lf[b] - lf[a - b];
+            let logp = |x: usize| choose(fw, x) + choose(n - fw, alt - x) - choose(n, alt);
+            let obs = logp(af);
+            (alt.saturating_sub(n - fw)..=alt.min(fw))
+                .map(logp)
+                .filter(|&lp| lp <= obs + 1e-10)
+                .map(f64::exp)
+                .sum::<f64>()
+                .min(1.0)
+        };
+        for &(rf, rr, af, ar) in &[
+            (10usize, 10usize, 5usize, 5usize),
+            (30, 40, 2, 12),
+            (500, 490, 25, 45),
+            (1000, 1000, 0, 10),
+        ] {
+            let got = fisher_two_sided(rf, rr, af, ar);
+            let want = naive(rf, rr, af, ar);
+            assert!(
+                (got - want).abs() <= 1e-11,
+                "({rf},{rr},{af},{ar}): {got} vs {want}"
+            );
+        }
+        // Extreme depths (~3B total) previously tried to allocate ~24 GB; must complete in O(1) space.
+        let balanced = fisher_two_sided(1_499_999_000, 1_000, 1_499_999_000, 1_000);
+        assert!((balanced - 1.0).abs() < 1e-9, "balanced={balanced}");
+        let skewed = fisher_two_sided(1_000_000_000, 500_000_000, 999_999_000, 500_001_000);
+        assert!(skewed > 0.0 && skewed <= 1.0, "skewed={skewed}");
     }
 }

@@ -83,6 +83,25 @@ pub struct ReplicateSummary {
     pub records_written: u64,
 }
 
+fn sanitize_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c.is_whitespace() || c.is_control() {
+            if !out.ends_with('_') {
+                out.push('_');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "SAMPLE".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn file_stem(path: &Path) -> String {
     let name = path
         .file_name()
@@ -248,6 +267,17 @@ pub fn combine(
     if distinct.len() != inputs.len() {
         bail!("the same file was given more than once; replicates must be separate runs");
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut seen_ids = BTreeSet::new();
+        for p in inputs {
+            let meta = std::fs::metadata(p).with_context(|| format!("opening {}", p.display()))?;
+            if !seen_ids.insert((meta.dev(), meta.ino())) {
+                bail!("the same file was given more than once; replicates must be separate runs");
+            }
+        }
+    }
     if !cfg.names.is_empty() && cfg.names.len() != inputs.len() {
         bail!(
             "{} names were given for {} input files",
@@ -256,7 +286,7 @@ pub fn combine(
         );
     }
     let mut names: Vec<String> = if cfg.names.is_empty() {
-        let stems: Vec<String> = inputs.iter().map(|p| file_stem(p)).collect();
+        let stems: Vec<String> = inputs.iter().map(|p| sanitize_name(&file_stem(p))).collect();
         if stems.iter().collect::<BTreeSet<_>>().len() == stems.len() {
             stems
         } else {
@@ -270,7 +300,7 @@ pub fn combine(
                         .parent()
                         .map(|d| {
                             d.components()
-                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                .map(|c| sanitize_name(&c.as_os_str().to_string_lossy()))
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -290,13 +320,30 @@ pub fn combine(
                 .unwrap_or(stems)
         }
     } else {
+        for name in &cfg.names {
+            if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                bail!(
+                    "replicate sample name {:?} must be non-empty and contain no whitespace or control characters",
+                    name
+                );
+            }
+        }
         cfg.names.clone()
     };
+    let reserved: BTreeSet<String> = names.iter().cloned().collect();
     let mut seen = BTreeSet::new();
     for (i, name) in names.iter_mut().enumerate() {
         if !seen.insert(name.clone()) {
-            *name = format!("{name}_{}", i + 1);
-            seen.insert(name.clone());
+            let mut suffix = i + 1;
+            let unique = loop {
+                let candidate = format!("{name}_{suffix}");
+                if !reserved.contains(&candidate) && !seen.contains(&candidate) {
+                    break candidate;
+                }
+                suffix += 1;
+            };
+            *name = unique.clone();
+            seen.insert(unique);
         }
     }
     let n = inputs.len();
@@ -373,6 +420,36 @@ pub fn combine(
         }
     }
     summary.union_pass = union.len() as u64;
+
+    let max_vcf_int = i64::from(i32::MAX) as u64;
+    for (_, pos, reference, alt, contig) in &union {
+        let key: Key = (contig.clone(), *pos, reference.clone(), alt.clone());
+        let present: Vec<Option<&RepAllele>> = files.iter().map(|f| f.alleles.get(&key)).collect();
+        let nrep = present.iter().flatten().filter(|a| a.pass).count();
+        let kept = nrep >= min_replicates;
+        if !kept && !cfg.emit_unsupported {
+            continue;
+        }
+        let ref_sum = present
+            .iter()
+            .flatten()
+            .try_fold(0u64, |acc, x| acc.checked_add(x.ref_count));
+        let alt_sum = present
+            .iter()
+            .flatten()
+            .try_fold(0u64, |acc, x| acc.checked_add(x.alt_count));
+        let depth = present
+            .iter()
+            .flatten()
+            .try_fold(0u64, |acc, x| acc.checked_add(x.depth));
+        let ok = |v: Option<u64>| v.is_some_and(|x| x <= max_vcf_int);
+        if !ok(depth) || !ok(ref_sum) || !ok(alt_sum) {
+            bail!(
+                "pooled counts at {contig}:{} exceed the VCF/BCF 32-bit signed integer limit ({max_vcf_int})",
+                pos + 1
+            );
+        }
+    }
 
     let mut out = VcfSink::create(output)?;
     write_header(&mut out, &files, &names, min_replicates)?;
@@ -564,4 +641,116 @@ pub fn render_summary(s: &ReplicateSummary, style: &crate::report::Style) -> Str
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("minorcall_rep_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_rep_vcf(path: &Path, sample: &str, dp: u64, r: u64, a: u64) {
+        let body = format!(
+            "##fileformat=VCFv4.5\n\
+             ##minorcall_alpha=0.05\n\
+             ##minorcall_min_af=0\n\
+             ##minorcall_min_depth=10\n\
+             ##minorcall_min_alt_count=2\n\
+             ##INFO=<ID=PCORR,Number=A,Type=Float,Description=\"PCORR\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n\
+             ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"AD\">\n\
+             ##contig=<ID=ctg,length=100>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}\n\
+             ctg\t10\t.\tA\tC\t.\tPASS\tPCORR=1e-6\tDP:AD\t{dp}:{r},{a}\n"
+        );
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn hard_link_duplicate_replicate_is_rejected() {
+        let dir = temp_dir("hard_link");
+        let a = dir.join("rep1.vcf");
+        let b = dir.join("rep1_link.vcf");
+        let out = dir.join("out.vcf");
+        write_rep_vcf(&a, "s1", 100, 90, 10);
+        std::fs::hard_link(&a, &b).unwrap();
+        let cfg = ReplicateConfig {
+            min_replicates: None,
+            names: Vec::new(),
+            emit_unsupported: false,
+        };
+        let err = combine(&[a, b], &out, &cfg).unwrap_err();
+        assert!(err.to_string().contains("more than once"), "{err}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_name_dedup_and_whitespace_rejection() {
+        let dir = temp_dir("names");
+        let v1 = dir.join("r1.vcf");
+        let v2 = dir.join("r2.vcf");
+        let v3 = dir.join("r3.vcf");
+        write_rep_vcf(&v1, "s1", 100, 90, 10);
+        write_rep_vcf(&v2, "s2", 100, 90, 10);
+        write_rep_vcf(&v3, "s3", 100, 90, 10);
+
+        let out_tab = dir.join("tab.vcf");
+        let bad = ReplicateConfig {
+            min_replicates: None,
+            names: vec!["a\tb".to_owned(), "c".to_owned()],
+            emit_unsupported: false,
+        };
+        assert!(combine(&[v1.clone(), v2.clone()], &out_tab, &bad).is_err());
+
+        let out_dup = dir.join("dup.vcf");
+        let dup = ReplicateConfig {
+            min_replicates: None,
+            names: vec!["a_3".to_owned(), "a".to_owned(), "a".to_owned()],
+            emit_unsupported: false,
+        };
+        let summary = combine(&[v1, v2, v3], &out_dup, &dup).unwrap();
+        assert_eq!(summary.names, vec!["a_3", "a", "a_4"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extreme_pooled_depth_and_ad_reject_cleanly_before_writing() {
+        let dir = temp_dir("overflow");
+        let v1 = dir.join("r1.vcf");
+        let v2 = dir.join("r2.vcf");
+        write_rep_vcf(&v1, "s1", 1_500_000_000, 1_499_999_000, 1_000);
+        write_rep_vcf(&v2, "s2", 1_500_000_000, 1_499_999_000, 1_000);
+
+        let cfg = ReplicateConfig {
+            min_replicates: None,
+            names: Vec::new(),
+            emit_unsupported: false,
+        };
+        let out_vcf = dir.join("out.vcf");
+        let err_vcf = combine(&[v1.clone(), v2.clone()], &out_vcf, &cfg).unwrap_err();
+        assert!(err_vcf.to_string().contains("integer limit"), "{err_vcf}");
+        assert!(!out_vcf.exists());
+
+        let out_bcf = dir.join("out.bcf");
+        let err_bcf = combine(&[v1.clone(), v2.clone()], &out_bcf, &cfg).unwrap_err();
+        assert!(err_bcf.to_string().contains("integer limit"), "{err_bcf}");
+        assert!(!out_bcf.exists());
+
+        // AD sum alone exceeding i32::MAX (with DP kept below via distinct alleles in original callers)
+        let ad1 = dir.join("ad1.vcf");
+        let ad2 = dir.join("ad2.vcf");
+        write_rep_vcf(&ad1, "s1", 1_500_000_000, 1_500_000_000, 0);
+        write_rep_vcf(&ad2, "s2", 1_500_000_000, 1_500_000_000, 0);
+        let out_ad = dir.join("out_ad.vcf");
+        assert!(combine(&[ad1, ad2], &out_ad, &cfg).is_err());
+        assert!(!out_ad.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

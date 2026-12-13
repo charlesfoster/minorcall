@@ -177,3 +177,22 @@ pub(crate) fn contig_of(record: &bcf::Record) -> Result<Option<String>> {
         String::from_utf8_lossy(record.header().rid2name(rid)?).into_owned(),
     ))
 }
+
+/// Whether `FILTER` is explicitly `PASS` (not `.` and no filter tags).
+pub(crate) fn is_explicit_pass(record: &bcf::Record) -> bool {
+    let mut filters = record.filters();
+    matches!(
+        (filters.next(), filters.next()),
+        (Some(id), None) if record.header().id_to_name(id) == b"PASS"
+    )
+}
+
+/// Per-alternate `INFO/AS_FILTER` tags split across comma-separated values.
+pub(crate) fn as_filters(record: &mut bcf::Record) -> Option<Vec<Vec<u8>>> {
+    record.info(b"AS_FILTER").string().ok().flatten().map(|v| {
+        v.iter()
+            .flat_map(|s| s.split(|&b| b == b','))
+            .map(|s| s.to_vec())
+            .collect()
+    })
+}

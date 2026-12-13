@@ -80,8 +80,10 @@ pub(crate) fn is_anonymous(name: &[u8]) -> bool {
 }
 
 /// Identity of the sequenced molecule a record belongs to: its name, read group, and (for named
-/// unpaired reads) contig and start; anonymous reads (`*`) include contig, start, and BAM virtual
-/// offset so distinct molecules at the same start never collapse.
+/// unpaired reads) contig and start; anonymous reads (`*`) use canonical reciprocal mate
+/// coordinates `(RG, lo_tid, lo_pos, hi_tid, hi_pos)` for properly paired reads with mapped mates
+/// so both mates merge, and `(RG, tid, pos, record_offset)` otherwise so distinct unpaired or
+/// singleton anonymous molecules at the same start never collapse.
 pub(crate) fn molecule_key_at(
     scratch: &mut Vec<u8>,
     record: &Record,
@@ -100,15 +102,31 @@ pub(crate) fn molecule_key_at(
         _ => scratch.push(0),
     }
     if is_anonymous(name) {
-        scratch.push(2);
-        scratch.extend_from_slice(&record.tid().to_le_bytes());
-        scratch.extend_from_slice(&record.pos().to_le_bytes());
-        match record_offset {
-            Some(off) => {
-                scratch.push(1);
-                scratch.extend_from_slice(&off.to_le_bytes());
+        if record.is_paired()
+            && !record.is_mate_unmapped()
+            && record.mtid() >= 0
+            && record.mpos() >= 0
+            && (record.is_first_in_template() != record.is_last_in_template())
+        {
+            let a = (record.tid(), record.pos());
+            let b = (record.mtid(), record.mpos());
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            scratch.push(3);
+            scratch.extend_from_slice(&lo.0.to_le_bytes());
+            scratch.extend_from_slice(&lo.1.to_le_bytes());
+            scratch.extend_from_slice(&hi.0.to_le_bytes());
+            scratch.extend_from_slice(&hi.1.to_le_bytes());
+        } else {
+            scratch.push(2);
+            scratch.extend_from_slice(&record.tid().to_le_bytes());
+            scratch.extend_from_slice(&record.pos().to_le_bytes());
+            match record_offset {
+                Some(off) => {
+                    scratch.push(1);
+                    scratch.extend_from_slice(&off.to_le_bytes());
+                }
+                None => scratch.push(0),
             }
-            None => scratch.push(0),
         }
     } else if record.is_paired() {
         scratch.push(0);
@@ -341,6 +359,36 @@ mod tests {
         assert_ne!(
             molecule_key_at(&mut scratch, &a2, Some(100)),
             molecule_key_at(&mut scratch, &a2, Some(200))
+        );
+
+        // Anonymous proper pairs with reciprocal mapped mate coordinates share a molecule key
+        // regardless of their individual BAM offsets, while distinct pairs stay distinct.
+        let make_pair_mate = |tid: i32, pos: i64, mtid: i32, mpos: i64, first: bool| {
+            let mut r = Record::new();
+            let cig = CigarString(vec![Cigar::Match(10)]);
+            r.set(b"*", Some(&cig), &[b'A'; 10], &[30u8; 10]);
+            r.set_tid(tid);
+            r.set_pos(pos);
+            r.set_mtid(mtid);
+            r.set_mpos(mpos);
+            r.set_paired();
+            if first {
+                r.set_first_in_template();
+            } else {
+                r.set_last_in_template();
+            }
+            r
+        };
+        let p1_r1 = make_pair_mate(0, 100, 0, 200, true);
+        let p1_r2 = make_pair_mate(0, 200, 0, 100, false);
+        let p2_r1 = make_pair_mate(0, 101, 0, 201, true);
+        assert_eq!(
+            molecule_key_at(&mut scratch, &p1_r1, Some(100)),
+            molecule_key_at(&mut scratch, &p1_r2, Some(200)),
+        );
+        assert_ne!(
+            molecule_key_at(&mut scratch, &p1_r1, Some(100)),
+            molecule_key_at(&mut scratch, &p2_r1, Some(300)),
         );
     }
 }

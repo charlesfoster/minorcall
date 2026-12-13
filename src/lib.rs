@@ -1148,4 +1148,118 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn anonymous_proper_pairs_keep_exact_molecule_depth() {
+        let dir = std::env::temp_dir().join(format!(
+            "minorcall_anon_paired_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let contig_len = 300usize;
+        let ref_seq: Vec<u8> = b"ACGTACGTAC".iter().copied().cycle().take(contig_len).collect();
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(
+            &ref_path,
+            format!(">ctg\n{}\n", std::str::from_utf8(&ref_seq).unwrap()),
+        )
+        .unwrap();
+        let alt_of = |b: u8| match b {
+            b'A' => b'C',
+            b'C' => b'G',
+            b'G' => b'T',
+            _ => b'A',
+        };
+        let snv_pos = 45usize;
+        let write_bam = |path: &std::path::Path, anonymous: bool| {
+            let mut header = Header::new();
+            let mut hd = HeaderRecord::new(b"HD");
+            hd.push_tag(b"VN", "1.6").push_tag(b"SO", "coordinate");
+            header.push_record(&hd);
+            let mut sq = HeaderRecord::new(b"SQ");
+            sq.push_tag(b"SN", "ctg").push_tag(b"LN", contig_len);
+            header.push_record(&sq);
+            let mut writer = Writer::from_path(path, &header, Format::Bam).unwrap();
+            let qual = vec![30u8; 80];
+            let cigar = CigarString(vec![Cigar::Match(80)]);
+            let mut recs = Vec::new();
+            for i in 0..32usize {
+                let r1_pos = 10 + i;
+                let r2_pos = 140 + i;
+                let mut seq1 = ref_seq[r1_pos..r1_pos + 80].to_vec();
+                if i >= 16 {
+                    seq1[snv_pos - r1_pos] = alt_of(ref_seq[snv_pos]);
+                }
+                let seq2 = ref_seq[r2_pos..r2_pos + 80].to_vec();
+                let qn = if anonymous {
+                    b"*".to_vec()
+                } else {
+                    format!("pair{i}").into_bytes()
+                };
+                for (pos, mpos, seq, first) in [
+                    (r1_pos, r2_pos, seq1, true),
+                    (r2_pos, r1_pos, seq2, false),
+                ] {
+                    let mut rec = Record::new();
+                    rec.set(&qn, Some(&cigar), &seq, &qual);
+                    rec.set_tid(0);
+                    rec.set_pos(pos as i64);
+                    rec.set_mtid(0);
+                    rec.set_mpos(mpos as i64);
+                    rec.set_paired();
+                    if first {
+                        rec.set_first_in_template();
+                    } else {
+                        rec.set_last_in_template();
+                    }
+                    rec.set_mapq(60);
+                    if i % 2 == 1 {
+                        rec.set_reverse();
+                    }
+                    recs.push((pos, rec));
+                }
+            }
+            recs.sort_by_key(|(pos, _)| *pos);
+            for (_, rec) in recs {
+                writer.write(&rec).unwrap();
+            }
+            drop(writer);
+            bam::index::build(path, None, bam::index::Type::Bai, 1).unwrap();
+        };
+
+        let named_bam = dir.join("named.bam");
+        let anon_bam = dir.join("anon.bam");
+        write_bam(&named_bam, false);
+        write_bam(&anon_bam, true);
+
+        let named_vcf = dir.join("named.vcf");
+        let anon_vcf = dir.join("anon.vcf");
+        let cfg = CallerConfig {
+            reads: ReadKind::Short,
+            call_indels: false,
+            ..CallerConfig::default()
+        };
+        call_to_vcf_with_progress(&ref_path, &named_bam, &named_vcf, None, None, "smp", &cfg, None)
+            .unwrap();
+        call_to_vcf_with_progress(&ref_path, &anon_bam, &anon_vcf, None, None, "smp", &cfg, None)
+            .unwrap();
+
+        let extract = |path: &std::path::Path| -> Vec<String> {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(str::to_owned)
+                .collect()
+        };
+        let named_lines = extract(&named_vcf);
+        let anon_lines = extract(&anon_vcf);
+        assert_eq!(named_lines.len(), 1, "expected 1 PASS record: {named_lines:?}");
+        assert_eq!(anon_lines, named_lines);
+        assert!(anon_lines[0].contains("DP=32"), "expected DP=32: {}", anon_lines[0]);
+        assert!(anon_lines[0].contains("32:16,16:"), "expected AD=16,16: {}", anon_lines[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

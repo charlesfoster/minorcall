@@ -146,10 +146,10 @@ struct AnnotateArgs {
     #[arg(long, help_heading = "Read filters (--bam)")]
     include_duplicates: bool,
     /// Radius (bp) for counting nearby PASS alleles in INFO/MCDENS.
-    #[arg(long, default_value_t = 50, hide = true)]
+    #[arg(long, default_value_t = 50, help_heading = "Density")]
     cluster_window: u64,
     /// Set INFO/MCCLUSTER when INFO/MCDENS reaches this count (0 = off).
-    #[arg(long, default_value_t = 0, hide = true)]
+    #[arg(long, default_value_t = 0, help_heading = "Density")]
     cluster_min: usize,
 }
 
@@ -543,9 +543,35 @@ fn to_chemistry(platform: PlatformArg) -> Option<minorcall::preflight::Chemistry
 }
 
 fn run_annotate(args: AnnotateArgs) -> Result<()> {
-    if let Some(path) = &args.write_csq_gff {
-        minorcall::annotate::write_csq_gff(&args.reference, &args.gff, path)?;
+    let mut inputs: Vec<(String, PathBuf)> = vec![
+        ("input VCF".to_owned(), args.vcf.clone()),
+        ("--reference".to_owned(), args.reference.clone()),
+        ("--gff".to_owned(), args.gff.clone()),
+    ];
+    if let Some(bam) = &args.bam {
+        push_bam_inputs(&mut inputs, "--bam", bam);
     }
+    if let Some(primers) = &args.primers {
+        inputs.push(("--primers".to_owned(), primers.clone()));
+    }
+    if let Some(haplotypes) = &args.haplotypes {
+        inputs.push(("--haplotypes".to_owned(), haplotypes.clone()));
+    }
+    let mut outputs: Vec<(&str, &Path)> = Vec::new();
+    if args.output != Path::new("-") {
+        outputs.push(("--output", &args.output));
+    }
+    if let Some(path) = args.write_csq_gff.as_deref() {
+        outputs.push(("--write-csq-gff", path));
+    }
+    if let Some(path) = args.codon_table.as_deref() {
+        outputs.push(("--codon-table", path));
+    }
+    if let Some(path) = args.haplotype_effects.as_deref() {
+        outputs.push(("--haplotype-effects", path));
+    }
+    let in_refs: Vec<(&str, &Path)> = inputs.iter().map(|(l, p)| (l.as_str(), p.as_path())).collect();
+    check_io_paths("annotate", &in_refs, &outputs)?;
     let opts = minorcall::annotate::AnnotateOptions {
         bam: args.bam,
         min_mapq: args.min_mapq,
@@ -564,6 +590,10 @@ fn run_annotate(args: AnnotateArgs) -> Result<()> {
         cluster_window: args.cluster_window,
         cluster_min: args.cluster_min,
     };
+    minorcall::annotate::validate_options(&opts)?;
+    if let Some(path) = &args.write_csq_gff {
+        minorcall::annotate::write_csq_gff(&args.reference, &args.gff, path)?;
+    }
     let summary =
         minorcall::annotate::annotate(&args.vcf, &args.reference, &args.gff, &args.output, &opts)?;
     if !args.quiet {
@@ -612,16 +642,17 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
     let also_split = matches!(args.chimeras, ChimerasArg::Both).then(|| {
         (named(&format!(".split.{extension}")), (!args.no_fasta).then(|| named(".split.fasta")))
     });
-    let mut inputs: Vec<(&str, &Path)> = vec![
-        ("--reference", &reference),
-        ("--bam", &bam),
-        ("--vcf", &vcf),
+    let mut inputs: Vec<(String, PathBuf)> = vec![
+        ("--reference".to_owned(), reference.clone()),
+        ("--vcf".to_owned(), vcf.clone()),
     ];
+    push_bam_inputs(&mut inputs, "--bam", &bam);
     if let Some(p) = args.primers.as_deref() {
-        inputs.push(("--primers", p));
+        inputs.push(("--primers".to_owned(), p.to_path_buf()));
     }
+    let in_refs: Vec<(&str, &Path)> = inputs.iter().map(|(l, p)| (l.as_str(), p.as_path())).collect();
     check_reconstruct_output_paths(
-        &inputs,
+        &in_refs,
         &args.output,
         fasta.as_deref(),
         also_split
@@ -629,6 +660,19 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
             .map(|(t, f)| (t.as_path(), f.as_deref())),
         args.read_assignments.as_deref(),
     )?;
+    if let Some(span) = args.max_span {
+        if span <= 0 || span > i64::from(i32::MAX) {
+            bail!("--max-span must be between 1 and {}", i32::MAX);
+        }
+    }
+    if let Some(frac) = args.min_haplotype_fraction {
+        if !frac.is_finite() || !(0.0..=1.0).contains(&frac) {
+            bail!("--min-haplotype-fraction must be a finite fraction in [0, 1]");
+        }
+    }
+    if !args.error_rate.is_finite() || args.error_rate <= 0.0 || args.error_rate >= 1.0 {
+        bail!("--error-rate must be greater than 0 and less than 1");
+    }
     let detection = long_reads(&args.platform, &bam, args.quiet)?;
     let long_reads = detection.reads == ReadKind::Long;
     let window = match (args.max_span, long_reads) {
@@ -694,6 +738,26 @@ fn run_reconstruct(args: ReconstructArgs) -> Result<()> {
 }
 
 fn run_haplotype(args: HaplotypeArgs) -> Result<()> {
+    let mut inputs: Vec<(String, PathBuf)> = vec![
+        ("--reference".to_owned(), args.reference.clone()),
+        ("--vcf".to_owned(), args.vcf.clone()),
+    ];
+    push_bam_inputs(&mut inputs, "--bam", &args.bam);
+    if let Some(p) = &args.primers {
+        inputs.push(("--primers".to_owned(), p.clone()));
+    }
+    let in_refs: Vec<(&str, &Path)> = inputs.iter().map(|(l, p)| (l.as_str(), p.as_path())).collect();
+    check_io_paths("haplotype", &in_refs, &[("--output", &args.output)])?;
+    if let Some(span) = args.max_span {
+        if span <= 0 || span > i64::from(i32::MAX) {
+            bail!("--max-span must be between 1 and {}", i32::MAX);
+        }
+    }
+    if !args.min_haplotype_fraction.is_finite()
+        || !(0.0..=1.0).contains(&args.min_haplotype_fraction)
+    {
+        bail!("--min-haplotype-fraction must be a finite fraction in [0, 1]");
+    }
     let detection = long_reads(&args.platform, &args.bam, args.quiet)?;
     let long_reads = detection.reads == ReadKind::Long;
     let cfg = minorcall::haplotype::HaplotypeConfig {
@@ -721,6 +785,30 @@ fn run_haplotype(args: HaplotypeArgs) -> Result<()> {
 }
 
 fn run_consensus(args: ConsensusArgs) -> Result<()> {
+    let mut inputs: Vec<(String, PathBuf)> = vec![
+        ("--reference".to_owned(), args.reference.clone()),
+        ("--vcf".to_owned(), args.vcf.clone()),
+    ];
+    if let Some(bam_path) = &args.bam {
+        push_bam_inputs(&mut inputs, "--bam", bam_path);
+    }
+    if let Some(mask) = &args.mask {
+        inputs.push(("--mask".to_owned(), mask.clone()));
+    }
+    if let Some(primers) = &args.primers {
+        inputs.push(("--primers".to_owned(), primers.clone()));
+    }
+    let mut outputs: Vec<(&str, &Path)> = Vec::new();
+    if args.output != Path::new("-") {
+        outputs.push(("--output", &args.output));
+    }
+    if let Some(chain) = args.chain.as_deref() {
+        if chain != Path::new("-") {
+            outputs.push(("--chain", chain));
+        }
+    }
+    let in_refs: Vec<(&str, &Path)> = inputs.iter().map(|(l, p)| (l.as_str(), p.as_path())).collect();
+    check_io_paths("consensus", &in_refs, &outputs)?;
     let (long_reads, min_baseq) = if let Some(bam_path) = &args.bam {
         let detection = long_reads(&args.platform, bam_path, args.quiet)?;
         if detection.qualities == minorcall::preflight::BaseQualities::Missing {
@@ -776,6 +864,13 @@ fn run_consensus(args: ConsensusArgs) -> Result<()> {
 }
 
 fn run_replicates(args: ReplicatesArgs) -> Result<()> {
+    let in_refs: Vec<(&str, &Path)> = args.inputs.iter().map(|p| ("input VCF", p.as_path())).collect();
+    let outputs: Vec<(&str, &Path)> = if args.output != Path::new("-") {
+        vec![("--output", &args.output)]
+    } else {
+        Vec::new()
+    };
+    check_io_paths("replicates", &in_refs, &outputs)?;
     let cfg = minorcall::replicates::ReplicateConfig {
         min_replicates: args.min_replicates,
         names: args.names,
@@ -836,18 +931,6 @@ fn sample_name(bam: &std::path::Path) -> String {
     sanitize_sample_name(&raw)
 }
 
-/// Whether two paths name the same file, which need not exist yet.
-fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    let key = |p: &std::path::Path| {
-        let dir = p
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or(std::path::Path::new("."));
-        Some((std::fs::canonicalize(dir).ok()?, p.file_name()?.to_owned()))
-    };
-    a == b || key(a).is_some_and(|x| Some(x) == key(b))
-}
-
 /// Strand test settings.
 fn artifact_settings(a: &minorcall::artifact::ArtifactConfig) -> serde_json::Value {
     serde_json::json!({
@@ -857,6 +940,14 @@ fn artifact_settings(a: &minorcall::artifact::ArtifactConfig) -> serde_json::Val
 }
 
 fn run_call(args: CallArgs) -> Result<()> {
+    for (name, value) in [("--alpha", args.alpha), ("--strand-alpha", args.strand_alpha)] {
+        if !(value.is_finite() && value > 0.0 && value <= 1.0) {
+            bail!("{name} must be a finite probability in (0, 1]");
+        }
+    }
+    if args.sor_max.is_nan() || args.sor_max < 0.0 {
+        bail!("--sor-max must be non-negative");
+    }
     if let Some(value) = args.genotype_min_af {
         if !(value > 0.0 && value <= 1.0) {
             bail!("--genotype-min-af must be in (0, 1]");
@@ -908,9 +999,32 @@ fn run_call(args: CallArgs) -> Result<()> {
         None if stdout_output => None,
         None => Some(PathBuf::from(format!("{}.audit.json", output.display()))),
     };
-    // Before the run, and by directory and name: `./a.vcf` and `a.vcf` are one file.
-    if audit_path.as_deref().is_some_and(|a| !stdout_output && same_file(a, &output)) {
-        bail!("--audit must differ from --output");
+    let log_path = (!stdout_output).then(|| PathBuf::from(format!("{}.log", output.display())));
+    {
+        let mut inputs: Vec<(String, PathBuf)> = vec![("--reference".to_owned(), reference.clone())];
+        push_bam_inputs(&mut inputs, "--bam", &bam);
+        if let Some(p) = &args.targets {
+            inputs.push(("--targets".to_owned(), p.clone()));
+        }
+        if let Some(p) = &args.primers {
+            inputs.push(("--primers".to_owned(), p.clone()));
+        }
+        for c in &args.control {
+            push_bam_inputs(&mut inputs, "--control", c);
+        }
+        let mut outputs: Vec<(&str, &Path)> = Vec::new();
+        if !stdout_output {
+            outputs.push(("--output", &output));
+        }
+        if let Some(p) = audit_path.as_deref() {
+            outputs.push(("--audit", p));
+        }
+        if let Some(p) = log_path.as_deref() {
+            outputs.push(("automatic .log", p));
+        }
+        let in_refs: Vec<(&str, &Path)> =
+            inputs.iter().map(|(l, p)| (l.as_str(), p.as_path())).collect();
+        check_io_paths("call", &in_refs, &outputs)?;
     }
     // The audit is written after the run: a directory that is not there should stop it now.
     if let Some(dir) = audit_path.as_deref().and_then(Path::parent) {
@@ -920,7 +1034,7 @@ fn run_call(args: CallArgs) -> Result<()> {
     }
     for control in &args.control {
         minorcall::preflight::check_bam(control, "control BAM")?;
-        if std::fs::canonicalize(control).ok() == std::fs::canonicalize(&bam).ok() {
+        if same_existing_file(control, &bam) {
             bail!("--control {} is the sample itself", control.display());
         }
     }
@@ -1125,7 +1239,6 @@ fn run_call(args: CallArgs) -> Result<()> {
         serde_json::to_writer_pretty(file, &audit)?;
     }
     // The full report goes beside the output; the terminal shows the headlines.
-    let log_path = (!stdout_output).then(|| PathBuf::from(format!("{}.log", output.display())));
     let render = |detail: bool, style: &Style| {
         report::render(
             &Report {
@@ -1179,6 +1292,18 @@ fn existing_file_id(p: &Path) -> Option<(u64, u64)> {
 #[cfg(not(unix))]
 fn existing_file_id(_p: &Path) -> Option<(u64, u64)> {
     None
+}
+
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    if let (Some(id_a), Some(id_b)) = (existing_file_id(a), existing_file_id(b)) {
+        if id_a == id_b {
+            return true;
+        }
+    }
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(ca), Ok(cb)) if ca == cb
+    )
 }
 
 fn dir_is_case_insensitive(dir: &Path) -> bool {
@@ -1291,6 +1416,9 @@ fn non_existing_paths_alias_in_fs(a: &Path, b: &Path) -> bool {
     if !a.parent().is_some_and(Path::is_dir) || !b.parent().is_some_and(Path::is_dir) {
         return false;
     }
+    if std::fs::symlink_metadata(a).is_ok() || std::fs::symlink_metadata(b).is_ok() {
+        return false;
+    }
     let Ok(_guard) = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1299,23 +1427,43 @@ fn non_existing_paths_alias_in_fs(a: &Path, b: &Path) -> bool {
     else {
         return false;
     };
-    if let (Some(id_a), Some(id_b)) = (existing_file_id(a), existing_file_id(b)) {
-        return id_a == id_b;
+    #[cfg(unix)]
+    {
+        existing_file_id(a).is_some_and(|id_a| existing_file_id(b) == Some(id_a))
     }
-    matches!(
-        std::fs::OpenOptions::new()
+    #[cfg(not(unix))]
+    {
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(b),
-        Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists
-    )
+            .open(b)
+        {
+            Ok(_) => {
+                let _guard_b = TempProbeFile(b.to_path_buf());
+                false
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+            Err(_) => false,
+        }
+    }
 }
 
-fn paths_collide(raw_a: &Path, res_a: &Path, raw_b: &Path, res_b: &Path) -> bool {
+fn paths_collide(
+    raw_a: &Path,
+    res_a: &Path,
+    raw_b: &Path,
+    res_b: &Path,
+    probe_non_existing: bool,
+) -> bool {
     if res_a == res_b {
         return true;
     }
     if let (Some(id_a), Some(id_b)) = (existing_file_id(raw_a), existing_file_id(raw_b)) {
+        if id_a == id_b {
+            return true;
+        }
+    }
+    if let (Some(id_a), Some(id_b)) = (existing_file_id(res_a), existing_file_id(res_b)) {
         if id_a == id_b {
             return true;
         }
@@ -1327,7 +1475,60 @@ fn paths_collide(raw_a: &Path, res_a: &Path, raw_b: &Path, res_b: &Path) -> bool
             }
         }
     }
-    non_existing_paths_alias_in_fs(res_a, res_b)
+    probe_non_existing && non_existing_paths_alias_in_fs(res_a, res_b)
+}
+
+fn bam_index_candidates(bam: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(4);
+    for ext in ["bai", "csi"] {
+        let mut appended = bam.as_os_str().to_os_string();
+        appended.push(".");
+        appended.push(ext);
+        candidates.push(PathBuf::from(appended));
+        candidates.push(bam.with_extension(ext));
+    }
+    candidates
+        .into_iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .collect()
+}
+
+fn push_bam_inputs(inputs: &mut Vec<(String, PathBuf)>, label: &str, bam: &Path) {
+    inputs.push((label.to_owned(), bam.to_path_buf()));
+    for idx in bam_index_candidates(bam) {
+        inputs.push((format!("{label} index"), idx));
+    }
+}
+
+fn check_io_paths(cmd: &str, inputs: &[(&str, &Path)], outputs: &[(&str, &Path)]) -> Result<()> {
+    let mut resolved_outputs: Vec<(&str, &Path, PathBuf)> = Vec::with_capacity(outputs.len());
+    for &(label, raw) in outputs {
+        if raw != Path::new("-") {
+            resolved_outputs.push((label, raw, resolve_path(raw)?));
+        }
+    }
+    for (i, (label_a, raw_a, res_a)) in resolved_outputs.iter().enumerate() {
+        for (label_b, raw_b, res_b) in &resolved_outputs[i + 1..] {
+            if paths_collide(raw_a, res_a, raw_b, res_b, true) {
+                anyhow::bail!(
+                    "{cmd} output path collision: {label_a} and {label_b} resolve to the same target ({})",
+                    res_a.display()
+                );
+            }
+        }
+    }
+    for &(in_label, in_path) in inputs {
+        let resolved_in = resolve_path(in_path)?;
+        for (out_label, raw_out, res_out) in &resolved_outputs {
+            if paths_collide(raw_out, res_out, in_path, &resolved_in, false) {
+                anyhow::bail!(
+                    "{cmd} output path collision: {out_label} would overwrite input {in_label} at {}",
+                    res_out.display()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_reconstruct_output_paths(
@@ -1337,41 +1538,20 @@ fn check_reconstruct_output_paths(
     also_split: Option<(&Path, Option<&Path>)>,
     read_assignments: Option<&Path>,
 ) -> Result<()> {
-    let mut outputs: Vec<(&str, &Path, PathBuf)> = vec![("--output", output, resolve_path(output)?)];
+    let mut outputs: Vec<(&str, &Path)> = vec![("--output", output)];
     if let Some(p) = fasta {
-        outputs.push(("derived FASTA", p, resolve_path(p)?));
+        outputs.push(("derived FASTA", p));
     }
     if let Some((split_tsv, split_fasta)) = also_split {
-        outputs.push(("derived split TSV", split_tsv, resolve_path(split_tsv)?));
+        outputs.push(("derived split TSV", split_tsv));
         if let Some(p) = split_fasta {
-            outputs.push(("derived split FASTA", p, resolve_path(p)?));
+            outputs.push(("derived split FASTA", p));
         }
     }
     if let Some(p) = read_assignments {
-        outputs.push(("--read-assignments", p, resolve_path(p)?));
+        outputs.push(("--read-assignments", p));
     }
-    for (i, (label_a, raw_a, res_a)) in outputs.iter().enumerate() {
-        for (label_b, raw_b, res_b) in &outputs[i + 1..] {
-            if paths_collide(raw_a, res_a, raw_b, res_b) {
-                anyhow::bail!(
-                    "reconstruct output path collision: {label_a} and {label_b} resolve to the same target ({})",
-                    res_a.display()
-                );
-            }
-        }
-    }
-    for (in_label, in_path) in inputs {
-        let resolved_in = resolve_path(in_path)?;
-        for (out_label, raw_out, res_out) in &outputs {
-            if paths_collide(raw_out, res_out, in_path, &resolved_in) {
-                anyhow::bail!(
-                    "reconstruct output path collision: {out_label} would overwrite input {in_label} at {}",
-                    res_out.display()
-                );
-            }
-        }
-    }
-    Ok(())
+    check_io_paths("reconstruct", inputs, &outputs)
 }
 
 #[cfg(test)]
@@ -1528,6 +1708,101 @@ mod tests {
             Some(&dir.join("assign.tsv")),
         )
         .is_ok());
+
+        // Missing inputs (such as --primers missing.bed or --bam missing.bam) must never be created.
+        let missing_bed = dir.join("missing-panel.bed");
+        let missing_bam = dir.join("missing.bam");
+        assert!(check_io_paths(
+            "reconstruct",
+            &[("--primers", &missing_bed), ("--bam", &missing_bam)],
+            &[("--output", &dir.join("ok.tsv"))],
+        )
+        .is_ok());
+        assert!(
+            !missing_bed.exists() && !missing_bam.exists(),
+            "missing inputs must not be created"
+        );
+
+        // BAM index files must be protected as inputs across commands that read BAMs.
+        let bam_file = dir.join("reads.bam");
+        let bai_file = dir.join("reads.bam.bai");
+        std::fs::write(&bam_file, b"BAM").unwrap();
+        std::fs::write(&bai_file, b"BAI").unwrap();
+        let mut bam_inputs = Vec::new();
+        push_bam_inputs(&mut bam_inputs, "--bam", &bam_file);
+        let bam_in_refs: Vec<(&str, &Path)> =
+            bam_inputs.iter().map(|(l, p)| (l.as_str(), p.as_path())).collect();
+        let err_bai = check_io_paths(
+            "reconstruct",
+            &bam_in_refs,
+            &[("--output", &dir.join("haps.tsv")), ("--read-assignments", &bai_file)],
+        )
+        .unwrap_err();
+        assert!(
+            err_bai.to_string().contains("overwrite input --bam index"),
+            "unexpected error: {err_bai}"
+        );
+
+        // Cross-subcommand collision checks: call audit vs ref / .log, consensus chain vs fasta, etc.
+        let vcf_in = dir.join("in.vcf");
+        std::fs::write(&vcf_in, "##fileformat=VCFv4.5\n").unwrap();
+        assert!(check_io_paths(
+            "call",
+            &[("--reference", &ref_fa)],
+            &[("--output", &dir.join("out.vcf")), ("--audit", &ref_fa)],
+        )
+        .is_err());
+        assert!(check_io_paths(
+            "call",
+            &[("--reference", &ref_fa)],
+            &[
+                ("--output", &dir.join("out.vcf")),
+                ("--audit", &dir.join("out.vcf.log")),
+                ("automatic .log", &dir.join("out.vcf.log")),
+            ],
+        )
+        .is_err());
+        assert!(check_io_paths(
+            "consensus",
+            &[("--reference", &ref_fa), ("--vcf", &vcf_in)],
+            &[
+                ("--output", &dir.join("cons.fa")),
+                ("--chain", &dir.join("cons.fa")),
+            ],
+        )
+        .is_err());
+        assert!(check_io_paths(
+            "annotate",
+            &[("--reference", &ref_fa), ("input VCF", &vcf_in)],
+            &[("--output", &ref_fa)],
+        )
+        .is_err());
+        assert!(check_io_paths(
+            "haplotype",
+            &[("--reference", &ref_fa), ("--vcf", &vcf_in)],
+            &[("--output", &vcf_in)],
+        )
+        .is_err());
+        assert!(check_io_paths(
+            "replicates",
+            &[("input VCF", &vcf_in)],
+            &[("--output", &vcf_in)],
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_link_is_recognized_as_same_existing_file() {
+        let dir = std::env::temp_dir().join(format!("minorcall_hard_ctrl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bam = dir.join("sample.bam");
+        let link = dir.join("ctrl_hard.bam");
+        std::fs::write(&bam, b"BAM").unwrap();
+        std::fs::hard_link(&bam, &link).unwrap();
+        assert!(same_existing_file(&bam, &link));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1547,5 +1822,13 @@ mod tests {
             "--cluster-window=-1",
         ]);
         assert!(parsed.is_err());
+
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let ann = cmd.find_subcommand("annotate").unwrap();
+        for flag in ["cluster-window", "cluster-min"] {
+            let arg = ann.get_arguments().find(|a| a.get_long() == Some(flag)).unwrap();
+            assert!(!arg.is_hide_set(), "--{flag} should not be hidden");
+        }
     }
 }

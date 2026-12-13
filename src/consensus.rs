@@ -423,11 +423,7 @@ fn load_vcf(
         let Some(ref_seq) = reference.get(&contig) else {
             bail!("VCF contig {contig} is absent from the reference FASTA");
         };
-        if !include_filtered
-            && record
-                .filters()
-                .any(|id| record.header().id_to_name(id) != b"PASS")
-        {
+        if !include_filtered && !crate::vcf_io::is_explicit_pass(&record) {
             continue;
         }
         let pos0 = record.pos();
@@ -452,8 +448,18 @@ fn load_vcf(
             unsupported += alleles.len() - 1;
             continue;
         }
+        let as_filters = (!include_filtered)
+            .then(|| crate::vcf_io::as_filters(&mut record))
+            .flatten();
         let entry = by_contig.entry(contig).or_default();
         for (alt_idx, alt_allele) in alleles.iter().skip(1).enumerate() {
+            if as_filters
+                .as_ref()
+                .and_then(|v| v.get(alt_idx))
+                .is_some_and(|tag| tag.as_slice() != b"PASS")
+            {
+                continue;
+            }
             if alt_allele.is_empty()
                 || alt_allele
                     .iter()
@@ -2345,6 +2351,53 @@ mod tests {
             )
             .is_err());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_mode_rejects_dot_filter_and_non_pass_as_filter_alleles() {
+        let dir = temp_dir("as_filter");
+        let ref_fa = dir.join("ref.fa");
+        std::fs::write(&ref_fa, ">ctg1\nACGTACGTAC\n").unwrap();
+        let vcf = dir.join("calls.vcf");
+        // pos 1: FILTER=PASS, ALT=C,G, AS_FILTER=PASS,LOW_DEPTH, AF=0.1,0.9 -> G must be skipped.
+        // pos 2: FILTER=PASS, ALT=A,T, AS_FILTER=LOW_DEPTH,PASS, AF=0.9,0.8 -> T applied, A skipped.
+        // pos 5: FILTER=., ALT=T, AF=0.9 -> skipped by default, applied with include_filtered.
+        std::fs::write(
+            &vcf,
+            "##fileformat=VCFv4.2\n##contig=<ID=ctg1,length=10>\n\
+             ##INFO=<ID=AF,Number=A,Type=Float,Description=\"AF\">\n\
+             ##INFO=<ID=AS_FILTER,Number=A,Type=String,Description=\"Per-ALT filter\">\n\
+             ##FILTER=<ID=LOW_DEPTH,Description=\"low\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             ctg1\t1\t.\tA\tC,G\t.\tPASS\tAF=0.1,0.9;AS_FILTER=PASS,LOW_DEPTH\n\
+             ctg1\t2\t.\tC\tA,T\t.\tPASS\tAF=0.9,0.8;AS_FILTER=LOW_DEPTH,PASS\n\
+             ctg1\t5\t.\tA\tT\t.\t.\tAF=0.9\n",
+        )
+        .unwrap();
+
+        let out_default = dir.join("default.fa");
+        run(&ref_fa, &vcf, &out_default, &ConsensusConfig::default()).unwrap();
+        assert_eq!(
+            read_fasta_records(&out_default),
+            vec![("ctg1".into(), "ATGTACGTAC".into())]
+        );
+
+        let out_incl = dir.join("incl.fa");
+        run(
+            &ref_fa,
+            &vcf,
+            &out_incl,
+            &ConsensusConfig {
+                include_filtered: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_fasta_records(&out_incl),
+            vec![("ctg1".into(), "GAGTTCGTAC".into())]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
