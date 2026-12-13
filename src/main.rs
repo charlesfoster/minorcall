@@ -1170,41 +1170,105 @@ fn run_call(args: CallArgs) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn existing_file_id(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn existing_file_id(_p: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+fn dir_is_case_insensitive(dir: &Path) -> bool {
+    let mut probe = dir;
+    loop {
+        let Some(name) = probe.file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        if let Some((idx, ch)) = name.char_indices().find(|(_, c)| c.is_ascii_alphabetic()) {
+            let mut toggled = name.to_owned();
+            let repl = if ch.is_ascii_lowercase() {
+                ch.to_ascii_uppercase()
+            } else {
+                ch.to_ascii_lowercase()
+            };
+            toggled.replace_range(idx..idx + 1, &repl.to_string());
+            let Some(parent) = probe.parent() else {
+                return false;
+            };
+            let sibling = parent.join(toggled);
+            return existing_file_id(probe).is_some()
+                && existing_file_id(&sibling) == existing_file_id(probe);
+        }
+        let Some(parent) = probe.parent() else {
+            return false;
+        };
+        probe = parent;
+    }
+}
+
+fn deepest_existing_dir(p: &Path) -> Option<&Path> {
+    let mut cur = p.parent();
+    while let Some(d) = cur {
+        if d.is_dir() {
+            return Some(d);
+        }
+        cur = d.parent();
+    }
+    None
+}
+
 fn resolve_path(p: &Path) -> Result<PathBuf> {
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
         std::env::current_dir()?.join(p)
     };
-    let mut norm = PathBuf::new();
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return Ok(canon);
+    }
+    let mut cur = PathBuf::new();
     for c in abs.components() {
         match c {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                if matches!(norm.components().next_back(), Some(std::path::Component::Normal(_))) {
-                    norm.pop();
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+                if matches!(cur.components().next_back(), Some(std::path::Component::Normal(_))) {
+                    cur.pop();
                 }
             }
-            other => norm.push(other),
-        }
-    }
-    if let Ok(canon) = std::fs::canonicalize(&norm) {
-        return Ok(canon);
-    }
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = norm.as_path();
-    while let Some(name) = cur.file_name() {
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else { break };
-        if let Ok(mut canon) = std::fs::canonicalize(parent) {
-            for part in tail.into_iter().rev() {
-                canon.push(part);
+            other => {
+                cur.push(other);
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                }
             }
-            return Ok(canon);
         }
-        cur = parent;
     }
-    Ok(norm)
+    Ok(cur)
+}
+
+fn paths_collide(raw_a: &Path, res_a: &Path, raw_b: &Path, res_b: &Path) -> bool {
+    if res_a == res_b {
+        return true;
+    }
+    if let (Some(id_a), Some(id_b)) = (existing_file_id(raw_a), existing_file_id(raw_b)) {
+        if id_a == id_b {
+            return true;
+        }
+    }
+    if res_a.to_string_lossy().to_lowercase() == res_b.to_string_lossy().to_lowercase() {
+        if let Some(dir) = deepest_existing_dir(res_a).or_else(|| deepest_existing_dir(res_b)) {
+            if dir_is_case_insensitive(dir) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn check_reconstruct_output_paths(
@@ -1214,36 +1278,36 @@ fn check_reconstruct_output_paths(
     also_split: Option<(&Path, Option<&Path>)>,
     read_assignments: Option<&Path>,
 ) -> Result<()> {
-    let mut outputs: Vec<(&str, PathBuf)> = vec![("--output", resolve_path(output)?)];
+    let mut outputs: Vec<(&str, &Path, PathBuf)> = vec![("--output", output, resolve_path(output)?)];
     if let Some(p) = fasta {
-        outputs.push(("derived FASTA", resolve_path(p)?));
+        outputs.push(("derived FASTA", p, resolve_path(p)?));
     }
     if let Some((split_tsv, split_fasta)) = also_split {
-        outputs.push(("derived split TSV", resolve_path(split_tsv)?));
+        outputs.push(("derived split TSV", split_tsv, resolve_path(split_tsv)?));
         if let Some(p) = split_fasta {
-            outputs.push(("derived split FASTA", resolve_path(p)?));
+            outputs.push(("derived split FASTA", p, resolve_path(p)?));
         }
     }
     if let Some(p) = read_assignments {
-        outputs.push(("--read-assignments", resolve_path(p)?));
+        outputs.push(("--read-assignments", p, resolve_path(p)?));
     }
-    for (i, (label_a, path_a)) in outputs.iter().enumerate() {
-        for (label_b, path_b) in &outputs[i + 1..] {
-            if path_a == path_b {
+    for (i, (label_a, raw_a, res_a)) in outputs.iter().enumerate() {
+        for (label_b, raw_b, res_b) in &outputs[i + 1..] {
+            if paths_collide(raw_a, res_a, raw_b, res_b) {
                 anyhow::bail!(
-                    "reconstruct output path collision: {label_a} and {label_b} both resolve to {}",
-                    path_a.display()
+                    "reconstruct output path collision: {label_a} and {label_b} resolve to the same target ({})",
+                    res_a.display()
                 );
             }
         }
     }
     for (in_label, in_path) in inputs {
         let resolved_in = resolve_path(in_path)?;
-        for (out_label, out_path) in &outputs {
-            if out_path == &resolved_in {
+        for (out_label, raw_out, res_out) in &outputs {
+            if paths_collide(raw_out, res_out, in_path, &resolved_in) {
                 anyhow::bail!(
                     "reconstruct output path collision: {out_label} would overwrite input {in_label} at {}",
-                    out_path.display()
+                    res_out.display()
                 );
             }
         }
@@ -1300,6 +1364,60 @@ mod tests {
             err_rel.to_string().contains("collision"),
             "unexpected error: {err_rel}"
         );
+
+        // Hard link to --reference must be rejected when derived FASTA points to the hard link.
+        let hard_fa = dir.join("hard_out.fasta");
+        std::fs::hard_link(&ref_fa, &hard_fa).unwrap();
+        let err_hard = check_reconstruct_output_paths(
+            &[("--reference", &ref_fa)],
+            &dir.join("hard_out.tsv"),
+            Some(&hard_fa),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err_hard.to_string().contains("overwrite input --reference"),
+            "unexpected error: {err_hard}"
+        );
+
+        // Symlink + .. traversal back to --reference must be rejected even when target does not yet exist or resolves through link.
+        #[cfg(unix)]
+        {
+            let sub = dir.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            let link_dir = dir.join("linkdir");
+            std::os::unix::fs::symlink(&sub, &link_dir).unwrap();
+            let traversed_out = link_dir.join("..").join("sample.fasta");
+            let err_sym = check_reconstruct_output_paths(
+                &[("--reference", &ref_fa)],
+                &dir.join("unused.tsv"),
+                Some(&traversed_out),
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                err_sym.to_string().contains("overwrite input --reference"),
+                "unexpected error: {err_sym}"
+            );
+        }
+
+        // Case-insensitive collision (e.g. macOS APFS/HFS+): fresh.tsv vs FRESH.tsv.
+        if dir_is_case_insensitive(&dir) {
+            let err_case = check_reconstruct_output_paths(
+                &[],
+                &dir.join("fresh.tsv"),
+                Some(&dir.join("fresh.fasta")),
+                None,
+                Some(&dir.join("FRESH.tsv")),
+            )
+            .unwrap_err();
+            assert!(
+                err_case.to_string().contains("collision"),
+                "unexpected error: {err_case}"
+            );
+        }
 
         assert!(check_reconstruct_output_paths(
             &[("--reference", &ref_fa)],

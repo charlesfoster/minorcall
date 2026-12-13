@@ -253,7 +253,7 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(len(rec_rows), 2, rec_rows)
             self.assertGreater(sum(1 for l in rec_fa.read_text().splitlines() if l.startswith(">")), 0)
             assign_lines = rec_reads.read_text().splitlines()
-            self.assertIn("\tprimary\tmosaic\tread_group\n", assign_lines[0] + "\n")
+            self.assertIn("\tprimary\tmosaic\tread_group\tpos\n", assign_lines[0] + "\n")
             self.assertEqual(len(assign_lines), 61)
             for mode in ("haplotype", "reconstruct"):
                 eff, ann = d / f"eff_{mode}.tsv", d / f"ann_{mode}.vcf"
