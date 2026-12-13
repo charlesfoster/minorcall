@@ -97,7 +97,7 @@ pub(crate) fn process_chunk(
         )?;
     }
     drop(pileups);
-    let linkage = snv.finish_chunk(bam, ctx, &mut summary, &mut records)?;
+    let linkage = snv.finish_chunk();
     let mut records = check_controls(records, controls, ctx, &mut summary)?;
     if cfg.call_indels {
         let tested = call_indels(bam, ctx, ctx.indel_model, &mut summary)?;

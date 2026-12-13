@@ -512,8 +512,8 @@ fn run_workers(
     })
 }
 
-/// Resolve the long-read SNVs below the linkage floor contig by contig, once every chunk is
-/// called, and add each record to its chunk's records.
+/// Resolve every deferred long-read SNV linkage test contig by contig, once every chunk is
+/// called, and add each record to its chunk's records so output is invariant to chunk splits.
 fn resolve_deferred_linkage(
     run: &Run,
     held: &mut [Vec<snv_caller::RecordLine>],
@@ -537,12 +537,11 @@ fn resolve_deferred_linkage(
         let tid = chunks[first].tid;
         let last = first + chunks[first..].iter().take_while(|c| c.tid == tid).count();
         let mut pending = Vec::new();
-        let mut partners = Vec::new();
         for d in &mut deferred[first..last] {
             pending.append(&mut d.pending);
-            partners.append(&mut d.positions);
         }
         if !pending.is_empty() {
+            let mut partners: Vec<u64> = pending.iter().map(snv_caller::PendingLongSnv::pos).collect();
             partners.sort_unstable();
             partners.dedup();
             let contig = Chunk {
@@ -562,6 +561,7 @@ fn resolve_deferred_linkage(
                 held[i].push(record);
                 touched.push(i);
             }
+            touched.sort_unstable();
             touched.dedup();
             for i in touched {
                 chunk::sort_records(&mut held[i]);
@@ -727,4 +727,117 @@ pub fn call_to_vcf_with_progress(
         });
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::PlatformTuning;
+    use crate::preflight::{Chemistry, Platform};
+    use rust_htslib::bam::{
+        header::{Header, HeaderRecord},
+        record::{Cigar, CigarString, Record},
+        Format, Writer,
+    };
+
+    #[test]
+    fn long_read_call_is_identical_across_thread_counts() {
+        let dir = std::env::temp_dir().join(format!("minorcall_threads_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let contig_len = 9_700usize;
+        let ref_seq: Vec<u8> = b"ACGTACGTAC".iter().copied().cycle().take(contig_len).collect();
+        let ref_path = dir.join("ref.fa");
+        std::fs::write(
+            &ref_path,
+            format!(">ctg\n{}\n", std::str::from_utf8(&ref_seq).unwrap()),
+        )
+        .unwrap();
+
+        // Pick two linked minor-strain SNVs straddling 9_700 * 3 / 4 = 7_275 (the -t 4 boundary),
+        // while staying in the same chunk under chunk_size = 4_000 at -t 1 and -t 2.
+        let p1 = 7_200usize;
+        let p2 = 7_350usize;
+        let alt_of = |b: u8| match b {
+            b'A' => b'G',
+            b'C' => b'T',
+            b'G' => b'A',
+            _ => b'C',
+        };
+
+        let mut header = Header::new();
+        let mut hd = HeaderRecord::new(b"HD");
+        hd.push_tag(b"VN", "1.6").push_tag(b"SO", "coordinate");
+        header.push_record(&hd);
+        let mut sq = HeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "ctg").push_tag(b"LN", contig_len);
+        header.push_record(&sq);
+        let bam_path = dir.join("reads.bam");
+        {
+            let mut writer = Writer::from_path(&bam_path, &header, Format::Bam).unwrap();
+            let cigar = CigarString(vec![Cigar::Match(contig_len as u32)]);
+            // Q13 reads with ~3.3% scattered mismatches give calibrated error ~1.1%/alt (~4.4/400),
+            // so 10/400 (2.5%) fails ERROR_TEST alone and requires cross-chunk LINKX across p1<->p2.
+            let qual = vec![13u8; contig_len];
+            for i in 0..400usize {
+                let mut seq = ref_seq.clone();
+                for pos in 0..contig_len {
+                    if pos != p1 && pos != p2 && (i * 7 + pos) % 30 == 0 {
+                        let alts = match ref_seq[pos] {
+                            b'A' => [b'C', b'G', b'T'],
+                            b'C' => [b'G', b'T', b'A'],
+                            b'G' => [b'T', b'A', b'C'],
+                            _ => [b'A', b'C', b'G'],
+                        };
+                        seq[pos] = alts[(i + pos) % 3];
+                    }
+                }
+                if i < 10 {
+                    seq[p1] = alt_of(ref_seq[p1]);
+                    seq[p2] = alt_of(ref_seq[p2]);
+                }
+                let mut rec = Record::new();
+                rec.set(format!("r{i}").as_bytes(), Some(&cigar), &seq, &qual);
+                rec.set_tid(0);
+                rec.set_pos(0);
+                rec.set_mapq(60);
+                if i % 2 == 1 {
+                    rec.set_reverse();
+                }
+                writer.write(&rec).unwrap();
+            }
+        }
+        bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
+
+        let mut vcfs: Vec<(usize, String)> = Vec::new();
+        for &threads in &[1usize, 2, 4, 8] {
+            let vcf_path = dir.join(format!("calls_t{threads}.vcf"));
+            let cfg = CallerConfig {
+                reads: ReadKind::Long,
+                min_baseq: 10,
+                chunk_size: 4_000,
+                threads,
+                call_indels: false,
+                tuning: PlatformTuning::new(ReadKind::Long, Platform::Nanopore, Chemistry::R9),
+                ..CallerConfig::default()
+            };
+            call_to_vcf_with_progress(&ref_path, &bam_path, &vcf_path, None, None, "smp", &cfg, None)
+                .unwrap();
+            vcfs.push((threads, std::fs::read_to_string(&vcf_path).unwrap()));
+        }
+
+        let (_, baseline) = &vcfs[0];
+        assert!(
+            baseline.contains("LINKX="),
+            "expected cross-chunk LINKX rescue in baseline VCF:\n{baseline}"
+        );
+        for &(threads, ref body) in &vcfs[1..] {
+            assert_eq!(
+                body, baseline,
+                "VCF at -t {threads} differs from -t 1"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -335,13 +335,17 @@ pub(crate) struct PendingLongSnv {
     allele_fraction: String,
 }
 
-/// What a chunk leaves to the end of the run: its long-read SNVs below the linkage floor, whose
-/// partners are other alleles below the floor anywhere on the contig, and the position of every
-/// linkage query it made.
+impl PendingLongSnv {
+    pub(crate) fn pos(&self) -> u64 {
+        self.query.pos
+    }
+}
+
+/// What a chunk leaves to the end of the run: every long-read SNV waiting on haplotype linkage
+/// (at or below the linkage floor), whose partners may lie in another chunk on the same contig.
 #[derive(Default)]
 pub(crate) struct DeferredLinkage {
     pub(crate) pending: Vec<PendingLongSnv>,
-    pub(crate) positions: Vec<u64>,
 }
 
 /// Per-chunk SNV state: the alignment cache and the buffers reused at every site.
@@ -976,30 +980,15 @@ impl SnvCaller {
         ))
     }
 
-    /// Resolve the chunk's long-read SNV haplotype linkage tests at or above the linkage floor in
-    /// one batched BAM pass and emit their final records. Those below the floor are returned: a
-    /// strain below 1% has no common substitution to link to, only its other alleles, which the
-    /// chunk's boundaries would cut off.
-    pub(crate) fn finish_chunk(
-        &mut self,
-        bam: &mut rust_htslib::bam::IndexedReader,
-        ctx: &ChunkContext,
-        summary: &mut CallSummary,
-        records: &mut Vec<RecordLine>,
-    ) -> Result<DeferredLinkage> {
-        let pending = std::mem::take(&mut self.pending_long_link);
-        let positions = pending.iter().map(|p| p.query.pos).collect();
-        let (deferred, now): (Vec<_>, Vec<_>) = pending
-            .into_iter()
-            .partition(|p| p.query.min_partners >= linkage::BELOW_FLOOR_PARTNERS);
-        Self::resolve_linkage(bam, ctx, now, &[], summary, records)?;
-        Ok(DeferredLinkage {
-            pending: deferred,
-            positions,
-        })
+    /// Return every long-read SNV linkage query queued in this chunk so all queries on a contig
+    /// can be resolved together after chunking, independent of thread count or chunk boundaries.
+    pub(crate) fn finish_chunk(&mut self) -> DeferredLinkage {
+        DeferredLinkage {
+            pending: std::mem::take(&mut self.pending_long_link),
+        }
     }
 
-    /// Resolve a contig's long-read SNVs below the linkage floor (in position order) with every
+    /// Resolve a contig's deferred long-read SNV linkage queries (in position order) with every
     /// linkage query position of the contig (`partners`, sorted) among the partner sites, so the
     /// result does not depend on how the contig was cut into chunks. Since every query is a partner
     /// site, how the queries are grouped does not matter either: each group spans at most
