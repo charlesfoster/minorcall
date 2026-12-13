@@ -4718,70 +4718,8 @@ fn assign_reads_and_consensus(
             }
         }
     }
-    // Clonal / pure contigs with zero reconstructed blocks emit one 100%-share consensus record.
-    let mut clonal_records: Vec<(String, ConsensusSeq, usize)> = Vec::new();
-    let contigs_with_blocks: HashSet<&str> = blocks.iter().map(|b| b.contig.as_str()).collect();
-    let mut mol_scratch = Vec::new();
-    for contig in contig_order {
-        if contigs_with_blocks.contains(contig.as_str()) {
-            continue;
-        }
-        let Some(tid) = header.tid(contig.as_bytes()) else {
-            continue;
-        };
-        let Some(raw_seq) = reference.get(contig) else {
-            continue;
-        };
-        let upper_seq = raw_seq.to_ascii_uppercase();
-        if upper_seq.is_empty() {
-            continue;
-        }
-        let mut pileup = HapPileup::default();
-        if let Some(ref model) = run_model {
-            pileup.run_model = Some((model.clone(), tid));
-        }
-        let mut seen_mols: HashSet<u128> = HashSet::new();
-        bam.fetch((tid, 0, upper_seq.len() as i64))?;
-        for result in bam.records() {
-            let rec = result?;
-            if crate::bam_io::is_unusable(&rec, cfg.reads.min_mapq, cfg.reads.exclude_duplicates) {
-                continue;
-            }
-            seen_mols.insert(crate::read_identity::molecule_key(&mut mol_scratch, &rec));
-            accumulate_read(
-                &rec,
-                &upper_seq,
-                contig,
-                &cfg.reads,
-                primers,
-                (i64::MIN, i64::MAX),
-                &mut pileup,
-            );
-        }
-        if seen_mols.is_empty() {
-            continue;
-        }
-        let carried = carried_read_indels(
-            &upper_seq,
-            contig,
-            read_indels,
-            &[&pileup],
-            0..1,
-            CONSENSUS_MIN_DEPTH,
-        );
-        let cons = build_consensus_sequence(
-            &upper_seq,
-            &[],
-            &[],
-            &pileup,
-            CONSENSUS_MIN_DEPTH,
-            CONSENSUS_MIN_FRACTION,
-            &carried[0],
-        );
-        if !cons.seq.is_empty() {
-            clonal_records.push((contig.clone(), cons, seen_mols.len()));
-        }
-    }
+    let clonal_records =
+        clonal_consensus_records(bam, contig_order, reference, primers, read_indels, blocks, cfg, run_model.as_ref())?;
 
     for (k, set) in fasta_sets.iter().enumerate() {
         let fasta_path = set.fasta.expect("only tables with a FASTA");
@@ -4854,18 +4792,7 @@ fn assign_reads_and_consensus(
                 write_fasta_record(&mut w, &hdr, &cons.seq)?;
             }
         }
-        for (contig, cons, n_reads) in &clonal_records {
-            let ext_first = cons.ext_start + 1;
-            let ext_last = cons.ext_end;
-            let hdr = format!(
-                "b1_H1 contig={contig} span={ext_first}..{ext_last} sites_span=0..0 frequency=1.000000 ci=1.000000..1.000000 molecules={n_reads} informative_molecules={n_reads} assigned_reads={n_reads} median_depth={} n_sites=0 n_ambig={} uncalled_diffs={} conflicts={}",
-                cons.median_depth,
-                cons.n_ambig,
-                cons.uncalled_diffs,
-                cons.conflicts,
-            );
-            write_fasta_record(&mut w, &hdr, &cons.seq)?;
-        }
+        write_clonal_records(&mut w, set.blocks.len(), &clonal_records)?;
         w.flush()?;
     }
     Ok(())
@@ -4876,6 +4803,7 @@ fn write_haplotype_fasta(
     reference: &HashMap<String, Vec<u8>>,
     sites: &[Site],
     blocks: &[Block],
+    clonal: &[ClonalRecord],
     path: &Path,
 ) -> Result<()> {
     let mut out = std::io::BufWriter::new(
@@ -4958,7 +4886,111 @@ fn write_haplotype_fasta(
             write_fasta_record(&mut out, &hdr, &seq)?;
         }
     }
+    write_clonal_records(&mut out, blocks.len(), clonal)?;
     out.flush()?;
+    Ok(())
+}
+
+/// A contig's 100%-share consensus record when the reads cover it but no block was reconstructed on
+/// it (a clonal or pure sample): the contig, its consensus from all its reads, and the number of
+/// molecules.
+type ClonalRecord = (String, ConsensusSeq, usize);
+
+/// One [`ClonalRecord`] for each contig of `contig_order` with reads but no block in `blocks`.
+#[allow(clippy::too_many_arguments)]
+fn clonal_consensus_records(
+    bam: &mut bam::IndexedReader,
+    contig_order: &[String],
+    reference: &HashMap<String, Vec<u8>>,
+    primers: &crate::reference::Intervals,
+    read_indels: &[Site],
+    blocks: &[Block],
+    cfg: &ReconstructConfig,
+    run_model: Option<&std::sync::Arc<crate::run_length::RunLengthModel>>,
+) -> Result<Vec<ClonalRecord>> {
+    let header = bam.header().clone();
+    let mut clonal_records: Vec<ClonalRecord> = Vec::new();
+    let contigs_with_blocks: HashSet<&str> = blocks.iter().map(|b| b.contig.as_str()).collect();
+    let mut mol_scratch = Vec::new();
+    for contig in contig_order {
+        if contigs_with_blocks.contains(contig.as_str()) {
+            continue;
+        }
+        let Some(tid) = header.tid(contig.as_bytes()) else {
+            continue;
+        };
+        let Some(raw_seq) = reference.get(contig) else {
+            continue;
+        };
+        let upper_seq = raw_seq.to_ascii_uppercase();
+        if upper_seq.is_empty() {
+            continue;
+        }
+        let mut pileup = HapPileup::default();
+        if let Some(model) = run_model {
+            pileup.run_model = Some((model.clone(), tid));
+        }
+        let mut seen_mols: HashSet<u128> = HashSet::new();
+        bam.fetch((tid, 0, upper_seq.len() as i64))?;
+        for result in bam.records() {
+            let rec = result?;
+            if crate::bam_io::is_unusable(&rec, cfg.reads.min_mapq, cfg.reads.exclude_duplicates) {
+                continue;
+            }
+            seen_mols.insert(crate::read_identity::molecule_key(&mut mol_scratch, &rec));
+            accumulate_read(
+                &rec,
+                &upper_seq,
+                contig,
+                &cfg.reads,
+                primers,
+                (i64::MIN, i64::MAX),
+                &mut pileup,
+            );
+        }
+        if seen_mols.is_empty() {
+            continue;
+        }
+        let carried = carried_read_indels(
+            &upper_seq,
+            contig,
+            read_indels,
+            &[&pileup],
+            0..1,
+            CONSENSUS_MIN_DEPTH,
+        );
+        let cons = build_consensus_sequence(
+            &upper_seq,
+            &[],
+            &[],
+            &pileup,
+            CONSENSUS_MIN_DEPTH,
+            CONSENSUS_MIN_FRACTION,
+            &carried[0],
+        );
+        if !cons.seq.is_empty() {
+            clonal_records.push((contig.clone(), cons, seen_mols.len()));
+        }
+    }
+    Ok(clonal_records)
+}
+
+/// Writes the clonal records after a file's `n_blocks` blocks, numbered on from the last block so
+/// no record shares an ID with a block's.
+fn write_clonal_records<W: Write>(w: &mut W, n_blocks: usize, records: &[ClonalRecord]) -> Result<()> {
+    for (j, (contig, cons, n_reads)) in records.iter().enumerate() {
+        let b_num = n_blocks + j + 1;
+        let ext_first = cons.ext_start + 1;
+        let ext_last = cons.ext_end;
+        let hdr = format!(
+            "b{b_num}_H1 contig={contig} span={ext_first}..{ext_last} sites_span=0..0 frequency=1.000000 ci=1.000000..1.000000 molecules={n_reads} informative_molecules={n_reads} assigned_reads={n_reads} median_depth={} n_sites=0 n_ambig={} uncalled_diffs={} conflicts={}",
+            cons.median_depth,
+            cons.n_ambig,
+            cons.uncalled_diffs,
+            cons.conflicts,
+        );
+        write_fasta_record(w, &hdr, &cons.seq)?;
+    }
     Ok(())
 }
 
@@ -5667,10 +5699,22 @@ pub fn run(
             &mut summary,
         )?;
     }
-    if !consensus {
+    if !consensus && targets.iter().any(|(_, _, fasta)| fasta.is_some()) {
+        // Sites mode (the short-read default) writes no consensus, so a contig with reads but no
+        // block (a pure sample) gets the consensus pass's clonal record here.
+        let clonal = if order.iter().any(|c| !blocks.iter().any(|b| &b.contig == c)) {
+            let run_model = if cfg.reads.long_reads {
+                Some(crate::run_length::train_consensus(&mut bam, &reference, &primers, &cfg.reads)?)
+            } else {
+                None
+            };
+            clonal_consensus_records(&mut bam, &order, &reference, &primers, &read_indels, &blocks, cfg, run_model.as_ref())?
+        } else {
+            Vec::new()
+        };
         for (k, (_, _, fasta)) in targets.iter().enumerate() {
             if let Some(path) = fasta {
-                write_haplotype_fasta(&reference, &sites, &written[k], path)?;
+                write_haplotype_fasta(&reference, &sites, &written[k], &clonal, path)?;
             }
         }
     }
@@ -8254,18 +8298,21 @@ mod tests {
         }
         bam::index::build(&bam_path, None, bam::index::Type::Bai, 1).unwrap();
 
-        let out_tsv = dir.join("hap.tsv");
-        let out_fa = dir.join("cons.fa");
-        let mut c = cfg();
-        c.reads.long_reads = true;
-        c.fasta = Some(out_fa.clone());
-        c.fasta_mode = FastaMode::Consensus;
-        let summary = run(&ref_path, &bam_path, &vcf_path, &out_tsv, &c).unwrap();
-        assert_eq!(summary.components, 0);
-        let fastas = read_fasta_records(&out_fa);
-        assert_eq!(fastas.len(), 1);
-        assert!(fastas[0].0.contains("contig=ctg") && fastas[0].0.contains("frequency=1.000000"));
-        assert_eq!(fastas[0].1.as_bytes(), ref_seq.as_slice());
+        // Consensus mode (the long-read default) and sites mode (the short-read default) alike.
+        for (mode, long_reads) in [(FastaMode::Consensus, true), (FastaMode::Sites, false)] {
+            let out_tsv = dir.join("hap.tsv");
+            let out_fa = dir.join("cons.fa");
+            let mut c = cfg();
+            c.reads.long_reads = long_reads;
+            c.fasta = Some(out_fa.clone());
+            c.fasta_mode = mode;
+            let summary = run(&ref_path, &bam_path, &vcf_path, &out_tsv, &c).unwrap();
+            assert_eq!(summary.components, 0);
+            let fastas = read_fasta_records(&out_fa);
+            assert_eq!(fastas.len(), 1);
+            assert!(fastas[0].0.starts_with("b1_H1 contig=ctg") && fastas[0].0.contains("frequency=1.000000"));
+            assert_eq!(fastas[0].1.as_bytes(), ref_seq.as_slice());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
