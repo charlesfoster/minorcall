@@ -186,8 +186,10 @@ fn scan_contig_bins(
         .fetch(tid)
         .with_context(|| format!("fetching tid {tid} for depth profile"))?;
     let mut rec = bam::Record::new();
+    let mut pairs = crate::read_identity::AnonymousPairs::default();
     while let Some(result) = reader.read(&mut rec) {
         result?;
+        pairs.observe(&rec)?;
         if rec.tid() < 0 || bam_io::is_unusable(&rec, min_mapq, exclude_duplicates) {
             continue;
         }

@@ -199,9 +199,23 @@ def validate(path, reference):
                     expected.discard("STRAND_BIAS")
                 if ad[1] > depth - ad[1] and "STRAND_BIAS" not in site_filters:
                     expected.discard("STRAND_BIAS")
-            # Long-read site-wide/stratified pore strand-bias check uses counts not fully in INFO.
+            # Site-wide strand evidence is only partially recoverable from INFO. For an
+            # unstratified indel without overlapping mates, SAF and SAR give every ALT
+            # observation. For any expected forward share, site_balance is at least
+            # min(SAF, SAR) / (SAF + SAR). Use that bound to reject impossible flags.
             if long_reads and "STRAND_BIAS" in site_filters:
-                expected.add("STRAND_BIAS")
+                possible = True
+                if indel_record and settings.get("minorcall_primer_strata") == "false" and mpa == mpd == 0:
+                    fw, rv = (int(info[k][0]) for k in ("SAF", "SAR"))
+                    limits = re.search(r"when SOR exceeds ([0-9.]+) or one strand holds under ([0-9.]+)",
+                                       declarations.get(("FILTER", "STRAND_BIAS"), ""))
+                    if limits and fw + rv == ad[1] and fw and rv:
+                        skew_sor, min_share = map(float, limits.groups())
+                        # VCF prints SOR to three decimal places.
+                        possible = (float(info["SOR"][0]) + 0.0005 > skew_sor
+                                    or min(fw, rv) / (fw + rv) < min_share)
+                if possible:
+                    expected.add("STRAND_BIAS")
             if (not indel_record and "ENDP" in info and float(info["ENDP"][0]) <= 0.001
                     and float(info["ENDD"][0]) < 0.5 * float(info["ENDB"][0])):
                 expected.add("READ_END")

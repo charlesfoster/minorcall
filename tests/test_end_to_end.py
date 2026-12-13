@@ -139,6 +139,20 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(outcomes[("both", ())], "STRAND_BIAS")
             self.assertEqual(outcomes[("both", ("--sor-max", "50"))], "PASS")
 
+    def test_literal_dash_sidecar_preserves_reference(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = pathlib.Path(name)
+            make(directory, include_edges=False)
+            ref = directory / "ref.fa"
+            original = ref.read_bytes()
+            (directory / "-").symlink_to(ref.name)
+            proc = subprocess.run([self.binary, "call", "-r", ref, "-b", directory / "reads.bam",
+                                   "-o", "out.vcf", "--audit", "-"], cwd=directory,
+                                  capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("output path collision", proc.stderr)
+            self.assertEqual(ref.read_bytes(), original)
+
     def test_indels_insertions_deletion_repeat_and_multiallelic(self):
         with tempfile.TemporaryDirectory() as name:
             directory = pathlib.Path(name)

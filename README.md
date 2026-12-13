@@ -18,7 +18,7 @@ minorcall call -r ref.fa -b sorted.bam -o candidates.vcf --keep-filtered        
 minorcall call -r ref.fa -b sorted.bam -o calls.vcf --min-af 0.01                          # 1% allele-fraction floor
 ```
 
-The BAM (not a CRAM) needs a `.bai` or `.csi` index and a `SO:coordinate` header; contig names and lengths must match the FASTA. File output writes `calls.vcf.gz.audit.json` next to the VCF; `--output -` streams VCF to standard output with no audit unless `--audit` is given. The report on stderr states the preparation steps, candidate and PASS counts, and notices about what was excluded; `--quiet` silences it.
+The BAM (not a CRAM) needs a `.bai` or `.csi` index and a `SO:coordinate` header; contig names and lengths must match the FASTA. File output writes `calls.vcf.gz.audit.json` next to the VCF; `--output -` streams VCF to standard output with no audit unless `--audit` is given. The report on stderr states the preparation steps, candidate and PASS counts, and notices about what was excluded; `--quiet` silences it. Anonymous paired reads need unique R1/R2 endpoints within each read group. If multiple templates share endpoints, supply their original template names.
 
 ## Install
 

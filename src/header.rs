@@ -3,7 +3,7 @@
 use crate::artifact;
 use crate::config::{CallerConfig, ReadKind};
 use crate::reference::Reference;
-use crate::summary::DepthCapSummary;
+use crate::summary::CallSummary;
 use anyhow::Result;
 use std::io::Write;
 
@@ -193,10 +193,10 @@ pub(crate) fn write_header(
     out: &mut impl Write,
     order: &[String],
     reference: &Reference,
-    ntests: u64,
+    primer_strata: bool,
     sample: &str,
     cfg: &CallerConfig,
-    depth_capping: Option<DepthCapSummary>,
+    summary: &CallSummary,
 ) -> Result<()> {
     writeln!(out, "##fileformat=VCFv4.5")?;
     writeln!(
@@ -205,7 +205,14 @@ pub(crate) fn write_header(
         env!("CARGO_PKG_VERSION"),
         env!("MINORCALL_BUILD")
     )?;
+    let ntests = summary
+        .tested_reference_bases
+        .checked_mul(3)
+        .ok_or_else(|| anyhow::anyhow!("too many tests"))?;
     writeln!(out, "##minorcall_bonferroni_tests={ntests}")?;
+    if cfg.reads == ReadKind::Long {
+        writeln!(out, "##minorcall_primer_strata={primer_strata}")?;
+    }
     writeln!(
         out,
         "##minorcall_filter_policy={}",
@@ -229,7 +236,7 @@ pub(crate) fn write_header(
     writeln!(out, "##minorcall_min_depth={}", cfg.min_depth)?;
     writeln!(out, "##minorcall_max_depth={}", cfg.max_depth)?;
     writeln!(out, "##minorcall_snv_train_depth={}", cfg.snv_train_depth)?;
-    if let Some(dc) = depth_capping.filter(|dc| dc.capped_bins > 0) {
+    if let Some(dc) = summary.depth_capping.filter(|dc| dc.capped_bins > 0) {
         writeln!(out, "##minorcall_depth_capped=true")?;
         writeln!(out, "##minorcall_peak_raw_depth={}", dc.peak_raw_depth)?;
     }

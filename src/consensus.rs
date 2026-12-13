@@ -455,8 +455,7 @@ fn load_vcf(
         for (alt_idx, alt_allele) in alleles.iter().skip(1).enumerate() {
             if as_filters
                 .as_ref()
-                .and_then(|v| v.get(alt_idx))
-                .is_some_and(|tag| tag.as_slice() != b"PASS")
+                .is_some_and(|tags| tags.get(alt_idx).map(Vec::as_slice) != Some(b"PASS"))
             {
                 continue;
             }
@@ -570,9 +569,11 @@ fn scan_contig_depth(
     };
 
     let mut rec = bam::Record::new();
+    let mut pairs = crate::read_identity::AnonymousPairs::default();
     while let Some(result) = bam.read(&mut rec) {
         result?;
         let voff = bam.tell();
+        pairs.observe(&rec)?;
         if crate::bam_io::is_unusable(&rec, cfg.min_mapq, cfg.exclude_duplicates) {
             continue;
         }

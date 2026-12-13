@@ -161,17 +161,16 @@ fn read_file(path: &Path, name: String) -> Result<RepFile> {
         if all.len() < 2 {
             continue;
         }
-        let record_filter: Vec<String> = record
+        let tags: Vec<_> = record
             .filters()
             .map(|id| String::from_utf8_lossy(&record.header().id_to_name(id)).into_owned())
-            .filter(|n| n != "PASS")
             .collect();
-        let allele_filters: Option<Vec<String>> =
-            record.info(b"AS_FILTER").string().ok().flatten().map(|v| {
-                v.iter()
-                    .map(|s| String::from_utf8_lossy(s).into_owned())
-                    .collect()
-            });
+        let record_filter = if tags.is_empty() {
+            ".".to_owned()
+        } else {
+            tags.join(";")
+        };
+        let allele_filters = vcf_io::as_filters(&mut record);
         let ad: Vec<i32> = record
             .format(b"AD")
             .integer()
@@ -192,16 +191,15 @@ fn read_file(path: &Path, name: String) -> Result<RepFile> {
             .map(|v| v.to_vec())
             .unwrap_or_default();
         for (i, alt) in all.iter().enumerate().skip(1) {
-            let filter = match &allele_filters {
-                Some(f) if f.len() == all.len() - 1 => {
-                    let one = f[i - 1].replace('&', ";");
-                    if one == "PASS" || one == "." {
-                        String::new()
-                    } else {
-                        one
-                    }
-                }
-                _ => record_filter.join(";"),
+            let filter = if record_filter != "PASS" {
+                record_filter.clone()
+            } else if let Some(tags) = &allele_filters {
+                tags.get(i - 1).map_or_else(
+                    || ".".to_owned(),
+                    |tag| String::from_utf8_lossy(tag).replace('&', ";"),
+                )
+            } else {
+                record_filter.clone()
             };
             let (Some(&ref_count), Some(&alt_count)) = (ad.first(), ad.get(i)) else {
                 continue;
@@ -209,12 +207,8 @@ fn read_file(path: &Path, name: String) -> Result<RepFile> {
             alleles.insert(
                 (contig.clone(), pos, all[0].clone(), alt.clone()),
                 RepAllele {
-                    pass: filter.is_empty(),
-                    filter: if filter.is_empty() {
-                        "PASS".to_owned()
-                    } else {
-                        filter
-                    },
+                    pass: filter == "PASS",
+                    filter,
                     ref_count: ref_count.max(0) as u64,
                     alt_count: alt_count.max(0) as u64,
                     depth: dp.max(0) as u64,
@@ -688,6 +682,27 @@ mod tests {
         assert!(err.to_string().contains("more than once"), "{err}");
         assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untested_records_do_not_count_as_passing_replicates() {
+        let dir = temp_dir("untested");
+        let input = dir.join("rep.vcf");
+        write_rep_vcf(&input, "sample", 30, 15, 15);
+        let data = std::fs::read_to_string(&input).unwrap();
+        for tag in [None, Some("."), Some("PASS")] {
+            let data = data.replace("\tPASS\t", "\t.\t").replace(
+                "##FORMAT=<ID=DP,", "##INFO=<ID=AS_FILTER,Number=A,Type=String,Description=\"Filter\">\n##FORMAT=<ID=DP,");
+            let data = tag.map_or_else(
+                || data.clone(),
+                |tag| data.replace("\tPCORR=", &format!("\tAS_FILTER={tag};PCORR=")),
+            );
+            std::fs::write(&input, data).unwrap();
+            let parsed = read_file(&input, "sample".into()).unwrap();
+            assert_eq!(parsed.alleles.len(), 1);
+            assert!(!parsed.alleles.values().next().unwrap().pass);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

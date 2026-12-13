@@ -5551,6 +5551,7 @@ pub fn run(
         Some(path) => crate::reference::Intervals::read(path, &reference)?,
         None => crate::reference::Intervals::default(),
     };
+    crate::read_identity::validate_anonymous_pairs(bam_path)?;
     let mut hap_summary = haplotype::HaplotypeSummary::default();
     let mut sites = haplotype::load_sites(vcf_path, &reference, &mut hap_summary, true)?;
     let mut bam = bam::IndexedReader::from_path(bam_path)

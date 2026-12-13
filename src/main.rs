@@ -1503,9 +1503,8 @@ fn push_bam_inputs(inputs: &mut Vec<(String, PathBuf)>, label: &str, bam: &Path)
 fn check_io_paths(cmd: &str, inputs: &[(&str, &Path)], outputs: &[(&str, &Path)]) -> Result<()> {
     let mut resolved_outputs: Vec<(&str, &Path, PathBuf)> = Vec::with_capacity(outputs.len());
     for &(label, raw) in outputs {
-        if raw != Path::new("-") {
-            resolved_outputs.push((label, raw, resolve_path(raw)?));
-        }
+        // Callers omit actual stdout streams. Some sidecar writers open "-" as a literal file.
+        resolved_outputs.push((label, raw, resolve_path(raw)?));
     }
     for (i, (label_a, raw_a, res_a)) in resolved_outputs.iter().enumerate() {
         for (label_b, raw_b, res_b) in &resolved_outputs[i + 1..] {

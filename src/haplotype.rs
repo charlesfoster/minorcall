@@ -229,8 +229,7 @@ pub(crate) fn load_sites(
         for (alt_idx, alt) in alleles.iter().skip(1).enumerate() {
             if as_filters
                 .as_ref()
-                .and_then(|v| v.get(alt_idx))
-                .is_some_and(|tag| tag.as_slice() != b"PASS")
+                .is_some_and(|tags| tags.get(alt_idx).map(Vec::as_slice) != Some(b"PASS"))
             {
                 continue;
             }
@@ -821,6 +820,7 @@ pub fn run(
     cfg: &HaplotypeConfig,
 ) -> Result<HaplotypeSummary> {
     cfg.validate()?;
+    crate::read_identity::validate_anonymous_pairs(bam_path)?;
     let (_, reference) = crate::reference::read_fasta(reference_path)?;
     let primers = match &cfg.primers {
         Some(path) => crate::reference::Intervals::read(path, &reference)?,

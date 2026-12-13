@@ -161,80 +161,95 @@ fn ln_tail_tilted(probabilities: &[f64], k: usize) -> f64 {
     (cumulant - t * target + weighted.ln()).min(0.0)
 }
 
-fn ln_factorial(k: u128) -> f64 {
-    if k <= 1 {
+/// Hypergeometric masses relative to their mode. Adjacent-cell ratios avoid subtraction of
+/// almost equal log-factorials and retain equally likely tables in the two-sided test.
+struct Hypergeometric {
+    n: u128,
+    row: u128,
+    col: u128,
+    mode: u128,
+}
+
+impl Hypergeometric {
+    // Scaling leaves space below the smallest representable normalized p-value. Even summing
+    // 4 * usize::MAX omitted weights below 1e-280 contributes less than 1e-360 after division.
+    const PEAK: f64 = 1e100;
+
+    fn new(a: usize, b: usize, c: usize, d: usize) -> Self {
+        let row = a as u128 + b as u128;
+        let col = a as u128 + c as u128;
+        let n = row + c as u128 + d as u128;
+        let mode = (row + 1)
+            .checked_mul(col + 1)
+            .map_or_else(
+                || (((row + 1) as f64 * (col + 1) as f64) / (n + 2) as f64) as u128,
+                |product| product / (n + 2),
+            )
+            .clamp(row.saturating_sub(n - col), row.min(col));
+        Self { n, row, col, mode }
+    }
+
+    /// Walk from the mode towards one end of the support, excluding the mode itself.
+    fn side(&self, right: bool) -> impl Iterator<Item = (u128, f64)> + '_ {
+        let (mut x, mut weight) = (self.mode, Self::PEAK);
+        let end = if right {
+            self.row.min(self.col)
+        } else {
+            self.row.saturating_sub(self.n - self.col)
+        };
+        std::iter::from_fn(move || {
+            if x == end || weight < 1e-280 {
+                return None;
+            }
+            let b = self.row - x;
+            let c = self.col - x;
+            let d = self.n - self.row - c;
+            let ratio = if right {
+                let r = (b as f64 * c as f64) / ((x + 1) as f64 * (d + 1) as f64);
+                x += 1;
+                r
+            } else {
+                let r = (x as f64 * d as f64) / ((b + 1) as f64 * (c + 1) as f64);
+                x -= 1;
+                r
+            };
+            weight *= ratio;
+            Some((x, weight))
+        })
+    }
+
+    fn probability(&self, selected: impl Fn(u128, f64) -> bool) -> f64 {
+        let mut total = Self::PEAK;
+        let mut tail = if selected(self.mode, Self::PEAK) {
+            Self::PEAK
+        } else {
+            0.0
+        };
+        for (x, weight) in self.side(false).chain(self.side(true)) {
+            total += weight;
+            if selected(x, weight) {
+                tail += weight;
+            }
+        }
+        tail / total
+    }
+}
+
+/// Two-sided Fisher exact test with fixed margins and probability ordering.
+pub fn fisher_two_sided(a: usize, b: usize, c: usize, d: usize) -> f64 {
+    let dist = Hypergeometric::new(a, b, c, d);
+    let observed = a as u128;
+    if observed == dist.mode {
+        return 1.0;
+    }
+    let Some((_, weight)) = dist
+        .side(observed > dist.mode)
+        .find(|&(x, _)| x == observed)
+    else {
         return 0.0;
-    }
-    if k <= 32 {
-        return (2..=k).map(|i| (i as f64).ln()).sum();
-    }
-    // Lanczos approximation (g = 7, n = 9) for ln Gamma(k + 1) in O(1) space and time.
-    const G: f64 = 7.0;
-    const P: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    let z = k as f64;
-    let mut x = P[0];
-    for (i, &c) in P.iter().enumerate().skip(1) {
-        x += c / (z + i as f64);
-    }
-    let t = z + G + 0.5;
-    0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + x.ln()
-}
-
-fn ln_choose(a: u128, b: u128) -> f64 {
-    ln_factorial(a) - ln_factorial(b) - ln_factorial(a - b)
-}
-
-const FISHER_EXACT_SUPPORT_CAP: u128 = 100_000;
-
-/// Two-sided Fisher exact test with the usual probability-ordering definition.
-/// Runs in O(1) memory using Stirling/Lanczos log-factorials, switching to the
-/// continuity-corrected hypergeometric normal approximation when the support
-/// exceeds `100_000` states.
-pub fn fisher_two_sided(ref_fw: usize, ref_rv: usize, alt_fw: usize, alt_rv: usize) -> f64 {
-    let n = ref_fw as u128 + ref_rv as u128 + alt_fw as u128 + alt_rv as u128;
-    if n == 0 {
-        return 1.0;
-    }
-    let fw = ref_fw as u128 + alt_fw as u128;
-    let alt = alt_fw as u128 + alt_rv as u128;
-    let min_x = alt.saturating_sub(n - fw);
-    let max_x = alt.min(fw);
-    if min_x == max_x {
-        return 1.0;
-    }
-    if max_x - min_x + 1 > FISHER_EXACT_SUPPORT_CAP {
-        let n_f = n as f64;
-        let fw_f = fw as f64;
-        let alt_f = alt as f64;
-        let expected = alt_f * fw_f / n_f;
-        let variance = alt_f * (n_f - alt_f) * fw_f * (n_f - fw_f) / (n_f * n_f * (n_f - 1.0));
-        if variance <= 0.0 {
-            return 1.0;
-        }
-        let deviation = ((alt_fw as f64 - expected).abs() - 0.5).max(0.0);
-        return erfc(deviation / (2.0 * variance).sqrt()).clamp(1e-300, 1.0);
-    }
-    let denom = ln_choose(n, alt);
-    let logp = |x: u128| -> f64 { ln_choose(fw, x) + ln_choose(n - fw, alt - x) - denom };
-    let observed = logp(alt_fw as u128);
-    let mut sum = 0.0;
-    for x in min_x..=max_x {
-        let lp = logp(x);
-        if lp <= observed + 1e-10 {
-            sum += lp.exp();
-        }
-    }
-    sum.min(1.0)
+    };
+    // The relative tolerance includes symmetric ties after floating-point recurrence.
+    dist.probability(|_, w| w <= weight * (1.0 + 1e-10))
 }
 
 /// Exact stratified form of [`fisher_two_sided`] for tables `[ref_fw, ref_rv,
@@ -344,37 +359,8 @@ pub fn binomial_two_sided(k: usize, n: usize, p: f64) -> f64 {
 /// One-sided Fisher exact test: the probability, with all margins fixed, of
 /// at least `a` in the first cell of the 2x2 table `[[a, b], [c, d]]`.
 pub fn fisher_upper(a: usize, b: usize, c: usize, d: usize) -> f64 {
-    let n = a as u128 + b as u128 + c as u128 + d as u128;
-    let row = a as u128 + b as u128;
-    let col = a as u128 + c as u128;
-    if n == 0 {
-        return 1.0;
-    }
-    let max_x = row.min(col);
-    let min_x = (a as u128).max((row + col).saturating_sub(n));
-    if min_x > max_x {
-        return 0.0;
-    }
-    if max_x - min_x + 1 > FISHER_EXACT_SUPPORT_CAP {
-        let n_f = n as f64;
-        let row_f = row as f64;
-        let col_f = col as f64;
-        let expected = row_f * col_f / n_f;
-        let variance = row_f * (n_f - row_f) * col_f * (n_f - col_f) / (n_f * n_f * (n_f - 1.0));
-        if variance <= 0.0 {
-            return 1.0;
-        }
-        let z = (a as f64 - 0.5 - expected) / (2.0 * variance).sqrt();
-        return (0.5 * erfc(z)).clamp(1e-300, 1.0);
-    }
-    let denom = ln_choose(n, col);
-    let logp = |x: u128| -> f64 { ln_choose(row, x) + ln_choose(n - row, col - x) - denom };
-    let mut m = f64::NEG_INFINITY;
-    for x in min_x..=max_x {
-        m = m.max(logp(x));
-    }
-    let total: f64 = (min_x..=max_x).map(|x| (logp(x) - m).exp()).sum();
-    (m + total.ln()).exp().min(1.0)
+    let dist = Hypergeometric::new(a, b, c, d);
+    dist.probability(|x, _| x >= a as u128)
 }
 
 /// Wilson 95% score interval for `k` successes in `n` trials.
@@ -527,6 +513,20 @@ mod tests {
         assert!(mantel_haenszel(&biased) < 1e-20);
         assert!((erfc(0.0) - 1.0).abs() < 1e-7 && (erfc(1.0) - 0.157_299_2).abs() < 1e-6);
     }
+    #[test]
+    fn fisher_includes_tied_tails_independently_of_orientation_and_depth() {
+        // R fisher.test, including the table that changes a default STRAND_BIAS decision.
+        for (a, b, c, d, expected) in [
+            (49_973, 16, 49_987, 2, 0.001311041955173),
+            (1_999_800_011, 99_988, 99_988, 13, 0.00201799317068),
+        ] {
+            for (w, x, y, z) in [(a, b, c, d), (c, d, a, b), (b, a, d, c), (a, c, b, d)] {
+                assert!((fisher_two_sided(w, x, y, z) - expected).abs() < 1e-13);
+            }
+        }
+        assert!((fisher_upper(13, 99_988, 99_988, 1_999_800_011) - 0.00201799317068).abs() < 1e-13);
+    }
+
     #[test]
     fn fisher_matches_naive_and_handles_extreme_depth_in_constant_space() {
         let naive = |rf: usize, rr: usize, af: usize, ar: usize| -> f64 {

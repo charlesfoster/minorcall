@@ -79,11 +79,72 @@ pub(crate) fn is_anonymous(name: &[u8]) -> bool {
     name.is_empty() || name == b"*"
 }
 
-/// Identity of the sequenced molecule a record belongs to: its name, read group, and (for named
-/// unpaired reads) contig and start; anonymous reads (`*`) use canonical reciprocal mate
-/// coordinates `(RG, lo_tid, lo_pos, hi_tid, hi_pos)` for properly paired reads with mapped mates
-/// so both mates merge, and `(RG, tid, pos, record_offset)` otherwise so distinct unpaired or
-/// singleton anonymous molecules at the same start never collapse.
+fn has_pair_coordinates(record: &Record) -> bool {
+    record.is_paired()
+        && !record.is_mate_unmapped()
+        && record.mtid() >= 0
+        && record.mpos() >= 0
+        && (record.is_first_in_template() != record.is_last_in_template())
+}
+
+/// Coordinate-sorted input puts all records that could duplicate the same end together.
+/// Without query names there is no way to match multiple R1s to multiple R2s reliably.
+/// Check primary records before quality filtering, which can hide one end of each of two pairs.
+#[derive(Default)]
+pub(crate) struct AnonymousPairs {
+    start: Option<(i32, i64)>,
+    ends: std::collections::HashSet<(Option<String>, i32, i64, bool)>,
+}
+
+impl AnonymousPairs {
+    pub(crate) fn observe(&mut self, rec: &Record) -> anyhow::Result<()> {
+        if !is_anonymous(rec.qname())
+            || !has_pair_coordinates(rec)
+            || rec.is_unmapped()
+            || rec.is_secondary()
+            || rec.is_supplementary()
+        {
+            return Ok(());
+        }
+        let start = (rec.tid(), rec.pos());
+        if self.start != Some(start) {
+            self.start = Some(start);
+            self.ends.clear();
+        }
+        let group = match rec.aux(b"RG") {
+            Ok(Aux::String(rg)) => Some(rg.to_owned()),
+            _ => None,
+        };
+        if !self
+            .ends
+            .insert((group, rec.mtid(), rec.mpos(), rec.is_first_in_template()))
+        {
+            anyhow::bail!("ambiguous anonymous paired reads at BAM target {} position {}: multiple templates share a read group and mate coordinates; supply a BAM with template names",
+                rec.tid(), rec.pos() + 1);
+        }
+        Ok(())
+    }
+}
+
+/// Region queries can see different subsets of coincident mates. Validate the whole input
+/// once before assigning identities across those regions.
+pub(crate) fn validate_anonymous_pairs(path: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use rust_htslib::bam::{Read, Reader};
+    let mut reader = Reader::from_path(path)?;
+    let mut rec = Record::new();
+    let mut pairs = AnonymousPairs::default();
+    while let Some(result) = reader.read(&mut rec) {
+        result?;
+        pairs
+            .observe(&rec)
+            .with_context(|| format!("checking {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Named mates share a template identity; anonymous mates use validated R1/R2 endpoints.
+/// Other anonymous records use their BAM offset to distinguish coincident alignments.
 pub(crate) fn molecule_key_at(
     scratch: &mut Vec<u8>,
     record: &Record,
@@ -102,20 +163,19 @@ pub(crate) fn molecule_key_at(
         _ => scratch.push(0),
     }
     if is_anonymous(name) {
-        if record.is_paired()
-            && !record.is_mate_unmapped()
-            && record.mtid() >= 0
-            && record.mpos() >= 0
-            && (record.is_first_in_template() != record.is_last_in_template())
-        {
-            let a = (record.tid(), record.pos());
-            let b = (record.mtid(), record.mpos());
-            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        if has_pair_coordinates(record) {
+            let own = (record.tid(), record.pos());
+            let mate = (record.mtid(), record.mpos());
+            let (r1, r2) = if record.is_first_in_template() {
+                (own, mate)
+            } else {
+                (mate, own)
+            };
             scratch.push(3);
-            scratch.extend_from_slice(&lo.0.to_le_bytes());
-            scratch.extend_from_slice(&lo.1.to_le_bytes());
-            scratch.extend_from_slice(&hi.0.to_le_bytes());
-            scratch.extend_from_slice(&hi.1.to_le_bytes());
+            scratch.extend_from_slice(&r1.0.to_le_bytes());
+            scratch.extend_from_slice(&r1.1.to_le_bytes());
+            scratch.extend_from_slice(&r2.0.to_le_bytes());
+            scratch.extend_from_slice(&r2.1.to_le_bytes());
         } else {
             scratch.push(2);
             scratch.extend_from_slice(&record.tid().to_le_bytes());
@@ -372,6 +432,8 @@ mod tests {
             r.set_mtid(mtid);
             r.set_mpos(mpos);
             r.set_paired();
+            r.unset_unmapped();
+            r.unset_mate_unmapped();
             if first {
                 r.set_first_in_template();
             } else {
@@ -382,6 +444,18 @@ mod tests {
         let p1_r1 = make_pair_mate(0, 100, 0, 200, true);
         let p1_r2 = make_pair_mate(0, 200, 0, 100, false);
         let p2_r1 = make_pair_mate(0, 101, 0, 201, true);
+        let swapped = make_pair_mate(0, 100, 0, 200, false);
+        assert_ne!(
+            molecule_key_at(&mut scratch, &p1_r1, None),
+            molecule_key_at(&mut scratch, &swapped, None)
+        );
+        let mut pairs = AnonymousPairs::default();
+        pairs.observe(&p1_r1).unwrap();
+        pairs.observe(&swapped).unwrap();
+        let mut low_quality = p1_r1.clone();
+        low_quality.set_mapq(0);
+        assert!(pairs.observe(&low_quality).is_err());
+        pairs.observe(&p2_r1).unwrap();
         assert_eq!(
             molecule_key_at(&mut scratch, &p1_r1, Some(100)),
             molecule_key_at(&mut scratch, &p1_r2, Some(200)),

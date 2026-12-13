@@ -114,6 +114,8 @@ With `--genotype-min-af F` a `GT` field leads the column: `1` where the alternat
 
 ### Header settings
 
+Long-read VCFs record whether primer stratification was requested in `##minorcall_primer_strata`. The standalone validator uses this setting to check strand filters against the evidence available in INFO. Earlier files without the setting and stratified calls do not expose all the strand counts needed for this check.
+
 `##source=minorcall-<version>+<commit>` names the build (`-dirty` when it was built from uncommitted changes), and the audit JSON carries the same string as `build`; `minorcall --version` prints it too. Lines of the form `##minorcall_<name>=<value>` record the settings the file was made with: `alpha` (family-wise significance of the error test), `bonferroni_tests` and `indel_bonferroni_tests` (the number of tests the correction used), `min_mapq`, `min_baseq`, `min_depth`, `max_depth` (`depth_capped=true` and `peak_raw_depth` are also written when local depth exceeds `--max-depth`), `snv_train_depth` (the depth the substitution model learns from; 0 means every read the calls use), `min_alt_count`, `min_af` (always present; 0 means no floor) and `min_af_indel` and `profile` (only when set), `strand_alpha`, `strand_test` and `sor_max` (the strand rule), `max_indel_len`, `indel_evidence` (how reads are counted for an indel), `controls` (the number of control BAMs, when given), `filter_policy` (`pass_only`, or `all_candidates` with `--keep-filtered`) and `overlap_policy` (how overlapping mates are counted). `replicates` compares these between its inputs.
 
 ### Reading the fields
@@ -148,6 +150,8 @@ Adds `MCDENS` and (on coding transcripts) `MCSQ` INFO fields to the records it r
 | `MCSQ` | . | String | Amino-acid consequence of each alternate allele for each overlapping transcript, alone against the reference. Format: allele\|consequence\|gene\|protein\|strand\|aa_change\|cds_change\|codon_change\|peptide\|shared_codon\|obs_n\|obs_residues. shared_codon lists other PASS alleles that change the same residue. obs_n and obs_residues (with --bam, substitutions only) are the molecules that show the whole codon and the residues they encode as residue:molecules joined by &, which gives the joint effect of alleles carried together |
 | `MCDENS` | 1 | Integer | Other PASS alleles within 50 bases. Descriptive: on CleanPlex amplicon data it did not separate real variants from errors |
 | `MCCLUSTER` | 0 | Flag | Optional (`--cluster-min N`, off by default at `0`): at least `N` other PASS alleles within `--cluster-window` bases |
+
+For a complete CDS, the first codon uses the initiation rules for its translation table. Substitutions whose changed codon has an unresolved residue receive no protein prediction. Exported CDS features retain their translation table.
 
 `MCSQ` has one entry per alternate allele and transcript, entries separated by commas and columns by `|`:
 
@@ -234,8 +238,8 @@ With `--read-assignments PATH`, writes a tab-separated table with one row per mo
 | `primary` | `1` on one row per molecule: the assigned row with the most informative sites (ties: larger `margin`, then the earlier phase block), or the row with the most informative sites when the molecule is assigned in no block (same ties); `0` otherwise. Use `primary` = `1` for one call per read. |
 | `mosaic` | For a molecule assigned to a mosaic, its pieces as in the table at `-o` (`H1/H2:2881-3157`); `.` otherwise. With `--chimeras split` alone, that includes mosaics found only once others were split. The mosaic is not in the split table; its `absorbed` entries there show where its share went. |
 | `read_group` | BAM `RG` tag identifying the molecule's read group alongside `read`, or `.` if the read has no `RG` tag. |
-| `pos` | 1-based alignment start (`POS`) distinguishing unpaired molecules that share `read` and `read_group`, or `.` for paired reads whose mates combine by `(read, read_group)`. |
-| `molecule` | 32-hex-character internal molecule identifier shared across all blocks for the same molecule, distinguishing individual molecules even when `read` is `*` or coordinates repeat. |
+| `pos` | 1-based alignment start (`POS`) distinguishing unpaired molecules that share `read` and `read_group`, or `.` for paired reads. Named mates combine by `(read, read_group)`. |
+| `molecule` | 32-hex-character internal molecule identifier shared across all blocks for the same molecule, distinguishing anonymous unpaired alignments even at the same start. Anonymous paired alignments use their read group and ordered R1/R2 endpoints. Ambiguous repeated pairs require template names. |
 
 ### Which haplotypes are real
 

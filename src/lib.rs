@@ -616,12 +616,13 @@ pub fn call_to_vcf_with_progress(
     for control in &cfg.controls {
         let reader = bam::IndexedReader::from_path(control)
             .with_context(|| format!("opening indexed control BAM {}", control.display()))?;
+        read_identity::validate_anonymous_pairs(control)?;
         checked_bam_header(&reader, &reference)
             .with_context(|| format!("control BAM {}", control.display()))?;
     }
     let stdout = output_path == Path::new("-");
-    let (mut out, temporary_bcf) = open_output(output_path, cfg)?;
     let depth_profile = DepthProfile::build(bam_path, &order, &reference, &header, cfg)?;
+    let (mut out, temporary_bcf) = open_output(output_path, cfg)?;
     // The indel model learns from the reads the calls use; the SNV model from at most
     // `snv_train_depth` of them (0: all). `--max-depth 0` keeps every read.
     let cap_at = |depth: usize| match depth {
@@ -660,10 +661,6 @@ pub fn call_to_vcf_with_progress(
     // that covers a tenth of the genome has a tenth of the tests.
     summary.tested_reference_bases = indel_model.tested_bases.min(callable);
     summary.dropouts = indel_model.dropouts.clone();
-    let header_tests = summary
-        .tested_reference_bases
-        .checked_mul(3)
-        .ok_or_else(|| anyhow!("too many tests"))?;
     let ntests = summary
         .tested_reference_bases
         .max(1)
@@ -673,10 +670,10 @@ pub fn call_to_vcf_with_progress(
         &mut out,
         &order,
         &reference,
-        header_tests,
+        primers_path.is_some(),
         sample,
         cfg,
-        summary.depth_capping,
+        &summary,
     )?;
     if cfg.call_indels {
         summary.indel_model = Some(indel_model.summary.clone());
