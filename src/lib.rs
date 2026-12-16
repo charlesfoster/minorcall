@@ -29,6 +29,7 @@ mod indel_candidate;
 mod indel_model;
 mod linkage;
 pub mod noise_floor;
+mod pair_windows;
 mod pileup;
 pub mod preflight;
 mod read_identity;

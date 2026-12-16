@@ -107,7 +107,27 @@ pub struct ConsensusSummary {
     /// Covered positions where at least 80% of reads differ from the reference and no VCF call
     /// was applied; a run of deleted positions is one.
     pub uncalled: Vec<UncalledDiff>,
+    /// Long reads: stretches where most reads show substitutions the aligner wrote as an insertion
+    /// plus a deletion, which the consensus takes from the reads ([`crate::pair_windows`]).
+    pub read_windows: Vec<ReadWindow>,
     pub depth_threshold_warning: Option<(usize, usize)>,
+}
+
+/// A stretch the consensus took from the reads because most of them show it as a length-neutral
+/// insertion and deletion pair; only the changed part is kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadWindow {
+    pub contig: String,
+    /// 1-based first and last changed positions.
+    pub start: usize,
+    pub end: usize,
+    pub reference: String,
+    pub consensus: String,
+    /// Bases changed from the reference.
+    pub changed: usize,
+    /// Reads covering the whole window, and those that read it base for base.
+    pub reads: u32,
+    pub clean: u32,
 }
 
 /// A site where at least 80% of reads differ from the reference and no VCF call was applied.
@@ -162,6 +182,8 @@ struct ContigDepth {
     depth: Vec<u32>,
     bases: Vec<[u32; 4]>,
     dels: Vec<u32>,
+    /// Long reads: the kept windows ([`crate::pair_windows::windows`]), outside primers.
+    pair_windows: Vec<(crate::pair_windows::PairWindow, u32, u32)>,
 }
 
 struct ChainRecord {
@@ -185,6 +207,7 @@ struct ContigOutput {
     trimmed_bases: usize,
     conflicts_resolved: usize,
     uncalled: Vec<UncalledDiff>,
+    read_windows: Vec<ReadWindow>,
 }
 
 struct DepthHist {
@@ -519,10 +542,11 @@ fn scan_contig_depth(
     bam: &mut bam::IndexedReader,
     tid: u32,
     contig: &str,
-    ref_len: usize,
+    ref_seq: &[u8],
     cfg: &ConsensusConfig,
     primers: &crate::reference::Intervals,
 ) -> Result<ContigDepth> {
+    let ref_len = ref_seq.len();
     use crate::read_identity::{molecule_key_at, KeyMap};
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
@@ -531,7 +555,7 @@ fn scan_contig_depth(
     let mut bases = vec![[0u32; 4]; ref_len];
     let mut dels = vec![0u32; ref_len];
     if ref_len == 0 {
-        return Ok(ContigDepth { depth, bases, dels });
+        return Ok(ContigDepth { depth, bases, dels, pair_windows: Vec::new() });
     }
     const OBS_DEL: u8 = 5;
     const OBS_DISCORDANT: u8 = 6;
@@ -547,6 +571,9 @@ fn scan_contig_depth(
     let mut expire: BinaryHeap<Reverse<(i64, u128)>> = BinaryHeap::new();
     let mut obs_buf: Vec<(u32, u8)> = Vec::new();
     let mut merge_buf: Vec<(u32, u8)> = Vec::new();
+    // Long reads: length-neutral indel pairs by reference span, and reads over each position.
+    let mut pair_counts: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut span_steps: Vec<i64> = if cfg.long_reads { vec![0; ref_len + 1] } else { Vec::new() };
 
     let flush_mol = |obs: &[(u32, u8)],
                      depth: &mut [u32],
@@ -578,6 +605,17 @@ fn scan_contig_depth(
             continue;
         }
         let rec_pos = rec.pos();
+        if cfg.long_reads {
+            let (s, e) = crate::bam_io::aligned_span(&rec);
+            let (s, e) = ((s as usize).min(ref_len), (e as usize).min(ref_len));
+            if s < e {
+                span_steps[s] += 1;
+                span_steps[e] -= 1;
+            }
+            for (ps, pe, _) in crate::pair_windows::indel_pairs(&rec) {
+                *pair_counts.entry((ps, pe)).or_insert(0) += 1;
+            }
+        }
         while let Some(&Reverse((mol_end, key))) = expire.peek() {
             if mol_end > rec_pos {
                 break;
@@ -718,7 +756,32 @@ fn scan_contig_depth(
     for mol in active.into_values() {
         flush_mol(&mol.obs, &mut depth, &mut bases, &mut dels);
     }
-    Ok(ContigDepth { depth, bases, dels })
+    let mut pair_windows = Vec::new();
+    if cfg.long_reads && !pair_counts.is_empty() {
+        let mut cover = Vec::with_capacity(ref_len);
+        let mut running = 0i64;
+        for step in &span_steps[..ref_len] {
+            running += step;
+            cover.push(running.max(0) as u32);
+        }
+        let spans = crate::pair_windows::recurrent_spans(&pair_counts, &cover, ref_seq);
+        if !spans.is_empty() {
+            pair_windows = crate::pair_windows::windows(
+                bam,
+                tid,
+                &spans,
+                ref_seq,
+                cfg.min_mapq,
+                cfg.exclude_duplicates,
+                cfg.min_af,
+            )?;
+            pair_windows.retain(|(w, _, _)| {
+                (w.start..w.end())
+                    .all(|p| crate::reference::interval_in(primer_intervals, p as u64).is_none())
+            });
+        }
+    }
+    Ok(ContigDepth { depth, bases, dels, pair_windows })
 }
 
 fn edits_overlap(a: &EditCall, b: &EditCall) -> bool {
@@ -792,6 +855,42 @@ fn assemble_contig(
         *m = low_cov || in_bed;
     }
 
+    // Long reads: stretches taken from the reads (none of them masked); calls inside are not applied.
+    let mut window_base: Vec<Option<u8>> = Vec::new();
+    let mut read_windows: Vec<ReadWindow> = Vec::new();
+    for (w, reads, clean) in bam_depth.map_or(&[][..], |d| &d.pair_windows[..]) {
+        if w.end() > ref_len || masked[w.start..w.end()].iter().any(|&m| m) {
+            continue;
+        }
+        if window_base.is_empty() {
+            window_base = vec![None; ref_len];
+        }
+        let reference = ref_seq[w.start..w.end()].to_ascii_uppercase();
+        for (k, &b) in w.seq.iter().enumerate() {
+            window_base[w.start + k] = Some(b);
+        }
+        let diff: Vec<usize> = (0..w.seq.len()).filter(|&k| w.seq[k] != reference[k]).collect();
+        let (a, b) = (diff[0], diff[diff.len() - 1]);
+        read_windows.push(ReadWindow {
+            contig: contig.to_owned(),
+            start: w.start + a + 1,
+            end: w.start + b + 1,
+            reference: String::from_utf8_lossy(&reference[a..=b]).into_owned(),
+            consensus: String::from_utf8_lossy(&w.seq[a..=b]).into_owned(),
+            changed: diff.len(),
+            reads: *reads,
+            clean: *clean,
+        });
+    }
+    let in_window = |p: usize| window_base.get(p).is_some_and(Option::is_some);
+    let edit_in_window = |e: &EditCall| {
+        if e.start < e.end {
+            (e.start..e.end).any(in_window)
+        } else {
+            e.start > 0 && in_window(e.start - 1) && in_window(e.start)
+        }
+    };
+
     let mut snvs_by_pos: HashMap<usize, Vec<(u8, f64)>> = HashMap::new();
     if let Some(vars) = variants {
         for s in &vars.snvs {
@@ -853,7 +952,7 @@ fn assemble_contig(
             if e.is_indel && cfg.no_indels {
                 continue;
             }
-            if edit_is_masked(e, &masked) {
+            if edit_is_masked(e, &masked) || edit_in_window(e) {
                 continue;
             }
             let thresh = if e.is_indel { indel_thresh } else { cfg.min_af };
@@ -868,7 +967,7 @@ fn assemble_contig(
         }
     }
     for (&pos, alts) in &snvs_by_pos {
-        if pos >= ref_len || masked[pos] {
+        if pos >= ref_len || masked[pos] || in_window(pos) {
             continue;
         }
         let passing = alts
@@ -979,6 +1078,13 @@ fn assemble_contig(
             break;
         }
         let ref_b = ref_seq[p].to_ascii_uppercase();
+        if let Some(b) = window_base.get(p).copied().flatten() {
+            seq.push(b);
+            push_aligned_base(&mut blocks, p, seq.len() - 1);
+            in_uncalled_del_run = false;
+            p += 1;
+            continue;
+        }
         if masked[p] || ambig_masked[p] {
             seq.push(mask_byte(ref_b, cfg.mask_char));
             push_aligned_base(&mut blocks, p, seq.len() - 1);
@@ -1170,6 +1276,7 @@ fn assemble_contig(
         trimmed_bases,
         conflicts_resolved,
         uncalled,
+        read_windows,
     }
 }
 
@@ -1299,7 +1406,7 @@ pub fn run(
                                         &mut worker_bam,
                                         tid,
                                         contig,
-                                        ref_seq.len(),
+                                        ref_seq,
                                         cfg,
                                         &primers,
                                     )?;
@@ -1351,7 +1458,7 @@ pub fn run(
                     bail!("reference contig {contig} is absent from the BAM");
                 };
                 let ref_seq = &reference[contig];
-                let bd = scan_contig_depth(&mut bam, tid, contig, ref_seq.len(), cfg, &primers)?;
+                let bd = scan_contig_depth(&mut bam, tid, contig, ref_seq, cfg, &primers)?;
                 depth_hist.absorb(&bd.depth);
                 collected.push(assemble_contig(
                     contig,
@@ -1401,6 +1508,7 @@ pub fn run(
         summary.trimmed_bases += c.trimmed_bases;
         summary.conflicts_resolved += c.conflicts_resolved;
         summary.uncalled.extend(c.uncalled.iter().cloned());
+        summary.read_windows.extend(c.read_windows.iter().cloned());
         write_fasta(&mut *fasta_out, &c.q_name, &c.seq)?;
         if let (Some(w), Some(ch)) = (chain_out.as_deref_mut(), c.chain.as_ref()) {
             write_chain_record(w, ch, chain_id)?;
@@ -1477,6 +1585,10 @@ pub fn render_summary(s: &ConsensusSummary, style: &crate::report::Style) -> Str
     if s.conflicts_resolved > 0 {
         parts.push(format!("{} conflicts resolved", s.conflicts_resolved));
     }
+    if !s.read_windows.is_empty() {
+        let changed: usize = s.read_windows.iter().map(|w| w.changed).sum();
+        parts.push(format!("{changed} bases read through indel pairs"));
+    }
     if s.unsupported_records > 0 {
         parts.push(format!("{} unsupported skipped", s.unsupported_records));
     }
@@ -1486,6 +1598,26 @@ pub fn render_summary(s: &ConsensusSummary, style: &crate::report::Style) -> Str
             "  {} consensus --min-depth ({cons_d}) is below VCF ##minorcall_min_depth ({vcf_d}); sites between {cons_d}x and {vcf_d}x stay reference\n",
             style.warn()
         ));
+    }
+    if !s.read_windows.is_empty() {
+        let n = s.read_windows.len();
+        out.push_str(&format!(
+            "  {} {} where most reads show substitutions the aligner wrote as a deletion plus an insertion; the consensus takes the reads' bases:\n",
+            style.info(),
+            if n == 1 { "1 stretch".to_owned() } else { format!("{n} stretches") }
+        ));
+        let num = |v: usize| crate::report::thousands(v as u64);
+        for w in &s.read_windows {
+            let contig = if s.contigs > 1 { format!("{} ", w.contig) } else { String::new() };
+            let at = if w.end > w.start { format!("{}-{}", num(w.start), num(w.end)) } else { num(w.start) };
+            out.push_str(&format!(
+                "      at {contig}{at}: {} -> {} ({} of {} reads read it base for base)\n",
+                w.reference,
+                w.consensus,
+                num(w.clean as usize),
+                num(w.reads as usize)
+            ));
+        }
     }
     if !s.uncalled.is_empty() {
         let n = s.uncalled.len();
