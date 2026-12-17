@@ -311,7 +311,7 @@ fn acgt_bit(b: u8) -> u8 {
     }
 }
 
-fn mask_to_iupac(mask: u8) -> u8 {
+pub(crate) fn mask_to_iupac(mask: u8) -> u8 {
     match mask {
         1 => b'A',
         2 => b'C',
@@ -605,14 +605,30 @@ fn scan_contig_depth(
             continue;
         }
         let rec_pos = rec.pos();
+        let span = (cfg.long_reads || !primer_intervals.is_empty())
+            .then(|| crate::bam_io::aligned_span(&rec));
+        let primer_mask = if !primer_intervals.is_empty() {
+            span.map_or((0, u64::MAX), |sp| {
+                crate::bam_io::primer_mask_for_record(primer_intervals, &rec, sp, cfg.long_reads)
+            })
+        } else {
+            (0, u64::MAX)
+        };
+        let junction = cfg.long_reads.then(|| crate::bam_io::junction_bounds(&rec));
         if cfg.long_reads {
-            let (s, e) = crate::bam_io::aligned_span(&rec);
-            let (s, e) = ((s as usize).min(ref_len), (e as usize).min(ref_len));
-            if s < e {
-                span_steps[s] += 1;
-                span_steps[e] -= 1;
+            if let Some((s, e)) = span {
+                let s = (s.max(primer_mask.0) as usize).min(ref_len);
+                let e = (e.min(primer_mask.1) as usize).min(ref_len);
+                if s < e {
+                    span_steps[s] += 1;
+                    span_steps[e] -= 1;
+                }
             }
-            for (ps, pe, _) in crate::pair_windows::indel_pairs(&rec) {
+            for (ps, pe) in crate::pair_windows::indel_pairs_filtered(
+                &rec,
+                primer_mask,
+                junction.unwrap_or((0, rec.seq_len())),
+            ) {
                 *pair_counts.entry((ps, pe)).or_insert(0) += 1;
             }
         }
@@ -627,14 +643,10 @@ fn scan_contig_depth(
                 }
             }
         }
-        let span = (!primer_intervals.is_empty()).then(|| crate::bam_io::aligned_span(&rec));
-        let primer_mask = span.map_or((0, u64::MAX), |sp| {
-            crate::bam_io::primer_mask_for_record(primer_intervals, &rec, sp, cfg.long_reads)
-        });
         let in_primer_at = |pos: i64| -> bool {
             pos >= 0 && crate::bam_io::in_primer_mask(primer_mask, pos as u64)
         };
-        let beside_junction = cfg.long_reads.then(|| crate::bam_io::junction_test(&rec));
+        let beside_junction = junction.map(|(lo, hi)| move |qpos: usize| qpos < lo || qpos >= hi);
         let seq = rec.seq();
         let qual = rec.qual();
         let paired = rec.is_paired();
@@ -766,15 +778,17 @@ fn scan_contig_depth(
         }
         let spans = crate::pair_windows::recurrent_spans(&pair_counts, &cover, ref_seq);
         if !spans.is_empty() {
-            pair_windows = crate::pair_windows::windows(
-                bam,
-                tid,
-                &spans,
-                ref_seq,
-                cfg.min_mapq,
-                cfg.exclude_duplicates,
-                cfg.min_af,
-            )?;
+            let opts = crate::pair_windows::WindowOpts {
+                cover: &cover,
+                primers: primer_intervals,
+                min_mapq: cfg.min_mapq,
+                min_baseq: cfg.min_baseq,
+                exclude_duplicates: cfg.exclude_duplicates,
+                min_af: cfg.min_af,
+                iupac_min_af: cfg.iupac_min_af,
+                min_depth: cfg.min_depth,
+            };
+            pair_windows = crate::pair_windows::windows(bam, tid, &spans, ref_seq, &opts)?;
             pair_windows.retain(|(w, _, _)| {
                 (w.start..w.end())
                     .all(|p| crate::reference::interval_in(primer_intervals, p as u64).is_none())
@@ -857,6 +871,7 @@ fn assemble_contig(
 
     // Long reads: stretches taken from the reads (none of them masked); calls inside are not applied.
     let mut window_base: Vec<Option<u8>> = Vec::new();
+    let mut kept_ranges: Vec<(usize, usize)> = Vec::new();
     let mut read_windows: Vec<ReadWindow> = Vec::new();
     for (w, reads, clean) in bam_depth.map_or(&[][..], |d| &d.pair_windows[..]) {
         if w.end() > ref_len || masked[w.start..w.end()].iter().any(|&m| m) {
@@ -865,6 +880,7 @@ fn assemble_contig(
         if window_base.is_empty() {
             window_base = vec![None; ref_len];
         }
+        kept_ranges.push((w.start, w.end()));
         let reference = ref_seq[w.start..w.end()].to_ascii_uppercase();
         for (k, &b) in w.seq.iter().enumerate() {
             window_base[w.start + k] = Some(b);
@@ -885,9 +901,9 @@ fn assemble_contig(
     let in_window = |p: usize| window_base.get(p).is_some_and(Option::is_some);
     let edit_in_window = |e: &EditCall| {
         if e.start < e.end {
-            (e.start..e.end).any(in_window)
+            kept_ranges.iter().any(|&(ws, we)| e.start < we && ws < e.end)
         } else {
-            e.start > 0 && in_window(e.start - 1) && in_window(e.start)
+            kept_ranges.iter().any(|&(ws, we)| ws < e.start && e.start < we)
         }
     };
 
@@ -1031,7 +1047,7 @@ fn assemble_contig(
         } else if ref_len > 0 {
             let anchor = e.start.saturating_sub(1).min(ref_len - 1);
             // An insertion too weak to apply does not hide a base that is called.
-            if !selected_snv_pos[anchor] {
+            if !selected_snv_pos[anchor] && !in_window(anchor) {
                 ambig_masked[anchor] = true;
             }
         }
@@ -1079,6 +1095,9 @@ fn assemble_contig(
         }
         let ref_b = ref_seq[p].to_ascii_uppercase();
         if let Some(b) = window_base.get(p).copied().flatten() {
+            if !is_acgt(b) {
+                iupac_bases += 1;
+            }
             seq.push(b);
             push_aligned_base(&mut blocks, p, seq.len() - 1);
             in_uncalled_del_run = false;
@@ -2531,6 +2550,545 @@ mod tests {
             read_fasta_records(&out_incl),
             vec![("ctg1".into(), "GAGTTCGTAC".into())]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn non_repeat_ref(len: usize) -> Vec<u8> {
+        let seed = b"ACGTGCATGCTAGCATCGA"; // 19 bp prime length, free of short period 1..6 runs >= 8
+        (0..len).map(|i| seed[i % seed.len()]).collect()
+    }
+
+    fn empty_vcf(path: &Path, contigs: &[(&str, usize)], extra_records: &[&str]) {
+        let mut txt = String::from(
+            "##fileformat=VCFv4.2\n##INFO=<ID=AF,Number=A,Type=Float,Description=\"AF\">\n",
+        );
+        for &(name, len) in contigs {
+            txt.push_str(&format!("##contig=<ID={name},length={len}>\n"));
+        }
+        txt.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
+        for rec in extra_records {
+            txt.push_str(rec);
+            txt.push('\n');
+        }
+        std::fs::write(path, txt).unwrap();
+    }
+
+    fn sub_window_seq(ref_seq: &[u8], start: usize, len: usize, shift: u8) -> Vec<u8> {
+        let mut s = ref_seq.to_vec();
+        for b in &mut s[start..start + len] {
+            let idx = b"ACGT".iter().position(|&x| x == *b).unwrap();
+            *b = b"ACGT"[(idx + shift as usize) % 4];
+        }
+        s
+    }
+
+    #[test]
+    fn pair_window_eqx_matches_m_cigar() {
+        let dir = temp_dir("pw_eqx");
+        let ref_seq = non_repeat_ref(200);
+        let ref_fa = dir.join("ref.fa");
+        std::fs::write(&ref_fa, format!(">c1\n{}\n", std::str::from_utf8(&ref_seq).unwrap())).unwrap();
+        let vcf = dir.join("calls.vcf");
+        empty_vcf(&vcf, &[("c1", 200)], &[]);
+
+        let alt_seq = sub_window_seq(&ref_seq, 100, 5, 1);
+        let m_cig = CigarString(vec![
+            Cigar::Match(100),
+            Cigar::Del(1),
+            Cigar::Match(4),
+            Cigar::Ins(1),
+            Cigar::Match(95),
+        ]);
+        let eqx_cig = CigarString(vec![
+            Cigar::Equal(100),
+            Cigar::Del(1),
+            Cigar::Equal(1),
+            Cigar::Diff(2),
+            Cigar::Equal(1),
+            Cigar::Ins(1),
+            Cigar::Equal(95),
+        ]);
+        let bam_m = dir.join("m.bam");
+        let bam_eqx = dir.join("eqx.bam");
+        let reads_m: Vec<_> = (0..10)
+            .map(|i| (0, Box::leak(format!("r{i}").into_boxed_str()) as &str, 0i64, alt_seq.as_slice(), m_cig.clone()))
+            .collect();
+        let reads_eqx: Vec<_> = (0..10)
+            .map(|i| (0, Box::leak(format!("r{i}").into_boxed_str()) as &str, 0i64, alt_seq.as_slice(), eqx_cig.clone()))
+            .collect();
+        write_bam(&bam_m, &[("c1", 200)], &reads_m);
+        write_bam(&bam_eqx, &[("c1", 200)], &reads_eqx);
+
+        let fa_m = dir.join("m.fa");
+        let fa_eqx = dir.join("eqx.fa");
+        let sm = run(
+            &ref_fa,
+            &vcf,
+            &fa_m,
+            &ConsensusConfig {
+                bam: Some(bam_m),
+                long_reads: true,
+                min_depth: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let se = run(
+            &ref_fa,
+            &vcf,
+            &fa_eqx,
+            &ConsensusConfig {
+                bam: Some(bam_eqx),
+                long_reads: true,
+                min_depth: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sm.read_windows.len(), 1);
+        assert_eq!(std::fs::read(&fa_m).unwrap(), std::fs::read(&fa_eqx).unwrap());
+        assert_eq!(se.read_windows, sm.read_windows);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pair_window_rejects_read_end_cliff_and_clean_selection_bias() {
+        let dir = temp_dir("pw_bias");
+        let ref_seq = non_repeat_ref(200);
+        let ref_fa = dir.join("ref.fa");
+        std::fs::write(&ref_fa, format!(">c1\n{}\n", std::str::from_utf8(&ref_seq).unwrap())).unwrap();
+        let vcf = dir.join("calls.vcf");
+        empty_vcf(&vcf, &[("c1", 200)], &[]);
+
+        let maj_seq = sub_window_seq(&ref_seq, 100, 5, 1);
+        let min_seq = sub_window_seq(&ref_seq, 100, 5, 2);
+
+        // 1) Read-end cliff: 95 reads end at 108 (inside [92, 113)), 5 span full 200 bp with minority.
+        let bam_cliff = dir.join("cliff.bam");
+        let short_cig = CigarString(vec![Cigar::Match(100), Cigar::Del(1), Cigar::Match(4), Cigar::Ins(1), Cigar::Match(3)]);
+        let long_cig = CigarString(vec![Cigar::Match(100), Cigar::Del(1), Cigar::Match(4), Cigar::Ins(1), Cigar::Match(95)]);
+        let mut cliff_reads = Vec::new();
+        for i in 0..95 {
+            cliff_reads.push((0, Box::leak(format!("s{i}").into_boxed_str()) as &str, 0i64, &maj_seq[..108], short_cig.clone()));
+        }
+        for i in 0..5 {
+            cliff_reads.push((0, Box::leak(format!("l{i}").into_boxed_str()) as &str, 0i64, min_seq.as_slice(), long_cig.clone()));
+        }
+        write_bam(&bam_cliff, &[("c1", 200)], &cliff_reads);
+        let out_cliff = dir.join("cliff.fa");
+        let sc = run(
+            &ref_fa,
+            &vcf,
+            &out_cliff,
+            &ConsensusConfig {
+                bam: Some(bam_cliff),
+                long_reads: true,
+                min_depth: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(sc.read_windows.is_empty());
+        assert_eq!(read_fasta_records(&out_cliff)[0].1.as_bytes()[100..105], ref_seq[100..105]);
+
+        // 2) Clean selection bias: 60% majority (45 with flank del at 109, 15 clean) + 40% clean minority.
+        let bam_sel = dir.join("sel.bam");
+        let del_cig = CigarString(vec![
+            Cigar::Match(100),
+            Cigar::Del(1),
+            Cigar::Match(4),
+            Cigar::Ins(1),
+            Cigar::Match(4),
+            Cigar::Del(1),
+            Cigar::Match(90),
+        ]);
+        let mut maj_del_seq = maj_seq[..109].to_vec();
+        maj_del_seq.extend_from_slice(&maj_seq[110..]);
+        let mut sel_reads = Vec::new();
+        for i in 0..45 {
+            sel_reads.push((0, Box::leak(format!("d{i}").into_boxed_str()) as &str, 0i64, maj_del_seq.as_slice(), del_cig.clone()));
+        }
+        for i in 0..15 {
+            sel_reads.push((0, Box::leak(format!("c{i}").into_boxed_str()) as &str, 0i64, maj_seq.as_slice(), long_cig.clone()));
+        }
+        for i in 0..40 {
+            sel_reads.push((0, Box::leak(format!("m{i}").into_boxed_str()) as &str, 0i64, min_seq.as_slice(), long_cig.clone()));
+        }
+        write_bam(&bam_sel, &[("c1", 200)], &sel_reads);
+        let out_sel = dir.join("sel.fa");
+        let ss = run(
+            &ref_fa,
+            &vcf,
+            &out_sel,
+            &ConsensusConfig {
+                bam: Some(bam_sel),
+                long_reads: true,
+                min_depth: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ss.read_windows.is_empty());
+        assert_eq!(read_fasta_records(&out_sel)[0].1.as_bytes()[100..105], ref_seq[100..105]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pair_window_touching_windows_keep_boundary_insertion() {
+        let dir = temp_dir("pw_touch");
+        let ref_seq = non_repeat_ref(200);
+        let ref_fa = dir.join("ref.fa");
+        std::fs::write(&ref_fa, format!(">c1\n{}\n", std::str::from_utf8(&ref_seq).unwrap())).unwrap();
+        let vcf = dir.join("calls.vcf");
+        // 1-based pos 113 (0-based 112), inserting TT right at 0-based 113 between [92,113) and [113,134).
+        let anchor = char::from(ref_seq[112]);
+        let ins = if anchor == 'T' { "CC" } else { "TT" };
+        let rec = format!("c1\t113\t.\t{anchor}\t{anchor}{ins}\t.\tPASS\tAF=1.0");
+        empty_vcf(&vcf, &[("c1", 200)], &[&rec]);
+
+        let s1 = sub_window_seq(&ref_seq, 100, 5, 1);
+        let s2 = sub_window_seq(&s1, 121, 5, 1);
+        let mut rseq = s2[..113].to_vec();
+        rseq.extend_from_slice(ins.as_bytes());
+        rseq.extend_from_slice(&s2[113..]);
+        let cig = CigarString(vec![
+            Cigar::Match(100),
+            Cigar::Del(1),
+            Cigar::Match(4),
+            Cigar::Ins(1),
+            Cigar::Match(8),
+            Cigar::Ins(2),
+            Cigar::Match(8),
+            Cigar::Del(1),
+            Cigar::Match(4),
+            Cigar::Ins(1),
+            Cigar::Match(74),
+        ]);
+        let bam_p = dir.join("touch.bam");
+        let reads: Vec<_> = (0..20)
+            .map(|i| (0, Box::leak(format!("r{i}").into_boxed_str()) as &str, 0i64, rseq.as_slice(), cig.clone()))
+            .collect();
+        write_bam(&bam_p, &[("c1", 200)], &reads);
+
+        let out_fa = dir.join("out.fa");
+        let chain_p = dir.join("out.chain");
+        let s = run(
+            &ref_fa,
+            &vcf,
+            &out_fa,
+            &ConsensusConfig {
+                bam: Some(bam_p),
+                chain: Some(chain_p.clone()),
+                long_reads: true,
+                min_depth: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cons = read_fasta_records(&out_fa)[0].1.as_bytes().to_vec();
+        assert_eq!(cons.len(), 202);
+        assert_eq!(&cons[113..115], ins.as_bytes());
+        assert_eq!(s.indels_applied, 1);
+        assert_eq!(s.read_windows.len(), 2);
+        let chain_txt = std::fs::read_to_string(&chain_p).unwrap();
+        assert!(chain_txt.contains("200 + 0 200 c1 202 + 0 202"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pair_window_respects_baseq_primer_overhang_and_split_junction() {
+        let dir = temp_dir("pw_filters");
+        let ref_seq = non_repeat_ref(200);
+        let ref_fa = dir.join("ref.fa");
+        std::fs::write(&ref_fa, format!(">c1\n{}\n", std::str::from_utf8(&ref_seq).unwrap())).unwrap();
+        let vcf = dir.join("calls.vcf");
+        empty_vcf(&vcf, &[("c1", 200)], &[]);
+        let alt_seq = sub_window_seq(&ref_seq, 100, 5, 1);
+
+        let mut header = Header::new();
+        let mut sq = BamHeaderRecord::new(b"SQ");
+        sq.push_tag(b"SN", "c1").push_tag(b"LN", 200usize);
+        header.push_record(&sq);
+
+        // 1) Low baseq: 10 Q40 ref + 40 Q2 alt reads with --min-baseq 20 -> keeps ref.
+        let bam_bq = dir.join("bq.bam");
+        {
+            let mut w = Writer::from_path(&bam_bq, &header, Format::Bam).unwrap();
+            let ref_cig = CigarString(vec![Cigar::Match(200)]);
+            let alt_cig = CigarString(vec![Cigar::Match(100), Cigar::Del(1), Cigar::Match(4), Cigar::Ins(1), Cigar::Match(95)]);
+            for i in 0..10 {
+                let mut rec = Record::new();
+                rec.set(format!("r{i}").as_bytes(), Some(&ref_cig), &ref_seq, &[40u8; 200]);
+                rec.set_tid(0); rec.set_pos(0); rec.set_mapq(60);
+                w.write(&rec).unwrap();
+            }
+            for i in 0..40 {
+                let mut rec = Record::new();
+                rec.set(format!("a{i}").as_bytes(), Some(&alt_cig), &alt_seq, &[2u8; 200]);
+                rec.set_tid(0); rec.set_pos(0); rec.set_mapq(60);
+                w.write(&rec).unwrap();
+            }
+        }
+        bam::index::build(&bam_bq, None, bam::index::Type::Bai, 1).unwrap();
+        let out_bq = dir.join("bq.fa");
+        let sbq = run(
+            &ref_fa,
+            &vcf,
+            &out_bq,
+            &ConsensusConfig {
+                bam: Some(bam_bq),
+                long_reads: true,
+                min_depth: 5,
+                min_baseq: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(sbq.read_windows.is_empty());
+
+        // 2) Primer overhang (primer 70..90, reads end at 113 with 30S) and split junction (SA + 20S at 113).
+        let primers_p = dir.join("primers.bed");
+        std::fs::write(&primers_p, "c1\t70\t90\tR1\n").unwrap();
+        let bam_ov = dir.join("ov.bam");
+        let bam_sa = dir.join("sa.bam");
+        for (path, with_sa) in [(&bam_ov, false), (&bam_sa, true)] {
+            let mut w = Writer::from_path(path, &header, Format::Bam).unwrap();
+            let ref_cig = CigarString(vec![Cigar::Match(200)]);
+            let clip_len = if with_sa { 20u32 } else { 30u32 };
+            let ov_cig = CigarString(vec![
+                Cigar::Match(100),
+                Cigar::Del(1),
+                Cigar::Match(4),
+                Cigar::Ins(1),
+                Cigar::Match(8),
+                Cigar::SoftClip(clip_len),
+            ]);
+            let mut ov_seq = alt_seq[..113].to_vec();
+            ov_seq.extend(std::iter::repeat_n(b'A', clip_len as usize));
+            for i in 0..10 {
+                let mut rec = Record::new();
+                rec.set(format!("r{i}").as_bytes(), Some(&ref_cig), &ref_seq, &[30u8; 200]);
+                rec.set_tid(0); rec.set_pos(0); rec.set_mapq(60);
+                w.write(&rec).unwrap();
+            }
+            for i in 0..40 {
+                let mut rec = Record::new();
+                rec.set(format!("o{i}").as_bytes(), Some(&ov_cig), &ov_seq, &vec![30u8; ov_seq.len()]);
+                rec.set_tid(0); rec.set_pos(0); rec.set_mapq(60);
+                if with_sa {
+                    rec.push_aux(b"SA", rust_htslib::bam::record::Aux::String("c1,150,+,40M,60,0;")).unwrap();
+                }
+                w.write(&rec).unwrap();
+            }
+        }
+        bam::index::build(&bam_ov, None, bam::index::Type::Bai, 1).unwrap();
+        bam::index::build(&bam_sa, None, bam::index::Type::Bai, 1).unwrap();
+
+        let sov = run(
+            &ref_fa,
+            &vcf,
+            &dir.join("ov.fa"),
+            &ConsensusConfig {
+                bam: Some(bam_ov),
+                primers: Some(primers_p),
+                long_reads: true,
+                min_depth: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(sov.read_windows.is_empty());
+
+        let ssa = run(
+            &ref_fa,
+            &vcf,
+            &dir.join("sa.fa"),
+            &ConsensusConfig {
+                bam: Some(bam_sa),
+                long_reads: true,
+                min_depth: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ssa.read_windows.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pair_window_iupac_ties_and_low_min_af() {
+        let dir = temp_dir("pw_ties");
+        let ref_seq = non_repeat_ref(200);
+        let ref_fa = dir.join("ref.fa");
+        std::fs::write(&ref_fa, format!(">c1\n{}\n", std::str::from_utf8(&ref_seq).unwrap())).unwrap();
+        let vcf = dir.join("calls.vcf");
+        empty_vcf(&vcf, &[("c1", 200)], &[]);
+
+        let cig = CigarString(vec![Cigar::Match(100), Cigar::Del(1), Cigar::Match(4), Cigar::Ins(1), Cigar::Match(95)]);
+        // Construct two 50:50 haplotypes:
+        // - pos 95 (in 8bp flank): 50% ref, 50% alt1
+        // - pos 100..104: pos 100=100% alt1; pos 101=50% ref / 50% alt1; pos 102=50% alt1 / 50% alt2; pos 103..104=100% alt1
+        let alt_b = |p: usize, k: usize| {
+            let idx = b"ACGT".iter().position(|&x| x == ref_seq[p]).unwrap();
+            b"ACGT"[(idx + k) % 4]
+        };
+        let h1 = sub_window_seq(&ref_seq, 100, 5, 1);
+        let mut h2 = sub_window_seq(&ref_seq, 100, 5, 1);
+        h2[95] = alt_b(95, 1);
+        h2[101] = ref_seq[101];
+        h2[102] = alt_b(102, 2);
+
+        let bam_tie = dir.join("tie.bam");
+        let mut reads = Vec::new();
+        for i in 0..10 {
+            reads.push((0, Box::leak(format!("a{i}").into_boxed_str()) as &str, 0i64, h1.as_slice(), cig.clone()));
+            reads.push((0, Box::leak(format!("b{i}").into_boxed_str()) as &str, 0i64, h2.as_slice(), cig.clone()));
+        }
+        write_bam(&bam_tie, &[("c1", 200)], &reads);
+
+        // 1) Without IUPAC: 50:50 Ref/Alt keeps Ref; 50:50 Alt1/Alt2 picks alphabetically smaller Alt.
+        let out_no_iupac = dir.join("no_iupac.fa");
+        run(
+            &ref_fa,
+            &vcf,
+            &out_no_iupac,
+            &ConsensusConfig {
+                bam: Some(bam_tie.clone()),
+                long_reads: true,
+                min_depth: 5,
+                min_af: 0.5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seq_ni = read_fasta_records(&out_no_iupac)[0].1.as_bytes().to_vec();
+        assert_eq!(seq_ni[95], ref_seq[95]);
+        assert_eq!(seq_ni[101], ref_seq[101]);
+        assert_eq!(seq_ni[102], alt_b(102, 1).min(alt_b(102, 2)));
+
+        // 2) With --iupac-min-af 0.25: flank pos 95 and 50:50 pair positions emit IUPAC codes.
+        let out_iupac = dir.join("iupac.fa");
+        let si = run(
+            &ref_fa,
+            &vcf,
+            &out_iupac,
+            &ConsensusConfig {
+                bam: Some(bam_tie),
+                long_reads: true,
+                min_depth: 5,
+                min_af: 0.5,
+                iupac_min_af: Some(0.25),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seq_iu = read_fasta_records(&out_iupac)[0].1.as_bytes().to_vec();
+        assert!(!is_acgt(seq_iu[95]));
+        assert!(!is_acgt(seq_iu[101]));
+        assert!(!is_acgt(seq_iu[102]));
+        assert_eq!(si.iupac_bases, 3);
+
+        // 3) --min-af 0.30 with 35/35/30 split at pos 102 keeps Ref (effective floor 0.5).
+        let bam_low = dir.join("low.bam");
+        let mut t1 = sub_window_seq(&ref_seq, 100, 5, 1);
+        let mut t2 = sub_window_seq(&ref_seq, 100, 5, 1);
+        let mut t3 = sub_window_seq(&ref_seq, 100, 5, 1);
+        t1[102] = alt_b(102, 1);
+        t2[102] = alt_b(102, 2);
+        t3[102] = ref_seq[102];
+        let mut lreads = Vec::new();
+        for i in 0..35 {
+            lreads.push((0, Box::leak(format!("x{i}").into_boxed_str()) as &str, 0i64, t1.as_slice(), cig.clone()));
+            lreads.push((0, Box::leak(format!("y{i}").into_boxed_str()) as &str, 0i64, t2.as_slice(), cig.clone()));
+        }
+        for i in 0..30 {
+            lreads.push((0, Box::leak(format!("z{i}").into_boxed_str()) as &str, 0i64, t3.as_slice(), cig.clone()));
+        }
+        write_bam(&bam_low, &[("c1", 200)], &lreads);
+        let out_low = dir.join("low.fa");
+        run(
+            &ref_fa,
+            &vcf,
+            &out_low,
+            &ConsensusConfig {
+                bam: Some(bam_low),
+                long_reads: true,
+                min_depth: 5,
+                min_af: 0.30,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(read_fasta_records(&out_low)[0].1.as_bytes()[102], ref_seq[102]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pair_window_multicontig_threads_deterministic() {
+        let dir = temp_dir("pw_threads");
+        let r1 = non_repeat_ref(200);
+        let r2 = non_repeat_ref(200).into_iter().rev().collect::<Vec<u8>>();
+        let ref_fa = dir.join("ref.fa");
+        std::fs::write(
+            &ref_fa,
+            format!(
+                ">c1\n{}\n>c2\n{}\n",
+                std::str::from_utf8(&r1).unwrap(),
+                std::str::from_utf8(&r2).unwrap()
+            ),
+        )
+        .unwrap();
+        let vcf = dir.join("calls.vcf");
+        empty_vcf(&vcf, &[("c1", 200), ("c2", 200)], &[]);
+        let a1 = sub_window_seq(&r1, 100, 5, 1);
+        let a2 = sub_window_seq(&r2, 100, 5, 2);
+        let cig = CigarString(vec![Cigar::Match(100), Cigar::Del(1), Cigar::Match(4), Cigar::Ins(1), Cigar::Match(95)]);
+        let mut reads = Vec::new();
+        for i in 0..10 {
+            reads.push((0, Box::leak(format!("c1_{i}").into_boxed_str()) as &str, 0i64, a1.as_slice(), cig.clone()));
+        }
+        for i in 0..10 {
+            reads.push((1, Box::leak(format!("c2_{i}").into_boxed_str()) as &str, 0i64, a2.as_slice(), cig.clone()));
+        }
+        let bam_p = dir.join("multi.bam");
+        write_bam(&bam_p, &[("c1", 200), ("c2", 200)], &reads);
+
+        let fa1 = dir.join("t1.fa");
+        let ch1 = dir.join("t1.chain");
+        let s1 = run(
+            &ref_fa,
+            &vcf,
+            &fa1,
+            &ConsensusConfig {
+                bam: Some(bam_p.clone()),
+                chain: Some(ch1.clone()),
+                long_reads: true,
+                min_depth: 5,
+                threads: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fa4 = dir.join("t4.fa");
+        let ch4 = dir.join("t4.chain");
+        let s4 = run(
+            &ref_fa,
+            &vcf,
+            &fa4,
+            &ConsensusConfig {
+                bam: Some(bam_p),
+                chain: Some(ch4.clone()),
+                long_reads: true,
+                min_depth: 5,
+                threads: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s1.read_windows.len(), 2);
+        assert_eq!(s1.read_windows, s4.read_windows);
+        assert_eq!(std::fs::read(&fa1).unwrap(), std::fs::read(&fa4).unwrap());
+        assert_eq!(std::fs::read(&ch1).unwrap(), std::fs::read(&ch4).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

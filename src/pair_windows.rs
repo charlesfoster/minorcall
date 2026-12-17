@@ -39,8 +39,8 @@ impl PairWindow {
 }
 
 /// The length-neutral indel pairs of `record`: each pair's reference span `[start, end)` and the
-/// CIGAR index of its first operation. Only pairs with an aligned operation on both sides count.
-pub(crate) fn indel_pairs(record: &Record) -> Vec<(u32, u32, usize)> {
+/// CIGAR indices of its two indel operations. Only pairs with an aligned operation on both sides count.
+pub(crate) fn indel_pairs(record: &Record) -> Vec<(u32, u32, usize, usize)> {
     let cigar = record.raw_cigar();
     let aligned = |op: u32| matches!(op & 0xf, 0 | 7 | 8);
     let mut out = Vec::new();
@@ -49,19 +49,24 @@ pub(crate) fn indel_pairs(record: &Record) -> Vec<(u32, u32, usize)> {
     while i < cigar.len() {
         let (kind, n) = (cigar[i] & 0xf, cigar[i] >> 4);
         let start = ref_pos;
-        if matches!(kind, 1 | 2) && n <= PAIR_MAX_LEN && i > 0 && aligned(cigar[i - 1]) {
+        if matches!(kind, 1 | 2) && n > 0 && n <= PAIR_MAX_LEN && i > 0 && aligned(cigar[i - 1]) {
             let other = if kind == 1 { 2 } else { 1 };
-            let (j, m) = match (cigar.get(i + 1), cigar.get(i + 2)) {
-                (Some(&b), _) if b & 0xf == other => (i + 1, 0),
-                (Some(&b), Some(&c)) if aligned(b) && b >> 4 <= PAIR_MAX_GAP && c & 0xf == other => {
-                    (i + 2, b >> 4)
+            let mut k = i + 1;
+            let mut m = 0u32;
+            while k < cigar.len() && aligned(cigar[k]) {
+                m = m.saturating_add(cigar[k] >> 4);
+                if m > PAIR_MAX_GAP {
+                    break;
                 }
-                _ => (usize::MAX, 0),
-            };
-            if j != usize::MAX && cigar[j] >> 4 == n && cigar.get(j + 1).is_some_and(|&op| aligned(op)) {
-                out.push((start, start + n + m, i));
+                k += 1;
+            }
+            if m <= PAIR_MAX_GAP
+                && cigar.get(k).is_some_and(|&op| op & 0xf == other && op >> 4 == n)
+                && cigar.get(k + 1).is_some_and(|&op| aligned(op))
+            {
+                out.push((start, start + n + m, i, k));
                 ref_pos += n + m;
-                i = j + 1;
+                i = k + 1;
                 continue;
             }
         }
@@ -73,12 +78,46 @@ pub(crate) fn indel_pairs(record: &Record) -> Vec<(u32, u32, usize)> {
     out
 }
 
+/// Length-neutral indel pairs of `record` outside `primer_mask` and inside `junction` `[jlo, jhi)`.
+pub(crate) fn indel_pairs_filtered(
+    record: &Record,
+    primer_mask: (u64, u64),
+    junction: (usize, usize),
+) -> Vec<(u32, u32)> {
+    let pairs = indel_pairs(record);
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let cigar = record.raw_cigar();
+    let mut op_q = Vec::with_capacity(cigar.len());
+    let mut q = 0usize;
+    for &op in cigar {
+        op_q.push(q);
+        if matches!(op & 0xf, 0 | 1 | 4 | 7 | 8) {
+            q += (op >> 4) as usize;
+        }
+    }
+    let (jlo, jhi) = junction;
+    pairs
+        .into_iter()
+        .filter_map(|(s, e, i, j)| {
+            if u64::from(s) < primer_mask.0 || u64::from(e) > primer_mask.1 {
+                return None;
+            }
+            let qa = op_q[i];
+            let j_len = if (cigar[j] & 0xf) == 1 { (cigar[j] >> 4) as usize } else { 0 };
+            let qb = op_q[j] + j_len;
+            (qa >= jlo && qb < jhi).then_some((s, e))
+        })
+        .collect()
+}
+
 /// Whether the reference span `[s, e)` touches a short tandem repeat (period 1-6, at least two
 /// units and 8 bp), where a real indel pair is as likely as a run of substitutions.
 fn touches_tandem_repeat(seq: &[u8], s: usize, e: usize) -> bool {
     (1..=6usize).any(|p| {
         let same = |i: usize| i + p < seq.len() && seq[i].eq_ignore_ascii_case(&seq[i + p]);
-        let mut i = s.saturating_sub(8);
+        let mut i = s.saturating_sub((2 * p).max(8));
         while i < e.min(seq.len()) {
             if !same(i) {
                 i += 1;
@@ -103,20 +142,23 @@ pub(crate) fn recurrent_spans(pairs: &HashMap<(u32, u32), u32>, cover: &[u32], s
     let mut spans: Vec<(u32, u32)> = pairs
         .keys()
         .filter(|&&(s, e)| {
+            if touches_tandem_repeat(seq, s as usize, e as usize) {
+                return false;
+            }
             let n: u32 = (-1i64..=1)
                 .flat_map(|ds| (-1i64..=1).map(move |de| (ds, de)))
                 .filter_map(|(ds, de)| {
-                    let k = (u32::try_from(i64::from(s) + ds).ok()?, u32::try_from(i64::from(e) + de).ok()?);
-                    pairs.get(&k).copied()
+                    let ns = u32::try_from(i64::from(s) + ds).ok()?;
+                    let ne = u32::try_from(i64::from(e) + de).ok()?;
+                    let &cnt = pairs.get(&(ns, ne))?;
+                    (!touches_tandem_repeat(seq, ns as usize, ne as usize)).then_some(cnt)
                 })
                 .sum();
             let over = cover
                 .get(s as usize..(e as usize).min(cover.len()))
                 .and_then(|d| d.iter().copied().max())
                 .unwrap_or(0);
-            n >= PAIR_MIN_READS
-                && f64::from(n) >= PAIR_MIN_SHARE * f64::from(over.max(1))
-                && !touches_tandem_repeat(seq, s as usize, e as usize)
+            n >= PAIR_MIN_READS && f64::from(n) >= PAIR_MIN_SHARE * f64::from(over.max(1))
         })
         .copied()
         .collect();
@@ -151,51 +193,57 @@ fn query_at(ops: &[(u32, u32, u32, usize)], p: u32) -> Option<usize> {
         .map(|&(_, _, r, q)| q + (p - r) as usize)
 }
 
-/// The bases `record` shows over the reference stretch [lo, hi) read base for base, when every
-/// insertion and deletion there belongs to a length-neutral pair whose span is one of `keys` and lies
-/// inside the stretch, and the read is aligned at lo and at hi - 1.
-fn ungapped_bases(record: &Record, lo: u32, hi: u32, keys: &[(u32, u32)]) -> Option<Vec<u8>> {
-    let ops = cigar_walk(record);
-    let mut allowed: Vec<usize> = Vec::new();
-    for (s, e, i) in indel_pairs(record) {
-        if keys.binary_search(&(s, e)).is_ok() && lo <= s && e <= hi {
-            let j = if matches!(ops.get(i + 1).map(|o| o.0), Some(1 | 2)) { i + 1 } else { i + 2 };
-            allowed.extend([i, j]);
+/// Inclusive query-index bounds `(q_min, q_max)` of read bases falling inside reference `[lo, hi)`.
+fn query_bounds(ops: &[(u32, u32, u32, usize)], lo: u32, hi: u32) -> Option<(usize, usize)> {
+    let mut bounds: Option<(usize, usize)> = None;
+    let mut extend = |a: usize, b: usize| {
+        bounds = Some(match bounds {
+            Some((mn, mx)) => (mn.min(a), mx.max(b)),
+            None => (a, b),
+        });
+    };
+    for &(kind, n, r, q) in ops {
+        if n == 0 {
+            continue;
+        }
+        if matches!(kind, 0 | 7 | 8) && r < hi && r + n > lo {
+            let os = r.max(lo);
+            let oe = (r + n).min(hi);
+            extend(q + (os - r) as usize, q + (oe - 1 - r) as usize);
+        } else if kind == 1 && lo < r && r < hi {
+            extend(q, q + n as usize - 1);
         }
     }
-    for (k, &(kind, n, r, _)) in ops.iter().enumerate() {
-        let inside = match kind {
-            1 => lo < r && r < hi,
-            2 | 3 => r < hi && r + n > lo,
-            _ => false,
-        };
-        if inside && !allowed.contains(&k) {
-            return None;
-        }
-    }
-    let (qa, qb) = (query_at(&ops, lo)?, query_at(&ops, hi - 1)?);
-    if qb < qa || qb - qa != (hi - 1 - lo) as usize {
-        return None;
-    }
-    let seq = record.seq();
-    Some((qa..=qb).map(|i| seq[i]).collect())
+    bounds
+}
+
+/// Filters and thresholds passed to [`windows`].
+pub(crate) struct WindowOpts<'a> {
+    pub(crate) cover: &'a [u32],
+    pub(crate) primers: &'a [(u64, u64)],
+    pub(crate) min_mapq: u8,
+    pub(crate) min_baseq: u8,
+    pub(crate) exclude_duplicates: bool,
+    pub(crate) min_af: f64,
+    pub(crate) iupac_min_af: Option<f64>,
+    pub(crate) min_depth: usize,
 }
 
 /// The windows of the recurrent pair spans `spans` (sorted) of contig `tid`: each span with
 /// [`WINDOW_FLANK`] bases each side, overlapping ones merged. Only reads that read a window base for
-/// base count there (their only indels in it are recurrent pairs; [`ungapped_bases`]). At each
-/// position the window takes the base most of them show when it is at least `min_af` of them and
-/// [`MIN_READS_PER_BASE`] reads, else the reference base. A window is kept when its sequence differs
-/// from the reference and at least half of the reads covering it read it base for base. Also
-/// returns, per kept window, how many reads cover it and how many read it base for base.
+/// base count there (their only indels in it are recurrent pairs). At each position the window takes
+/// the base most of them show when it is at least `min_af.max(0.5)` of them and [`MIN_READS_PER_BASE`]
+/// reads (or an IUPAC ambiguity code when `iupac_min_af` is set), else the reference base. A window
+/// is kept when its sequence differs from the reference, at least half of the reads covering the pair
+/// span cover the window, at least half of those read it base for base, and no window position has an
+/// unallowed non-pair indel in 25% or more of covering reads. Also returns, per kept window, how many reads
+/// cover it and how many read it base for base.
 pub(crate) fn windows(
     bam: &mut bam::IndexedReader,
     tid: u32,
     spans: &[(u32, u32)],
     ref_seq: &[u8],
-    min_mapq: u8,
-    exclude_duplicates: bool,
-    min_af: f64,
+    opts: &WindowOpts<'_>,
 ) -> Result<Vec<(PairWindow, u32, u32)>> {
     // (window start, window end, pair spans inside)
     type Group = (u32, u32, Vec<(u32, u32)>);
@@ -218,44 +266,208 @@ pub(crate) fn windows(
             continue;
         }
         keys.sort_unstable();
-        let mut counts = vec![[0u32; 4]; (hi - lo) as usize];
+        let wlen = (hi - lo) as usize;
+        let mut counts = vec![[0u32; 4]; wlen];
+        let mut unallowed_at = vec![0u32; wlen];
+        let mut bad_mask = vec![false; wlen];
         let (mut covering, mut clean) = (0u32, 0u32);
         bam.fetch((tid, i64::from(lo), i64::from(hi)))?;
         while let Some(result) = bam.read(&mut rec) {
             result?;
-            if crate::bam_io::is_unusable(&rec, min_mapq, exclude_duplicates)
-                || rec.pos() > i64::from(lo)
-                || rec.cigar().end_pos() < i64::from(hi)
-            {
+            if crate::bam_io::is_unusable(&rec, opts.min_mapq, opts.exclude_duplicates) {
                 continue;
             }
+            let span = crate::bam_io::aligned_span(&rec);
+            if span.0 > u64::from(lo) || span.1 < u64::from(hi) {
+                continue;
+            }
+            let pmask = crate::bam_io::primer_mask_for_record(opts.primers, &rec, span, true);
+            if u64::from(lo) < pmask.0 || u64::from(hi) > pmask.1 {
+                continue;
+            }
+            let ops = cigar_walk(&rec);
+            let (jlo, jhi) = crate::bam_io::junction_bounds(&rec);
+            if let Some((qmin, qmax)) = query_bounds(&ops, lo, hi) {
+                if qmin < jlo || qmax >= jhi {
+                    continue;
+                }
+            }
             covering += 1;
-            if let Some(bases) = ungapped_bases(&rec, lo, hi, &keys) {
-                clean += 1;
-                for (c, &b) in counts.iter_mut().zip(&bases) {
-                    if let Some(i) = b"ACGT".iter().position(|&x| x == b.to_ascii_uppercase()) {
-                        c[i] += 1;
+            let mut allowed: Vec<usize> = Vec::new();
+            let mut any_pair: Vec<usize> = Vec::new();
+            for (s, e, i, j) in indel_pairs(&rec) {
+                if lo <= s && e <= hi {
+                    any_pair.extend([i, j]);
+                    if keys.binary_search(&(s, e)).is_ok() {
+                        allowed.extend([i, j]);
+                    }
+                }
+            }
+            bad_mask.fill(false);
+            let mut has_unallowed = false;
+            for (k, &(kind, n, r, _)) in ops.iter().enumerate() {
+                if allowed.contains(&k) {
+                    continue;
+                }
+                let count_bad = !any_pair.contains(&k);
+                match kind {
+                    1 if lo < r && r < hi => {
+                        has_unallowed = true;
+                        if count_bad {
+                            bad_mask[(r - 1 - lo) as usize] = true;
+                            bad_mask[(r - lo) as usize] = true;
+                        }
+                    }
+                    2 | 3 if r < hi && r + n > lo => {
+                        has_unallowed = true;
+                        if count_bad {
+                            let bs = (r.max(lo) - lo) as usize;
+                            let be = ((r + n).min(hi) - lo) as usize;
+                            bad_mask[bs..be].fill(true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if has_unallowed {
+                for (u, &b) in unallowed_at.iter_mut().zip(&bad_mask) {
+                    if b {
+                        *u += 1;
+                    }
+                }
+                continue;
+            }
+            let Some(qa) = query_at(&ops, lo) else {
+                continue;
+            };
+            let Some(qb) = query_at(&ops, hi - 1) else {
+                continue;
+            };
+            if qb < qa || qb - qa != wlen - 1 || qa < jlo || qb >= jhi {
+                continue;
+            }
+            clean += 1;
+            let seq = rec.seq();
+            let qual = rec.qual();
+            for (idx, c) in counts.iter_mut().enumerate() {
+                let qi = qa + idx;
+                if qi < qual.len() && crate::bam_io::usable_bq(qual[qi], opts.min_baseq) {
+                    if let Some(slot) = b"ACGT".iter().position(|&x| x == seq[qi].to_ascii_uppercase()) {
+                        c[slot] += 1;
                     }
                 }
             }
         }
+        let pair_cover = keys
+            .iter()
+            .filter_map(|&(s, e)| {
+                opts.cover
+                    .get(s as usize..(e as usize).min(opts.cover.len()))
+                    .and_then(|d| d.iter().copied().max())
+            })
+            .max()
+            .unwrap_or(0);
+        let max_unallowed = unallowed_at.iter().copied().max().unwrap_or(0);
+        if covering < PAIR_MIN_READS
+            || (covering as usize) < opts.min_depth
+            || 2 * covering < pair_cover
+            || 2 * clean < covering
+            || 4 * max_unallowed >= covering
+        {
+            continue;
+        }
+        let eff_min_af = opts.min_af.max(0.5);
         let reference = ref_seq[lo as usize..hi as usize].to_ascii_uppercase();
         let seq: Vec<u8> = reference
             .iter()
             .zip(&counts)
             .map(|(&r, c)| {
                 let total: u32 = c.iter().sum();
-                let (i, &n) = c.iter().enumerate().max_by_key(|&(i, &n)| (n, Reverse(i))).unwrap();
-                if total >= MIN_READS_PER_BASE && n > 0 && f64::from(n) + 1e-9 >= min_af * f64::from(total) {
+                if total < MIN_READS_PER_BASE {
+                    return r;
+                }
+                if let Some(iupac_af) = opts.iupac_min_af {
+                    let mut bitmask = 0u8;
+                    for (i, &n) in c.iter().enumerate() {
+                        if n > 0 && f64::from(n) + 1e-9 >= iupac_af * f64::from(total) {
+                            bitmask |= 1u8 << i;
+                        }
+                    }
+                    if bitmask.count_ones() >= 2 {
+                        return crate::consensus::mask_to_iupac(bitmask);
+                    }
+                }
+                let (i, &n) = c
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|&(i, &n)| (n, b"ACGT"[i] == r, Reverse(i)))
+                    .unwrap();
+                if n > 0 && f64::from(n) + 1e-9 >= eff_min_af * f64::from(total) {
                     b"ACGT"[i]
                 } else {
                     r
                 }
             })
             .collect();
-        if seq != reference && covering > 0 && 2 * clean >= covering {
+        if seq != reference {
             out.push((PairWindow { start: lo as usize, seq }, covering, clean));
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_htslib::bam::record::{Cigar, CigarString};
+
+    #[test]
+    fn indel_pairs_handles_eqx_cigar() {
+        let m_cig = CigarString(vec![
+            Cigar::Match(100),
+            Cigar::Del(1),
+            Cigar::Match(4),
+            Cigar::Ins(1),
+            Cigar::Match(95),
+        ]);
+        let eqx_cig = CigarString(vec![
+            Cigar::Equal(100),
+            Cigar::Del(1),
+            Cigar::Equal(1),
+            Cigar::Diff(2),
+            Cigar::Equal(1),
+            Cigar::Ins(1),
+            Cigar::Equal(95),
+        ]);
+        let mut r_m = Record::new();
+        r_m.set(b"m", Some(&m_cig), &[b'A'; 200], &[30u8; 200]);
+        r_m.set_pos(0);
+        let mut r_eqx = Record::new();
+        r_eqx.set(b"e", Some(&eqx_cig), &[b'A'; 200], &[30u8; 200]);
+        r_eqx.set_pos(0);
+
+        let pm = indel_pairs(&r_m);
+        let pe = indel_pairs(&r_eqx);
+        assert_eq!(pm.len(), 1);
+        assert_eq!(pe.len(), 1);
+        assert_eq!((pm[0].0, pm[0].1), (100, 105));
+        assert_eq!((pe[0].0, pe[0].1), (100, 105));
+    }
+
+    #[test]
+    fn touches_tandem_repeat_catches_period6_before_start() {
+        // Period-6 repeat "ACGTGCACGTGC" (12 bp) at [10, 22); pair span [20, 25) overlaps at 20..22.
+        let seed = b"ACGTGCATGCTAGCATCGA";
+        let mut seq: Vec<u8> = (0..50).map(|i| seed[i % seed.len()]).collect();
+        seq[10..22].copy_from_slice(b"ACGTGCACGTGC");
+        assert!(touches_tandem_repeat(&seq, 20, 25));
+
+        // 1-read jittered neighbor [22, 27) just outside [10, 22) must not borrow counts from [21, 26).
+        assert!(!touches_tandem_repeat(&seq, 22, 27));
+        let mut pairs = HashMap::new();
+        pairs.insert((21, 26), 10); // touches repeat -> excluded
+        pairs.insert((22, 27), 1);  // only 1 read -> must not reach PAIR_MIN_READS
+        let cover = vec![12u32; 50];
+        assert!(recurrent_spans(&pairs, &cover, &seq).is_empty());
+    }
 }
