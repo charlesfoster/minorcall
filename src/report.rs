@@ -483,7 +483,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
         note(
             style.warn(),
             "PacBio long reads: elevated indel rate suggests legacy CCS/CLR rather than HiFi".to_owned(),
-            vec!["Long-read models were validated on HiFi CCS and ONT R10.".to_owned()],
+            vec!["Using CLR small-indel thresholds because the indel rate exceeds typical HiFi CCS reads.".to_owned()],
         );
     }
     if let Some(share) = report.primers_in_reads {
@@ -641,7 +641,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
                         thousands(total - n)
                     ),
                     "Calls this rare are mostly amplification, polymerase and sequencing errors; a single sample cannot separate them from real minor variants, for any caller.".to_owned(),
-                    "Confirm with technical replicates (minorcall replicates) or a negative control; no noise-floor estimate is given because none tracked the true floor in testing.".to_owned(),
+                    "Confirm with technical replicates (minorcall replicates) or a negative control; no automatic noise-floor estimate is applied.".to_owned(),
                 ],
             ),
         );
@@ -656,7 +656,7 @@ pub fn render(report: &Report<'_>, style: &Style) -> String {
             ),
             vec![
                 "One-base indels of the base of a homopolymer run of 3 or more, below 3% allele fraction; they recur at the same sites and are common in RT-PCR and amplicon data.".to_owned(),
-                "Filter them with INFO/HRUN, for example: bcftools view -e 'INFO/HRUN>=3 && INFO/AF<0.03'. Indels are less validated than SNVs; --no-indels skips them.".to_owned(),
+                "Filter them with INFO/HRUN, for example: bcftools view -e 'INFO/HRUN>=3 && INFO/AF<0.03', or skip indel calling with --no-indels.".to_owned(),
             ],
         ));
     }
@@ -945,7 +945,7 @@ mod tests {
             "need confirming",
             "every variant caller",
             "4 significant calls lie below 1% allele fraction (4.0 per 10 kb)",
-            "none tracked the true floor",
+            "no automatic noise-floor estimate",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
         }

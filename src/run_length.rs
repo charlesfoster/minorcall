@@ -1,8 +1,8 @@
 //! Long reads: how the length of a homopolymer run reads back, learned from the sample.
 //!
-//! Nanopore reads often show a run one or two bases shorter or longer than it is, so a real indel
-//! in a run is shown exactly by only some of its reads (badread R9.4.1: about a third of the reads
-//! of a run of five that gained a base show six), and the read comparison measures it low. For
+//! Nanopore reads often show a run one or two bases shorter or longer than its true length, so a real
+//! indel in a run is observed verbatim in only a fraction of spanning reads and direct read comparison
+//! underestimates its frequency. For
 //! each base and run length, the sample's runs that do not look variant give the distribution of
 //! the length the reads show (the kernel), cross-fitted over reference blocks so that no run sets
 //! its own. At a run with a candidate, the shares of the true lengths L-2..L+2 among the molecules

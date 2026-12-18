@@ -29,10 +29,9 @@ pub(crate) struct DepthCap {
 }
 
 impl DepthProfile {
-    /// Profiles every contig with mapped reads; contigs without leave empty bin vectors. On six
-    /// development samples, profiling every contig and splitting any covered span (see
-    /// `plan_chunks`) was within 1% of the fastest of that, a 20,000-read threshold, and never
-    /// splitting, which was up to 87% slower.
+    /// Profiles every contig with mapped reads; contigs without mapped reads
+    /// leave empty bin vectors, and covered spans are split into parallel chunks
+    /// by `plan_chunks`.
     pub(crate) fn build(
         bam_path: &Path,
         order: &[String],

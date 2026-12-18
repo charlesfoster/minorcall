@@ -1,5 +1,0 @@
-sample	run	group	ref	truth	control
-TA-1-0	ERR3276891	1:0	AD169.BAC.fa	truth_TA.tsv	-
-TA-1-1	ERR3276893	1:1	AD169.BAC.fa	truth_TA.tsv	-
-TM-1-0	ERR3276896	1:0	Merlin.BAC.fa	truth_TM.tsv	-
-TM-1-1	ERR3276898	1:1	Merlin.BAC.fa	truth_TM.tsv	-

@@ -189,10 +189,9 @@ pub(crate) fn junction_test(record: &Record) -> impl Fn(usize) -> bool {
 /// An alignment that starts or ends this close outside a primer still counts
 /// as starting or ending in it (ragged ends, a base of adapter).
 const PRIMER_SLACK: u64 = 5;
-/// A long read whose end is soft-clipped (adapter and barcode) can carry some of that sequence
-/// aligned this far outside a primer. Chosen from long-read ARTIC amplicon runs (overhangs of 1 to
-/// 25 bases); on development ARTIC runs false SNVs fall with the slack up to 25 and are the
-/// same at 60.
+/// Maximum distance outside a primer boundary where soft-clipped long-read
+/// adapter/barcode sequence may still align; masking this overhang prevents
+/// unclipped end sequence from producing false SNVs.
 const LONG_READ_OVERHANG_SLACK: u64 = 25;
 
 /// Aligned reference span `(start, exclusive_end)` of `record`.

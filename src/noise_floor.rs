@@ -1,14 +1,12 @@
 //! Allele-fraction floor and a single-sample noise report.
 //!
-//! A truth-free per-sample "noise floor" estimate was evaluated and rejected:
-//! counting significant calls per allele-fraction band cannot tell genuine
+//! Counting significant calls per allele-fraction band cannot separate genuine
 //! low-frequency variants from recurrent site-specific artefacts (RT-PCR,
-//! polymerase and sequencing hotspots at a constant 0.2-0.9%), so any estimate
-//! built from one sample's own calls over-estimates the floor when the sample
-//! is genuinely diverse and lowered F1 when applied automatically (see
-//! docs/validation.md). What a single sample can honestly provide is the
-//! counts of significant calls by allele fraction, which this module keeps, and
-//! the `LOW_AF` filter that applies the floor the user chose.
+//! polymerase, and sequencing hotspots at ~0.2-0.9%), so any floor estimated
+//! from a single sample's own calls over-estimates the noise floor when the
+//! sample is genuinely diverse. This module therefore reports counts of
+//! significant calls by allele fraction and applies the user-chosen `LOW_AF`
+//! floor without attempting an automatic truth-free floor estimate.
 
 use serde::Serialize;
 
@@ -138,7 +136,7 @@ pub fn audit_json(
         "below_1pct_per_10kb": per_10kb(bands.below_one_percent(), callable_bases),
         "removed_by_min_af": {"snv": bands.removed_by_floor_snv, "indel": bands.removed_by_floor_indel},
         "noise_floor_estimate": null,
-        "noise_floor_note": "no truth-free estimator tracked the empirical floor; see docs/validation.md",
+        "noise_floor_note": "no single-sample truth-free estimator reliably separates genuine low-frequency variants from recurrent site-specific artefacts",
     })
 }
 

@@ -253,12 +253,10 @@ fn trim_overhang(record: &Record, reference_len: usize) -> Option<(Record, usize
 }
 
 /// Per-base alignment error from htslib's extended base-alignment quality. It
-/// is asked for only where reads may be misaligned: a read whose own alignment
-/// has an indel, or one that lies beside an indel other reads show at some
-/// frequency. Applied to every read, the model also marks the first and last
-/// few bases of each read as doubtful, and in amplicon data, where every read
-/// over a position can begin or end within a few bases of it, that hid real
-/// variants beside primer sites (docs/validation.md).
+/// is computed only where reads may be misaligned: a read whose own alignment
+/// contains an indel, or one overlapping a site beside an indel seen in other
+/// reads. Applying it unconditionally downweights bases near read ends, which
+/// can mask real variants adjacent to primer boundaries in amplicon libraries.
 pub(crate) fn alignment_errors(
     r: &Record,
     reference: &CString,

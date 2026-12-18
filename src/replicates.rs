@@ -5,14 +5,14 @@
 //! same extract. An allele is kept when it PASSes in at least `min_replicates`
 //! of them.
 //!
-//! What this removes and what it does not, as measured on CleanPlex amplicon
-//! mixtures (docs/validation.md): sporadic amplification errors, which differ
-//! between replicates, go from roughly 700 per run to about 25. Systematic
-//! errors (stutter at long homopolymers, primer-site artefacts) reproduce in every
-//! replicate and are not removed. Allele-fraction agreement between replicates is
-//! reported (`REPHET`) but never filtered on: at low template copy number the
-//! sampling of templates alone makes true variants disagree more than read
-//! sampling predicts, and shared errors agree as well as true variants do.
+//! Requiring concordance across technical replicates removes sporadic library
+//! and amplification errors that do not recur between preparations. Systematic
+//! errors (such as homopolymer stutter and primer-site artefacts) reproduce
+//! across replicates and are not removed by concordance alone. Allele-fraction
+//! agreement between replicates is reported (`REPHET`) but not filtered on: at
+//! low template copy number, template sampling alone causes true variants to
+//! vary more than read-sampling models predict, while shared artefacts can
+//! agree closely.
 //!
 //! Biological replicates (different hosts, time points or isolates) differ in
 //! their true variants, so requiring concordance would delete real differences.

@@ -12,8 +12,7 @@
 //! variants and divergent strains, even clustered minor ones, do not mark their reads or neighbours.
 //! Short reads keep both classes (their base-quality threshold is Q10), and the error model learns the
 //! two classes' rates from the sample. Long reads keep only the Q30 class: their threshold is Q20, so
-//! the doubtful bases are left out of the counts, which is how the rebuild was validated (README,
-//! "Constant base qualities").
+//! doubtful bases adjacent to sporadic errors are excluded from variant counts.
 
 use crate::reference::{read_fasta, Reference};
 use anyhow::{bail, Context, Result};

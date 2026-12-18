@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn molecules_needed_follows_depth_and_error_rate() {
-        // A sample with 0.119% mismatches, 89,709 tests and alpha 0.05 (a real 1,600x passage).
+        // A 0.119% mismatch rate across 89,709 tests at alpha 0.05.
         let per_alt = 57_545.0 / 48_246_110.0 / 3.0;
         let threshold = 0.05 / 89_709.0;
         assert_eq!(molecules_needed(0.0, 100.0 * per_alt, threshold, None, 0.0), 4);

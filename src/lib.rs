@@ -1,14 +1,14 @@
-//! `minorcall`: a single-sample, quality-aware SNV and short-indel caller.
+//! `minorcall`: low-frequency SNV and short-indel calling, consensus building,
+//! haplotype reconstruction, replicate concordance, and variant annotation for
+//! short- and long-read sequencing data.
 //!
-//! The public entry point [`call_to_vcf_with_progress`] reads a coordinate-sorted indexed BAM
-//! and reference FASTA, then writes VCFv4.5. Its statistical null follows the
-//! LoFreq 2.1.5 SNV construction: every usable observation contributes its own
-//! base-call, mapping, and alignment error terms to an allele-count
-//! Poisson-binomial tail. This is a source-informed reimplementation, not a
-//! claim of LoFreq parity. Short indels are called differently from LoFreq:
-//! each read is compared with the haplotypes a candidate allele implies, and
-//! the molecule count is tested against the sample's own error rate for that
-//! class of event. See README for methods, validation, and remaining limits.
+//! The primary calling entry point [`call_to_vcf_with_progress`] reads a
+//! coordinate-sorted indexed BAM and reference FASTA, then writes VCFv4.5.
+//! SNV calling tests per-observation base, mapping, and alignment error rates
+//! with a Poisson-binomial tail (Wilm et al., 2012) augmented by cross-fitted
+//! context error models. Short indels are evaluated by comparing reads directly
+//! against candidate haplotypes using a sample-fitted error model. See
+//! `README.md` and `docs/output-fields.md` for usage and output specifications.
 
 pub mod annotate;
 pub mod artifact;

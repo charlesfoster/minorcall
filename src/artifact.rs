@@ -8,9 +8,9 @@
 //! haplotype that one of two overlapping amplicons does not carry have a
 //! geometry of their own, and that is not an artefact. The
 //! read-end null comes from the site itself with a fixed-seed Monte Carlo so
-//! output does not depend on thread count. Filters built on fragment diversity
-//! and on per-amplicon balance were removed: on amplicon mixtures they removed
-//! true variants or almost no errors (docs/validation.md).
+//! output does not depend on thread count. Fragment diversity and per-amplicon
+//! balance are not used as hard filters because they can penalise true
+//! haplotype variants in amplicon libraries without reliably isolating errors.
 
 use crate::stats;
 use anyhow::{bail, Result};
@@ -27,7 +27,7 @@ const MIN_POOL: usize = 20;
 /// How the strand test combines the Fisher p-value and the GATK SOR effect size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StrandTest {
-    /// Fisher p-value below `strand_alpha` (the behaviour before SOR existed).
+    /// Fisher p-value below `strand_alpha` (ignoring SOR).
     Fisher,
     /// SOR above `sor_max`, ignoring the p-value.
     Sor,
@@ -216,11 +216,8 @@ impl ReadEvidence {
     /// and ends in. Tiled amplicons overlap, and a haplotype that one of them
     /// does not carry is seen only by the reads of the other, which may cover
     /// the overlap from one side. Without primers every read is in one stratum.
-    /// Classes from the alignment itself (which aligned end the base is nearer,
-    /// and whether that end is clipped) were tried and dropped: clipping and
-    /// alignment extent follow from the read's own errors, so stratifying on
-    /// them explained strand errors away and passed more calls in pure
-    /// controls than true variants in mixtures.
+    /// Stratification is strictly by primer pair, not alignment clipping or end
+    /// position, because error-driven clipping would mask genuine strand artefacts.
     pub fn from_record(rec: &Record, qpos: usize, primers: &[(u64, u64)]) -> Self {
         let start = rec.pos();
         let mut ref_pos = start;

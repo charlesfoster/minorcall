@@ -1,13 +1,9 @@
 /target/
 **/__pycache__/
 *.pyc
+/.pytest_cache/
 
-# Legacy benchmark harness and result folders, plus the suite's own pixi env and outputs.
-/benchmarks/harness/
-/benchmarks/dev_*/
-/benchmarks/final_*/
-/benchmarks/.pixi/
-/benchmarks/work/
+/tests/smoke/.pixi/
 *.bam
 *.bai
 *.cram
@@ -15,14 +11,6 @@
 *.vcf
 *.vcf.gz
 *.pkl
-
-# Local notes for the model; not committed.
-/DEVNOTE.md
-/RECONSTRUCT_STATUS.md
-/CONSENSUS_PLAN.md
-/CLAUDE_REVIEW.md
-/LEDGER.md
-/FIX.md
 
 # Draft bioconda recipe; the recipe itself goes to bioconda-recipes when a release is tagged.
 /packaging/

@@ -2,7 +2,7 @@
 name = "minorcall"
 version = "0.1.0"
 edition = "2021"
-description = "Auditable single-sample low-frequency SNV and indel caller"
+description = "Low-frequency SNV/indel calling, consensus, haplotype reconstruction, and annotation for deep sequencing"
 license = "MIT"
 repository = "https://github.com/charlesfoster/minorcall"
 readme = "README.md"

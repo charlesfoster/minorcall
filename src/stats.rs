@@ -557,7 +557,7 @@ mod tests {
                 "({rf},{rr},{af},{ar}): {got} vs {want}"
             );
         }
-        // Extreme depths (~3B total) previously tried to allocate ~24 GB; must complete in O(1) space.
+        // Extreme depths (~3B total) must complete in O(1) space without large allocations.
         let balanced = fisher_two_sided(1_499_999_000, 1_000, 1_499_999_000, 1_000);
         assert!((balanced - 1.0).abs() < 1e-9, "balanced={balanced}");
         let skewed = fisher_two_sided(1_000_000_000, 500_000_000, 999_999_000, 500_001_000);

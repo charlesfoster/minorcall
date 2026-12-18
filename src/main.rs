@@ -43,8 +43,8 @@ enum StrandTestArg {
     Both,
 }
 
-/// Help heading of the options whose defaults come from the validation work.
-const ADVANCED: &str = "Advanced (defaults from validation)";
+/// Help heading for advanced tuning options.
+const ADVANCED: &str = "Advanced";
 
 #[derive(Clone, Copy, ValueEnum)]
 enum PhaseModeArg {
@@ -65,7 +65,7 @@ enum OutputFormatArg {
 #[command(
     name = "minorcall",
     version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("MINORCALL_BUILD"), ")"),
-    about = "Quality-aware low-frequency variant calling from indexed BAMs"
+    about = "Low-frequency variant calling, consensus, haplotype reconstruction, and annotation from indexed BAMs"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -210,8 +210,11 @@ struct ReconstructArgs {
     /// VCF, VCF.GZ or BCF that `minorcall call` made from --bam (PASS alleles are used).
     #[arg(long, help_heading = "Input and output")]
     vcf: PathBuf,
-    /// Haplotype table (TSV); the FASTA and the split versions are named from it.
-    #[arg(short, long, required = true, help_heading = "Input and output")]
+    /// Output haplotype table (TSV); sibling FASTA and split files share its stem.
+    ///
+    /// For example, `-o haps.tsv` also writes `haps.fasta` (unless `--no-fasta`), plus
+    /// `haps.split.tsv` and `haps.split.fasta` (when `--chimeras both`).
+    #[arg(short, long, required = true, value_name = "TSV", help_heading = "Input and output")]
     output: PathBuf,
     /// Sequencing platform.
     #[arg(long, value_enum, default_value = "auto", help_heading = "Input and output")]
@@ -271,7 +274,7 @@ struct ReconstructArgs {
 
 #[derive(Copy, Clone, ValueEnum)]
 enum ChimerasArg {
-    /// Both; the split ones go to <OUTPUT stem>.split.tsv and .split.fasta
+    /// Both; the split ones go to <TSV stem>.split.tsv and .split.fasta
     Both,
     /// As reconstructed, mosaics marked in the mosaic column
     Flag,
@@ -490,7 +493,7 @@ struct CallArgs {
     #[arg(long, help_heading = "Performance and output")]
     no_color: bool,
 
-    // Settings whose defaults come from the validation work: listed by --help, not by -h.
+    // Advanced tuning options: listed by --help, not by -h.
     /// Significance level of the strand-bias test.
     #[arg(long, default_value_t = 0.001, hide_short_help = true, help_heading = ADVANCED)]
     strand_alpha: f64,

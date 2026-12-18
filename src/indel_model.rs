@@ -80,14 +80,12 @@ const SITE_COUNT_EXACT: u32 = 40;
 /// Fewer fitted sites than this in a class borrow another class's variation.
 const MIN_DISPERSION_SITES: u64 = 100;
 /// Upper limit of the fitted gamma variance for events within homopolymer
-/// runs of 4 or more bases (`HRUN >= 4`, one or more bases). Real indel errors
-/// are strongly clustered (unbounded fits reach 16), but on long homopolymers
-/// with high error rates an unbounded fit costs true 1-5% indels
-/// (docs/validation.md). The rarer classes (`HRUN <= 3`, new-base insertions,
-/// and longer events outside `HRUN >= 4` runs) keep the fitted value: their
-/// errors are rare on average and concentrated at few sites, which is what a
-/// large variance says, and a real allele of those classes stands far above its
-/// class's rate at any fraction worth calling.
+/// runs of 4 or more bases (`HRUN >= 4`, one or more bases). Indel errors are
+/// strongly overdispersed across sites, so capping dispersion here preserves
+/// sensitivity for genuine 1-5% indels in long homopolymers. Rarer classes
+/// (`HRUN <= 3`, new-base insertions, and longer events outside `HRUN >= 4`)
+/// keep their fitted dispersion because their baseline error rates are low
+/// enough that genuine alleles stand well above the background.
 const RUN_DISPERSION_MAX: f64 = 1.0;
 /// Assumed share of sites carrying a real indel the exclusion rule missed.
 const CONTAMINATION: f64 = 3e-3;
@@ -985,11 +983,10 @@ pub(crate) fn train(
                     let entry = (chunk.start as u32 + i as u32, base as u8, phred);
                     common[tid].push(entry);
                     // On short reads, under a smaller deletion, a substitution carried by only a
-                    // small share of the deletion's reads is the same kind of remnant (reads that
-                    // start or end in the gap): it stays a linkage partner but does not lower the
-                    // cap. Long reads keep it: on R9.4.1 reads the lowered cap also holds back
-                    // systematic indel errors (HBV mixtures, absent from the Illumina reads of the
-                    // same samples), and on R10.4.1 (GIAB) the change was neutral.
+                    // small share of the deletion's reads is usually a misaligned end remnant:
+                    // it stays a linkage partner without lowering the mismatch cap. Long reads
+                    // retain the lowered cap, which suppresses systematic indel errors on
+                    // higher-error Nanopore reads without hurting cleaner chemistries.
                     if cfg.reads == ReadKind::Long || count * REMNANT_RATIO > del_n {
                         cap_common[tid].push(entry);
                     }

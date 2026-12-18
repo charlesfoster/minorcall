@@ -2635,8 +2635,8 @@ fn component_patterns(
     data.pos = component_sites.iter().map(|&s| sites[s].pos0).collect();
     if long_reads {
         data.no_new = component_sites.iter().map(|&s| site_no_new[s]).collect();
-        // Long reads only: on short reads the exclusion changed haplotypes at multi-allelic sites
-        // of the HIV mixture without improving the truth scores.
+        // Long reads only: on short reads, excluding sibling groups alters phasing at
+        // multi-allelic sites without improving reconstruction accuracy.
         let mut k = 0;
         while k < component_sites.len() {
             let pos0 = sites[component_sites[k]].pos0;
@@ -6108,8 +6108,8 @@ mod tests {
             origin: (0, 0),
             sealed: false,
         };
-        // Chain sites 0..5 and 2..8 agree where both were followed: past site 5 the later one is
-        // its own (HCV: a 16% haplotype's sequence was cut to its last site).
+        // Chain sites 0..5 and 2..8 agree where both were followed, so past site 5 the later
+        // haplotype is distinct.
         let early = [hap(0, &[0, 1, 0, 1, 0], 0.34)];
         assert_eq!(told_from(&hap(2, &[0, 1, 0, 1, 1, 0], 0.16), &early), 5);
         // Mirrored: 4..10 agrees with 0..6 where both were followed, so 0..4 is its own.
@@ -6256,7 +6256,7 @@ mod tests {
 
     #[test]
     fn five_haplotypes_over_five_kb_window_with_short_long_reads_recover_three_percent() {
-        // Mimics S3x Window 2 -> Window 3 geometry: 120 sites across 4800 bp (40 bp spacing),
+        // Multi-window overlap geometry: 120 sites across 4800 bp (40 bp spacing),
         // 1300 bp reads (~32 sites per read), 5 haplotypes (55, 25, 12, 5, 3%), including a
         // 600 bp conserved gap between h2 (25%) and h4 (3%) right past the overlap boundary.
         let mut c = cfg();
@@ -6391,7 +6391,7 @@ mod tests {
 
     #[test]
     fn noisy_chimeric_three_window_chain_keeps_three_percent_haplotype() {
-        // Simulates S3x across 3 overlapping windows (250 sites at 40 bp spacing = 10 kb),
+        // Simulates 3 overlapping windows (250 sites at 40 bp spacing = 10 kb),
         // 1300 bp reads (~32 sites), 1% per-base error + 5% chimeric reads, and 5 haplotypes
         // (55%, 25%, 12%, 5%, 3%) where h4 (3%) is close to h2 (25%).
         let mut c = cfg();

@@ -13,7 +13,6 @@ COPY . .
 # when building without .git in the context.
 ARG MINORCALL_BUILD=
 ENV MINORCALL_BUILD=${MINORCALL_BUILD}
-RUN git checkout -- benchmarks 2>/dev/null || true
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim

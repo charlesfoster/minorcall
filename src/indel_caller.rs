@@ -63,10 +63,8 @@ const RANDOM_BASE: u32 = 6;
 const MAX_NEIGHBOURS: usize = 4;
 /// Alleles at or above this fraction are tested without the site-to-site
 /// widening of the error tail. The widening protects the low-frequency range,
-/// where hotspot errors look like variants; at 10% or more a real indel in a
-/// long homopolymer otherwise needs about 17 times the class's mean error rate
-/// to pass, which cost a third of the true indels at 10% or more in the HCMV
-/// strain mixtures (docs/validation.md).
+/// where hotspot errors can mimic real variants, while avoiding excessive
+/// sensitivity loss for genuine higher-frequency indels in long homopolymers.
 pub(crate) const INDEL_WIDENING_MAX_AF: f64 = 0.10;
 /// Long reads: filter an indel `MESSY_LOCUS` when at least `messy_other_share`
 /// (`PlatformTuning`) of covering molecules carry neither the reference nor this allele while
@@ -428,10 +426,10 @@ impl<'a> Locus<'a> {
                 ids.windows(2)
                     .all(|w| all[w[0]].event.compatible(&all[w[1]].event))
             })
-            // Insertions and deletions that add up to no change of length spell a block of
-            // substitutions, which an aligner may write with gaps (HCMV strain differences:
-            // five substitutions written as a 3-base insertion and a 3-base deletion); counted
-            // through them, both indels passed where the substitutions are the one haplotype.
+            // Insertions and deletions whose lengths cancel spell a block of substitutions
+            // that an aligner may represent with compensating gaps; excluding length-neutral
+            // combinations prevents both indels from passing when the underlying event is
+            // a multi-nucleotide substitution haplotype.
             .filter(|ids| {
                 ids.iter()
                     .map(|&i| {

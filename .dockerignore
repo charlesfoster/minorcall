@@ -1,5 +1,5 @@
 target/
-benchmarks/
+tests/smoke/.pixi/
 # .git stays: build.rs reads the commit from it
 **/__pycache__/
 *.bam

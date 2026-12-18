@@ -31,12 +31,12 @@ jobs:
           else
             brew install samtools bcftools
           fi
-      # One release build serves the unit tests, the end-to-end tests and the benchmark check.
+      # One release build serves the unit tests, the end-to-end tests and the smoke test.
       - run: cargo build --release --locked
       - run: cargo test --release --locked
       - name: End-to-end tests
         run: MINORCALL_BIN=target/release/minorcall python3 -m unittest discover -s tests -p 'test_*.py'
-      # Lints and the simulated-mixture benchmark do not differ by platform: Linux only.
+      # Lints and the simulated-mixture smoke test do not differ by platform: Linux only.
       - if: runner.os == 'Linux'
         run: cargo clippy --release --locked -- -D warnings
       - if: runner.os == 'Linux'
@@ -44,9 +44,9 @@ jobs:
         with:
           pixi-version: v0.67.0
           run-install: false
-      - name: Benchmark check on a simulated mixture
+      - name: Smoke test on a simulated mixture
         if: runner.os == 'Linux'
-        working-directory: benchmarks
+        working-directory: tests/smoke
         run: |
           pixi install --locked
-          pixi run python ci_smoke.py --minorcall ../target/release/minorcall
+          pixi run python ci_smoke.py --minorcall ../../target/release/minorcall

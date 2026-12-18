@@ -1794,7 +1794,7 @@ pub fn annotate(
     for line in &lines {
         if let Some(rest) = line.strip_prefix("#CHROM") {
             writeln!(out, "##INFO=<ID=MCSQ,Number=.,Type=String,Description=\"Amino-acid consequence of each alternate allele for each overlapping transcript, alone against the reference. Format: allele|consequence|gene|protein|strand|aa_change|cds_change|codon_change|peptide|shared_codon|obs_n|obs_residues. shared_codon lists other PASS alleles that change the same residue. obs_n and obs_residues (with --bam, substitutions only) are the molecules that show the whole codon and the residues they encode as residue:molecules joined by &, which gives the joint effect of alleles carried together\">")?;
-            writeln!(out, "##INFO=<ID=MCDENS,Number=1,Type=Integer,Description=\"Other PASS alleles within {} bases. Descriptive: on CleanPlex amplicon data it did not separate real variants from errors\">", opts.cluster_window)?;
+            writeln!(out, "##INFO=<ID=MCDENS,Number=1,Type=Integer,Description=\"Other PASS alleles within {} bases (descriptive; not a standalone error filter)\">", opts.cluster_window)?;
             if opts.cluster_min > 0 {
                 writeln!(out, "##INFO=<ID=MCCLUSTER,Number=0,Type=Flag,Description=\"At least {} other PASS alleles within {} bases\">", opts.cluster_min, opts.cluster_window)?;
             }
