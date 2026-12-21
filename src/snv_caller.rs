@@ -422,7 +422,7 @@ impl SnvCaller {
             per_base[base_index(o.base)] += 1;
         }
         let ref_count = per_base[base_index(ref_base)];
-        let bases = [b'A', b'C', b'G', b'T'];
+        let bases = *b"ACGT";
         let (dom_idx, &dom_count) = per_base
             .iter()
             .enumerate()
@@ -449,7 +449,7 @@ impl SnvCaller {
         // Each ALT gets its own biallelic record so a low-support noise
         // allele cannot filter a valid allele at the same position.
         // OD keeps total DP explicit when other alleles are present.
-        for alt in [b'A', b'C', b'G', b'T']
+        for alt in (*b"ACGT")
             .into_iter()
             .filter(|&a| a != ref_base)
         {
@@ -473,7 +473,7 @@ impl SnvCaller {
     ) {
         let cfg = ctx.cfg;
         let threshold = cfg.alpha / ctx.ntests as f64;
-        for alt in [b'A', b'C', b'G', b'T']
+        for alt in (*b"ACGT")
             .into_iter()
             .filter(|&a| a != s.ref_base)
         {

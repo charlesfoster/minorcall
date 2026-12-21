@@ -3203,7 +3203,7 @@ struct PosCounts {
 
 impl PosCounts {
     fn best_base(&self) -> (u8, u32) {
-        const BASES: [u8; 4] = [b'A', b'C', b'G', b'T'];
+        const BASES: [u8; 4] = *b"ACGT";
         let mut best_i = 0;
         for i in 1..4 {
             if self.bases[i] > self.bases[best_i] {

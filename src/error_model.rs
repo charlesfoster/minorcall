@@ -593,8 +593,8 @@ struct Row {
 
 fn build_rows(total: &CrossTab) -> Vec<Row> {
     let mut rows = Vec::new();
-    for cell in 0..CELLS {
-        if total.n[cell] == 0 {
+    for (cell, &n) in total.n.iter().enumerate().take(CELLS) {
+        if n == 0 {
             continue;
         }
         let (qb, ctx, cb, reverse, second) = decode(cell);
