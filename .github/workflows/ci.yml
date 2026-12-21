@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # The end-to-end tests build fixtures with samtools and check output with bcftools.
+      - name: Install samtools and bcftools
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y samtools bcftools
+          else
+            brew install samtools bcftools
+          fi
+      # One release build serves the unit tests, the end-to-end tests and the smoke test.
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+      - name: End-to-end tests
+        run: MINORCALL_BIN=target/release/minorcall python3 -m unittest discover -s tests -p 'test_*.py'
+      # Lints and the simulated-mixture smoke test do not differ by platform: Linux only.
+      - if: runner.os == 'Linux'
+        run: cargo clippy --release --locked -- -D warnings
+      - if: runner.os == 'Linux'
+        uses: prefix-dev/setup-pixi@v0
+        with:
+          pixi-version: v0.67.0
+          run-install: false
+      - name: Smoke test on a simulated mixture
+        if: runner.os == 'Linux'
+        working-directory: tests/smoke
+        run: |
+          pixi install --locked
+          pixi run python ci_smoke.py --minorcall ../../target/release/minorcall

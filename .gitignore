@@ -1,3 +1,17 @@
 /target/
 **/__pycache__/
 *.pyc
+/.pytest_cache/
+
+/tests/smoke/.pixi/
+*.bam
+*.bai
+*.cram
+*.sam
+*.vcf
+*.vcf.gz
+*.pkl
+
+# Draft bioconda recipe; the recipe itself goes to bioconda-recipes when a release is tagged.
+/packaging/
+.DS_Store

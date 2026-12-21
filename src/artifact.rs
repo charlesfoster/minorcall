@@ -1,26 +1,24 @@
-//! Evidence that an alternate allele is an artefact rather than a variant:
-//! strand effect size, independence of the supporting molecules, their position
-//! along the read, and amplicon balance.
+//! Strand effect size and read-level evidence for an alternate allele.
 //!
-//! Everything here describes alternate molecules relative to the other
-//! molecules at the same site, so thresholds stay valid for amplicon libraries
-//! where many fragments legitimately share coordinates. Tests that need a null
-//! distribution (fragment diversity, distance from the read end) draw it from
-//! the site's own non-alternate molecules with a fixed-seed Monte Carlo, so
-//! output does not depend on thread count.
+//! The strand test (Fisher-type p-value and GATK's SOR) filters, and so does
+//! distance from the read end (`ENDD`/`ENDB`/`ENDP`) for SNVs; fragment
+//! diversity (`NFRAG`/`FRAGP`) is INFO only. With `--primers` both filters
+//! compare the alternate molecules with the other molecules at the same site
+//! within amplicons ([`ReadEvidence::from_record`]): the molecules of a
+//! haplotype that one of two overlapping amplicons does not carry have a
+//! geometry of their own, and that is not an artefact. The
+//! read-end null comes from the site itself with a fixed-seed Monte Carlo so
+//! output does not depend on thread count. Fragment diversity and per-amplicon
+//! balance are not used as hard filters because they can penalise true
+//! haplotype variants in amplicon libraries without reliably isolating errors.
 
-use anyhow::{anyhow, bail, Context, Result};
+use crate::stats;
+use anyhow::{bail, Result};
 use rust_htslib::bam::record::Record;
-use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Distance from the alignment end is capped here; farther bases are "interior".
 const END_CAP: u16 = 75;
-/// A read lying this far outside an amplicon still belongs to it (soft clips,
-/// primer trimming differences).
-const AMPLICON_TOLERANCE: i64 = 10;
 /// Monte Carlo draws; the smallest reportable p-value is 1 / (draws + 1).
 const DRAWS: usize = 2_000;
 /// The pool must offer at least this many molecules for a Monte Carlo null.
@@ -29,7 +27,7 @@ const MIN_POOL: usize = 20;
 /// How the strand test combines the Fisher p-value and the GATK SOR effect size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StrandTest {
-    /// Fisher p-value below `strand_alpha` (the behaviour before SOR existed).
+    /// Fisher p-value below `strand_alpha` (ignoring SOR).
     Fisher,
     /// SOR above `sor_max`, ignoring the p-value.
     Sor,
@@ -47,36 +45,12 @@ impl StrandTest {
     }
 }
 
-/// Which artefact filters are applied. A filter that is off still has its
-/// INFO evidence computed whenever the evidence is available.
+/// How the strand filter is applied.
 #[derive(Clone, Debug)]
 pub struct ArtifactConfig {
     pub strand_test: StrandTest,
     /// SOR above this counts as a large strand imbalance.
     pub sor_max: f64,
-    /// Fragment-diversity filter (LOW_INDEPENDENT_SUPPORT) on or off.
-    pub independence_filter: bool,
-    pub independence_alpha: f64,
-    /// Read-position filter (READ_POSITION_BIAS) on or off.
-    pub position_filter: bool,
-    pub position_alpha: f64,
-    /// Alternate molecules must lie this fraction or less of the pool's mean
-    /// distance from the read end.
-    pub position_ratio: f64,
-    /// Amplicon-balance filter (AMPLICON_BIAS); needs `amplicons`.
-    pub amplicon_filter: bool,
-    pub amplicon_alpha: f64,
-    /// The weakest amplicon's alternate fraction must be at most this fraction
-    /// of the strongest's.
-    pub amplicon_ratio: f64,
-    /// Assignable molecules an amplicon needs before it takes part.
-    pub amplicon_min_molecules: usize,
-    /// An allele carried by more than this fraction of the strongest
-    /// amplicon's molecules is a variant that the other amplicon lost (for
-    /// example to a primer-site mutation), not amplicon-specific noise.
-    pub amplicon_max_af: f64,
-    /// Amplicon intervals or an ARTIC-style primer scheme (BED).
-    pub amplicons: Option<PathBuf>,
 }
 
 impl Default for ArtifactConfig {
@@ -84,44 +58,14 @@ impl Default for ArtifactConfig {
         Self {
             strand_test: StrandTest::Both,
             sor_max: 3.0,
-            independence_filter: false,
-            independence_alpha: 0.001,
-            position_filter: false,
-            position_alpha: 0.001,
-            position_ratio: 0.5,
-            amplicon_filter: false,
-            amplicon_alpha: 0.01,
-            amplicon_ratio: 0.2,
-            amplicon_min_molecules: 20,
-            amplicon_max_af: 0.5,
-            amplicons: None,
         }
     }
 }
 
 impl ArtifactConfig {
     pub fn validate(&self) -> Result<()> {
-        for (name, alpha) in [
-            ("independence", self.independence_alpha),
-            ("position", self.position_alpha),
-            ("amplicon", self.amplicon_alpha),
-        ] {
-            if !(alpha > 0.0 && alpha <= 1.0) {
-                bail!("{name} alpha must be in (0, 1]");
-            }
-        }
         if !(self.sor_max.is_finite() && self.sor_max > 0.0) {
             bail!("sor-max must be positive");
-        }
-        let in_unit = |x: f64| x > 0.0 && x <= 1.0;
-        if !in_unit(self.position_ratio)
-            || !in_unit(self.amplicon_ratio)
-            || !in_unit(self.amplicon_max_af)
-        {
-            bail!("position and amplicon ratios must be in (0, 1]");
-        }
-        if self.amplicon_filter && self.amplicons.is_none() {
-            bail!("the amplicon filter needs --amplicons");
         }
         Ok(())
     }
@@ -136,22 +80,17 @@ impl ArtifactConfig {
             StrandTest::Both => significant && large,
         }
     }
-
-    pub fn any_filter(&self) -> bool {
-        self.independence_filter || self.position_filter || self.amplicon_filter
-    }
 }
 
 /// GATK's strand odds ratio: the symmetric odds ratio of the reference/alternate
 /// by forward/reverse table (each cell plus one), penalised when the reference
 /// is more balanced than the alternate. Independent of depth, unlike a p-value.
 pub fn strand_odds_ratio(ref_fw: usize, ref_rv: usize, alt_fw: usize, alt_rv: usize) -> f64 {
-    let (a, b, c, d) = (
-        ref_fw as f64 + 1.0,
-        ref_rv as f64 + 1.0,
-        alt_fw as f64 + 1.0,
-        alt_rv as f64 + 1.0,
-    );
+    odds_ratio_of(ref_fw as f64, ref_rv as f64, alt_fw as f64, alt_rv as f64)
+}
+
+fn odds_ratio_of(ref_fw: f64, ref_rv: f64, alt_fw: f64, alt_rv: f64) -> f64 {
+    let (a, b, c, d) = (ref_fw + 1.0, ref_rv + 1.0, alt_fw + 1.0, alt_rv + 1.0);
     let ratio = (a * d) / (b * c);
     let symmetric = ratio + 1.0 / ratio;
     let ref_ratio = a.min(b) / a.max(b);
@@ -165,221 +104,351 @@ pub struct ReadEvidence {
     /// Fragment (template) extent, zero-based half-open. The read's own
     /// extent when it is unpaired or its mate is unavailable.
     pub frag: (i64, i64),
-    /// Aligned bases from this base to the nearer end of the alignment,
-    /// excluding soft clips, capped at 75.
+    /// Bases from this base to the nearer end of the read as sequenced (clipped
+    /// bases included), capped at 75. Not the end of the aligned part: reads
+    /// from a divergent haplotype are clipped where they stop matching, which
+    /// would put that haplotype's own variants near an "end".
     pub end_distance: u16,
+    /// Read-geometry stratum (see [`ReadEvidence::from_record`]).
+    pub stratum: u64,
+}
+
+/// An alignment that starts or ends this close outside a primer interval still
+/// counts as starting or ending in it (as in `bam_io::primer_end_mask`).
+const PRIMER_SLACK: i64 = 5;
+
+/// The merged primer interval within [`PRIMER_SLACK`] of position `x`,
+/// counted from one, or zero for none.
+fn primer_index(primers: &[(u64, u64)], x: i64) -> u64 {
+    let i = primers.partition_point(|&(start, _)| start as i64 <= x + PRIMER_SLACK);
+    if i > 0 && x < primers[i - 1].1 as i64 + PRIMER_SLACK {
+        i as u64
+    } else {
+        0
+    }
+}
+
+fn frag_and_stratum(
+    rec: &Record,
+    start: i64,
+    ref_pos: i64,
+    primers: &[(u64, u64)],
+) -> ((i64, i64), u64) {
+    let frag = if rec.is_paired() && !rec.is_mate_unmapped() && rec.mtid() == rec.tid() {
+        let tlen = rec.insert_size();
+        if tlen > 0 {
+            (start, start + tlen)
+        } else if tlen < 0 {
+            (rec.mpos(), ref_pos)
+        } else {
+            (start, ref_pos)
+        }
+    } else {
+        (start, ref_pos)
+    };
+    let stratum = if primers.is_empty() {
+        0
+    } else {
+        // The amplicon is where the fragment's two sequenced ends lie. Primer clipping after
+        // alignment can leave TLEN as it was while the read's own alignment moves, and TLEN
+        // would then put the mates of one fragment in different amplicons, one per strand.
+        // Only fragments anchored in primers at both ends form an amplicon stratum; overhang or
+        // unanchored reads collapse to stratum 0 so they do not form private one-strand strata.
+        let span = crate::bam_io::fragment_span(rec).unwrap_or(frag);
+        let n = primers.len() as u64 + 1;
+        let pl = primer_index(primers, span.0);
+        let pr = primer_index(primers, span.1 - 1);
+        if pl > 0 && pr > 0 {
+            pl * n + pr
+        } else {
+            0
+        }
+    };
+    (frag, stratum)
+}
+
+/// Read-level fragment span and hard-clip geometry cached once per read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadGeometry {
+    frag: (i64, i64),
+    stratum: u64,
+    lead: i64,
+    trail_base: i64,
+}
+
+impl ReadGeometry {
+    /// Builds cached geometry from a precomputed reference `end_pos` and hard-clip lengths.
+    pub(crate) fn from_record_with_span(
+        rec: &Record,
+        end_pos: i64,
+        lead_hard_clip: u32,
+        trail_hard_clip: u32,
+        primers: &[(u64, u64)],
+    ) -> Self {
+        let (frag, stratum) = frag_and_stratum(rec, rec.pos(), end_pos, primers);
+        Self {
+            frag,
+            stratum,
+            lead: i64::from(lead_hard_clip),
+            trail_base: rec.seq_len() as i64 - 1 + i64::from(trail_hard_clip),
+        }
+    }
+
+    /// Evaluates [`ReadEvidence`] at query offset `qpos` in O(1) without scanning CIGAR.
+    #[inline]
+    pub(crate) fn at(&self, qpos: usize) -> ReadEvidence {
+        let q = qpos as i64;
+        let from_start = q + self.lead;
+        let from_end = self.trail_base - q;
+        ReadEvidence {
+            frag: self.frag,
+            end_distance: from_start.min(from_end).clamp(0, END_CAP as i64) as u16,
+            stratum: self.stratum,
+        }
+    }
 }
 
 impl ReadEvidence {
-    /// Evidence from the base at query position `qpos` of `rec`.
-    pub fn from_record(rec: &Record, qpos: usize) -> Self {
+    /// Evidence from the base at query position `qpos` of `rec`. `primers` are
+    /// the contig's merged primer intervals, empty without `--primers`.
+    ///
+    /// The stratum is the amplicon: the primer intervals the fragment starts
+    /// and ends in. Tiled amplicons overlap, and a haplotype that one of them
+    /// does not carry is seen only by the reads of the other, which may cover
+    /// the overlap from one side. Without primers every read is in one stratum.
+    /// Stratification is strictly by primer pair, not alignment clipping or end
+    /// position, because error-driven clipping would mask genuine strand artefacts.
+    pub fn from_record(rec: &Record, qpos: usize, primers: &[(u64, u64)]) -> Self {
         let start = rec.pos();
         let mut ref_pos = start;
-        let (mut lead, mut trail) = (0i64, 0i64);
-        let cigar = rec.raw_cigar();
-        for (i, &op) in cigar.iter().enumerate() {
-            let len = (op >> 4) as i64;
+        // Hard-clipped bases are not in the record but were part of the read.
+        let (mut lead, mut trail, mut aligned) = (0u32, 0u32, false);
+        for &op in rec.raw_cigar() {
+            let len = op >> 4;
             match op & 0xf {
-                0 | 2 | 3 | 7 | 8 => ref_pos += len,
-                4 if i == 0 => lead = len,
-                4 => trail = len,
+                0 | 2 | 3 | 7 | 8 => {
+                    ref_pos += i64::from(len);
+                    aligned = true;
+                }
+                5 if aligned => trail += len,
+                5 => lead += len,
                 _ => (),
             }
         }
-        let query_len = rec.seq_len() as i64;
-        let from_start = qpos as i64 - lead;
-        let from_end = query_len - trail - 1 - qpos as i64;
-        let end_distance = from_start.min(from_end).clamp(0, END_CAP as i64) as u16;
-        let frag = if rec.is_paired() && !rec.is_mate_unmapped() && rec.mtid() == rec.tid() {
-            let tlen = rec.insert_size();
-            if tlen > 0 {
-                (start, start + tlen)
-            } else if tlen < 0 {
-                (rec.mpos(), ref_pos)
-            } else {
-                (start, ref_pos)
-            }
-        } else {
-            (start, ref_pos)
-        };
-        Self { frag, end_distance }
+        ReadGeometry::from_record_with_span(rec, ref_pos, lead, trail, primers).at(qpos)
     }
 }
 
-type PrimerPair = (Option<i64>, Option<i64>);
+/// Forward and reverse counts of the other molecules and of the alternate
+/// ones, by read-geometry stratum.
+#[derive(Default)]
+pub(crate) struct StrandTable(Vec<(u64, [usize; 4])>);
 
-/// Amplicon intervals per contig, zero-based half-open and sorted by start.
-#[derive(Default, Debug)]
-pub struct Amplicons {
-    by_contig: HashMap<String, Vec<Amplicon>>,
-    /// Primer names ignored because no partner defines an amplicon.
-    pub unpaired_primers: usize,
-}
+/// At most this many alternate molecules in informative strata get the exact
+/// stratified test; more get the Cochran-Mantel-Haenszel approximation.
+const EXACT_MAX_ALT: usize = 200;
 
-#[derive(Clone, Debug)]
-pub struct Amplicon {
-    pub start: i64,
-    pub end: i64,
-    pub name: String,
-}
-
-/// Strip the primer role from a name: `nCoV-2019_12_LEFT` and `x_12_RIGHT_alt1`
-/// both give the amplicon key `nCoV-2019_12`.
-fn amplicon_key(name: &str) -> String {
-    let mut key = name;
-    if let Some(i) = key.rfind("_alt") {
-        if key[i + 4..].chars().all(|c| c.is_ascii_digit()) {
-            key = &key[..i];
-        }
-    }
-    for suffix in ["_LEFT", "_RIGHT", "_F", "_R"] {
-        if let Some(stripped) = key.strip_suffix(suffix) {
-            return stripped.to_owned();
-        }
-    }
-    key.to_owned()
-}
-
-impl Amplicons {
-    /// Read amplicon intervals (BED3/BED4: start and end of the whole
-    /// amplicon, primers included) or an ARTIC-style six-column primer
-    /// scheme, whose `+` and `-` primers sharing a name (less `_LEFT`/`_RIGHT`
-    /// or `_F`/`_R`, and `_alt`) are paired into amplicons spanning the
-    /// outermost primer coordinates.
-    pub fn read(path: &Path, reference: &HashMap<String, Vec<u8>>) -> Result<Self> {
-        let file = File::open(path).with_context(|| format!("opening BED {}", path.display()))?;
-        let mut plain: HashMap<String, Vec<Amplicon>> = HashMap::new();
-        // contig -> key -> (left start, right end)
-        let mut scheme: HashMap<String, HashMap<String, PrimerPair>> = HashMap::new();
-        for (line_no, line) in BufReader::new(file).lines().enumerate() {
-            let line = line?;
-            let line = line.trim();
-            if line.is_empty()
-                || line.starts_with('#')
-                || line.starts_with("track ")
-                || line.starts_with("browser ")
-            {
-                continue;
-            }
-            let at = || format!("{}:{}", path.display(), line_no + 1);
-            let fields: Vec<_> = line.split_whitespace().collect();
-            if fields.len() < 3 {
-                bail!("{}: BED requires at least three columns", at());
-            }
-            let len = reference
-                .get(fields[0])
-                .ok_or_else(|| anyhow!("{}: BED contig {} absent from FASTA", at(), fields[0]))?
-                .len() as i64;
-            let start: i64 = fields[1]
-                .parse()
-                .with_context(|| format!("{}: invalid BED start", at()))?;
-            let end: i64 = fields[2]
-                .parse()
-                .with_context(|| format!("{}: invalid BED end", at()))?;
-            if start < 0 || start >= end || end > len {
-                bail!("{}: BED interval outside contig or empty", at());
-            }
-            let strand = fields.get(5).copied();
-            if let (Some(name), Some(s @ ("+" | "-"))) = (fields.get(3), strand) {
-                let entry = scheme
-                    .entry(fields[0].to_owned())
-                    .or_default()
-                    .entry(amplicon_key(name))
-                    .or_default();
-                if s == "+" {
-                    entry.0 = Some(entry.0.map_or(start, |x| x.min(start)));
-                } else {
-                    entry.1 = Some(entry.1.map_or(end, |x| x.max(end)));
-                }
-            } else {
-                let name = fields.get(3).map_or_else(
-                    || format!("{}:{}-{}", fields[0], start + 1, end),
-                    |n| (*n).to_owned(),
-                );
-                plain
-                    .entry(fields[0].to_owned())
-                    .or_default()
-                    .push(Amplicon { start, end, name });
+impl StrandTable {
+    pub(crate) fn add(&mut self, stratum: u64, reverse: bool, alternate: bool) {
+        let cell = usize::from(alternate) * 2 + usize::from(reverse);
+        match self.0.iter_mut().find(|(s, _)| *s == stratum) {
+            Some((_, t)) => t[cell] += 1,
+            None => {
+                let mut t = [0usize; 4];
+                t[cell] = 1;
+                self.0.push((stratum, t));
             }
         }
-        let mut by_contig = plain;
-        let mut unpaired_primers = 0;
-        for (contig, keys) in scheme {
-            for (key, (left, right)) in keys {
-                match (left, right) {
-                    (Some(start), Some(end)) if start < end => {
-                        by_contig.entry(contig.clone()).or_default().push(Amplicon {
-                            start,
-                            end,
-                            name: key,
-                        });
-                    }
-                    // A primer without its partner (an alternate or stray
-                    // entry) cannot define an amplicon.
-                    _ => unpaired_primers += 1,
-                }
-            }
-        }
-        if by_contig.values().all(Vec::is_empty) {
-            bail!("{}: no amplicons found", path.display());
-        }
-        for list in by_contig.values_mut() {
-            list.sort_by(|a, b| (a.start, a.end, &a.name).cmp(&(b.start, b.end, &b.name)));
-        }
-        Ok(Self {
-            by_contig,
-            unpaired_primers,
-        })
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.by_contig.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.by_contig.values().map(Vec::len).sum()
-    }
-
-    pub fn from_intervals(contig: &str, intervals: &[(i64, i64)]) -> Self {
-        let mut list: Vec<_> = intervals
+    /// The stratified strand test: the two-sided p-value of the alternate
+    /// molecules' forward count given each stratum's margins (Fisher's exact
+    /// test with one stratum, its exact stratified form with up to
+    /// [`EXACT_MAX_ALT`] alternate molecules, Cochran-Mantel-Haenszel with
+    /// more), and the strand odds ratio of the alternate against the other
+    /// molecules standardised to the alternate's mix of strata. Strata without
+    /// both kinds of molecule say nothing and are left out, so an imbalance
+    /// the other molecules share within a stratum is not bias.
+    pub(crate) fn test(&self) -> StrandResult {
+        let has_amplicon_strata = self.0.len() > 1;
+        let informative: Vec<[usize; 4]> = self
+            .0
             .iter()
-            .enumerate()
-            .map(|(i, &(start, end))| Amplicon {
-                start,
-                end,
-                name: format!("amp{}", i + 1),
-            })
+            .filter(|(s, t)| (!has_amplicon_strata || *s != 0) && t[0] + t[1] > 0 && t[2] + t[3] > 0)
+            .map(|(_, t)| *t)
             .collect();
-        list.sort_by_key(|a| (a.start, a.end));
-        Self {
-            by_contig: HashMap::from([(contig.to_owned(), list)]),
-            unpaired_primers: 0,
-        }
-    }
-
-    /// The only amplicon that can contain a fragment, or `None` when none or
-    /// several can (a fragment inside an overlap cannot be told apart).
-    fn unique(&self, list: &[Amplicon], frag: (i64, i64)) -> Option<usize> {
-        let mut found = None;
-        let upper = list.partition_point(|a| a.start <= frag.0 + AMPLICON_TOLERANCE);
-        for (i, a) in list[..upper].iter().enumerate().rev() {
-            if frag.0 >= a.start - AMPLICON_TOLERANCE && frag.1 <= a.end + AMPLICON_TOLERANCE {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(i);
+        let alt: usize = informative.iter().map(|t| t[2] + t[3]).sum();
+        let all_alt: usize = self.0.iter().map(|(_, t)| t[2] + t[3]).sum();
+        if self.0.len() > 1 && 2 * alt < all_alt {
+            // Most alternate molecules have a geometry no other molecule shares
+            // (reads that start or end at no primer, say): no stratum explains
+            // them, so the pooled table decides.
+            let mut pooled = [0usize; 4];
+            for (_, t) in &self.0 {
+                (0..4).for_each(|i| pooled[i] += t[i]);
             }
+            return StrandTable(vec![(0, pooled)]).test();
         }
-        found
+        if informative.is_empty() {
+            let (fw, rv) = self
+                .0
+                .iter()
+                .fold((0, 0), |(f, r), (_, t)| (f + t[2], r + t[3]));
+            return StrandResult {
+                p: 1.0,
+                sor: strand_odds_ratio(0, 0, fw, rv),
+                balance: 1.0,
+                informative_alt: 0,
+                informative_alt_fw: 0,
+                expected_fw: if fw + rv > 0 {
+                    fw as f64 / (fw + rv) as f64
+                } else {
+                    0.5
+                },
+                site_balance: 1.0,
+            };
+        }
+        let other: usize = informative.iter().map(|t| t[0] + t[1]).sum();
+        let (alt_fw, alt_rv) = informative
+            .iter()
+            .fold((0, 0), |(f, r), t| (f + t[2], r + t[3]));
+        // The other molecules' forward share in each stratum, weighted by the
+        // alternate molecules there: the split the alternate should show.
+        let other_fw: f64 = informative
+            .iter()
+            .map(|t| (t[2] + t[3]) as f64 / alt as f64 * t[0] as f64 / (t[0] + t[1]) as f64)
+            .sum();
+        let sor = odds_ratio_of(
+            other as f64 * other_fw,
+            other as f64 * (1.0 - other_fw),
+            alt_fw as f64,
+            alt_rv as f64,
+        );
+        let p = if let [t] = informative.as_slice() {
+            stats::fisher_two_sided(t[0], t[1], t[2], t[3])
+        } else if alt <= EXACT_MAX_ALT {
+            stats::stratified_exact(&informative)
+        } else {
+            stats::mantel_haenszel(&informative)
+        };
+        // The scarcer strand's alternate molecules over the number expected there.
+        let ratio_balance = |share: f64| {
+            let b = (alt_fw as f64 / (alt as f64 * share))
+                .min(alt_rv as f64 / (alt as f64 * (1.0 - share)))
+                .clamp(0.0, 1.0);
+            if b.is_nan() {
+                1.0
+            } else {
+                b
+            }
+        };
+        let balance = ratio_balance(other_fw);
+        // All molecules' forward share in each stratum, weighted by the alternate
+        // molecules there: equal to the site's forward share without --primers.
+        let expected_fw: f64 = if informative.iter().all(|t| t[1] == 0 && t[3] == 0) {
+            1.0
+        } else {
+            informative
+                .iter()
+                .map(|t| {
+                    let n = t[0] + t[1] + t[2] + t[3];
+                    (t[2] + t[3]) as f64 / alt as f64 * (t[0] + t[2]) as f64 / n as f64
+                })
+                .sum::<f64>()
+                .clamp(0.0, 1.0)
+        };
+        let site_balance = ratio_balance(expected_fw);
+        StrandResult {
+            p,
+            sor,
+            balance,
+            informative_alt: alt,
+            informative_alt_fw: alt_fw,
+            expected_fw,
+            site_balance,
+        }
     }
 }
 
-/// Alternate and other molecules that only one amplicon can explain.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AmpCount {
-    pub name: String,
-    pub alt: usize,
-    pub other: usize,
+/// What overlapping mate pairs say about an allele. Paired reads whose mates
+/// both cover a base, one on each strand, see it twice: an error of one strand
+/// makes the mates disagree, so a one-strand artefact has disagreeing pairs and
+/// almost no agreeing ones, whatever the fragment lengths. Molecules seen on
+/// one strand are left to the strand test.
+#[derive(Default)]
+pub(crate) struct MatePairs {
+    /// Per stratum: other molecules seen on one strand, on both; alternate
+    /// molecules seen on one strand, on both.
+    strata: Vec<(u64, [usize; 4])>,
+    /// Pairs on opposite strands whose mates disagree, one showing the allele.
+    pub(crate) disagree: usize,
+}
+
+/// Fewest pairs that judge an allele either way.
+const MIN_MATE_PAIRS: usize = 3;
+
+impl MatePairs {
+    pub(crate) fn add(&mut self, stratum: u64, both_strands: bool, alternate: bool) {
+        let cell = usize::from(alternate) * 2 + usize::from(both_strands);
+        match self.strata.iter_mut().find(|(s, _)| *s == stratum) {
+            Some((_, t)) => t[cell] += 1,
+            None => {
+                let mut t = [0usize; 4];
+                t[cell] = 1;
+                self.strata.push((stratum, t));
+            }
+        }
+    }
+
+    /// Alternate molecules whose mates agree on opposite strands.
+    pub(crate) fn agree(&self) -> usize {
+        self.strata.iter().map(|(_, t)| t[3]).sum()
+    }
+
+    /// Most of the allele's overlapping pairs disagree: it is one mate's error.
+    pub(crate) fn artefact(&self) -> bool {
+        self.disagree >= MIN_MATE_PAIRS && self.disagree > self.agree()
+    }
+
+    /// Most of the allele's molecules behave as real ones: its agreeing pairs
+    /// outnumber the disagreeing ones, and it is seen on both strands at least
+    /// half as often as the other molecules of its strata are (artefact
+    /// molecules, never seen on both strands, dilute that share). A strand
+    /// imbalance of its molecules seen on one strand is then not an artefact.
+    pub(crate) fn confirms(&self) -> bool {
+        let agree = self.agree();
+        if agree < MIN_MATE_PAIRS || agree <= self.disagree {
+            return false;
+        }
+        let alt: usize = self.strata.iter().map(|(_, t)| t[2] + t[3]).sum();
+        let expected: f64 = self
+            .strata
+            .iter()
+            .filter(|(_, t)| t[0] + t[1] > 0)
+            .map(|(_, t)| (t[2] + t[3]) as f64 / alt as f64 * t[1] as f64 / (t[0] + t[1]) as f64)
+            .sum();
+        agree as f64 / alt as f64 >= 0.5 * expected
+    }
+}
+
+/// The stratified strand test of one allele.
+#[derive(Clone, Copy)]
+pub(crate) struct StrandResult {
+    pub(crate) p: f64,
+    pub(crate) sor: f64,
+    /// Alternate molecules on the scarcer strand over the number the other
+    /// molecules' split predicts there (at most 1): near zero when the allele
+    /// is on one strand only.
+    pub(crate) balance: f64,
+    /// Total and forward alternate molecules across the informative strata.
+    pub(crate) informative_alt: usize,
+    pub(crate) informative_alt_fw: usize,
+    /// All molecules' forward share across informative strata, weighted by
+    /// alternate molecules per stratum.
+    pub(crate) expected_fw: f64,
+    /// Alternate molecules on the scarcer strand over the number `expected_fw`
+    /// predicts there (at most 1).
+    pub(crate) site_balance: f64,
 }
 
 /// Everything computed about one alternate allele.
@@ -392,9 +461,6 @@ pub struct Assessment {
     pub mean_end_distance: f64,
     pub pool_end_distance: f64,
     pub position_p: f64,
-    pub amplicons: Vec<AmpCount>,
-    pub amplicon_p: Option<f64>,
-    pub amplicon_flag: bool,
 }
 
 struct Rng(u64);
@@ -472,55 +538,39 @@ fn fragment_diversity_p(
 }
 
 /// One-sided probability that alternate molecules lie as near the read ends as
-/// observed, drawn from the pool.
+/// observed, drawn from the pool. Each alternate molecule is matched by pool
+/// molecules of its own read-geometry stratum, or of the whole pool where that
+/// stratum has fewer than [`MIN_POOL`]; the pool mean is that of the matches.
 fn position_p(alt: &[&ReadEvidence], pool: &[&ReadEvidence], rng: &mut Rng) -> (f64, f64, f64) {
     let total: u64 = alt.iter().map(|e| e.end_distance as u64).sum();
     let mean = total as f64 / alt.len() as f64;
     if pool.len() < MIN_POOL {
         return (mean, mean, 1.0);
     }
-    let distances: Vec<u16> = pool.iter().map(|e| e.end_distance).collect();
-    let pool_mean = distances.iter().map(|&d| d as f64).sum::<f64>() / distances.len() as f64;
+    let all: Vec<u16> = pool.iter().map(|e| e.end_distance).collect();
+    let mut strata: BTreeMap<u64, Vec<u16>> = BTreeMap::new();
+    for e in pool {
+        strata.entry(e.stratum).or_default().push(e.end_distance);
+    }
+    let groups: Vec<&[u16]> = alt
+        .iter()
+        .map(|e| match strata.get(&e.stratum) {
+            Some(g) if g.len() >= MIN_POOL => g.as_slice(),
+            _ => all.as_slice(),
+        })
+        .collect();
+    let average = |g: &[u16]| g.iter().map(|&d| d as f64).sum::<f64>() / g.len() as f64;
+    let pool_mean = groups.iter().map(|g| average(g)).sum::<f64>() / groups.len() as f64;
     let mut hits = 0;
     for _ in 0..DRAWS {
-        let sum: u64 = (0..alt.len())
-            .map(|_| distances[rng.below(distances.len())] as u64)
-            .sum();
+        let sum: u64 = groups.iter().map(|g| g[rng.below(g.len())] as u64).sum();
         hits += (sum <= total) as usize;
     }
     (mean, pool_mean, (1 + hits) as f64 / (DRAWS + 1) as f64)
 }
 
-/// Compare the alternate fraction between amplicons that each have enough
-/// molecules that only they can explain.
-fn amplicon_balance(counts: &[AmpCount], cfg: &ArtifactConfig) -> (Option<f64>, bool) {
-    let usable: Vec<_> = counts
-        .iter()
-        .filter(|c| c.alt + c.other >= cfg.amplicon_min_molecules)
-        .collect();
-    if usable.len() < 2 {
-        return (None, false);
-    }
-    let fraction = |c: &&AmpCount| c.alt as f64 / (c.alt + c.other) as f64;
-    let high = usable
-        .iter()
-        .max_by(|a, b| fraction(a).total_cmp(&fraction(b)))
-        .unwrap();
-    let low = usable
-        .iter()
-        .min_by(|a, b| fraction(a).total_cmp(&fraction(b)))
-        .unwrap();
-    let p = crate::stats::fisher_two_sided(high.other, high.alt, low.other, low.alt);
-    let flag = p < cfg.amplicon_alpha
-        && fraction(low) <= cfg.amplicon_ratio * fraction(high)
-        && fraction(high) <= cfg.amplicon_max_af;
-    (Some(p), flag)
-}
-
 /// Assess one alternate allele against the other molecules at its site.
 pub fn assess(
-    cfg: &ArtifactConfig,
-    amplicons: &Amplicons,
     contig: &str,
     pos: u64,
     alt_allele: &[u8],
@@ -538,109 +588,56 @@ pub fn assess(
     let mut rng = Rng::new(site_seed(contig, pos, alt_allele));
     let (distinct_fragments, fragment_p) = fragment_diversity_p(alt, pool, &mut rng);
     let (mean_end_distance, pool_end_distance, position_p) = position_p(alt, pool, &mut rng);
-    let counts = match amplicons.by_contig.get(contig) {
-        Some(list) => {
-            let mut table: Vec<(usize, usize)> = vec![(0, 0); list.len()];
-            for (group, is_alt) in [(alt, true), (pool, false)] {
-                for e in group {
-                    if let Some(i) = amplicons.unique(list, e.frag) {
-                        if is_alt {
-                            table[i].0 += 1;
-                        } else {
-                            table[i].1 += 1;
-                        }
-                    }
-                }
-            }
-            table
-                .into_iter()
-                .enumerate()
-                .filter(|(_, (a, o))| a + o > 0)
-                .map(|(i, (alt, other))| AmpCount {
-                    name: list[i].name.clone(),
-                    alt,
-                    other,
-                })
-                .collect()
-        }
-        None => Vec::new(),
-    };
-    let (amplicon_p, amplicon_flag) = amplicon_balance(&counts, cfg);
     Assessment {
         distinct_fragments,
         fragment_p,
         mean_end_distance,
         pool_end_distance,
         position_p,
-        amplicons: counts,
-        amplicon_p,
-        amplicon_flag,
     }
 }
 
+/// `READ_END` needs the alternate bases to lie nearer the read ends than the
+/// other molecules' with at most this probability, and at less than this share
+/// of their mean distance.
+const READ_END_P: f64 = 0.001;
+const READ_END_SHARE: f64 = 0.5;
+
 impl Assessment {
-    /// Artefact filters this evidence triggers under `cfg`.
-    pub fn filters(&self, cfg: &ArtifactConfig) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        if cfg.independence_filter && self.fragment_p < cfg.independence_alpha {
-            out.push("LOW_INDEPENDENT_SUPPORT");
-        }
-        if cfg.position_filter
-            && self.position_p < cfg.position_alpha
-            && self.mean_end_distance <= cfg.position_ratio * self.pool_end_distance
-        {
-            out.push("READ_POSITION_BIAS");
-        }
-        if cfg.amplicon_filter && self.amplicon_flag {
-            out.push("AMPLICON_BIAS");
-        }
-        out
+    /// The alternate bases sit at read ends where the other molecules' bases
+    /// do not: what a primer or adapter remnant, or a read misaligned at its
+    /// end, looks like. A position where every read begins or ends (beside a
+    /// clipped primer) is not flagged, because the other molecules sit there too.
+    pub fn read_end_bias(&self) -> bool {
+        self.position_p <= READ_END_P
+            && self.mean_end_distance < READ_END_SHARE * self.pool_end_distance
+    }
+
+    /// A molecule this near its read end counts as near it, on the scale `read_end_bias` uses.
+    pub(crate) fn near_end(&self, end_distance: u16) -> bool {
+        (end_distance as f64) < READ_END_SHARE * self.pool_end_distance
     }
 
     /// INFO text for the evidence.
-    pub fn info(&self, with_amplicons: bool) -> String {
-        let mut s = format!(
+    pub fn info(&self) -> String {
+        format!(
             "NFRAG={};FRAGP={:.4e};ENDD={:.2};ENDB={:.2};ENDP={:.4e}",
             self.distinct_fragments,
             self.fragment_p,
             self.mean_end_distance,
             self.pool_end_distance,
             self.position_p
-        );
-        if with_amplicons {
-            let table = if self.amplicons.is_empty() {
-                ".".to_owned()
-            } else {
-                self.amplicons
-                    .iter()
-                    .map(|c| format!("{}|{}|{}", c.name, c.alt, c.other))
-                    .collect::<Vec<_>>()
-                    .join("/")
-            };
-            s.push_str(&format!(";AMPCOUNT={table}"));
-            if let Some(p) = self.amplicon_p {
-                s.push_str(&format!(";AMPP={p:.4e}"));
-            }
-        }
-        s
+        )
     }
 }
 
 pub const INFO_HEADER: &[(&str, &str, &str, &str)] = &[
-    ("SOR", "A", "Float", "GATK strand odds ratio of the alternate against the other molecules; large values mean a strong strand imbalance regardless of depth"),
+    ("SOR", "A", "Float", "GATK strand odds ratio of the alternate against the other molecules, standardised to the alternate molecules' amplicons with --primers; large values mean a strong strand imbalance regardless of depth"),
     ("NFRAG", "A", "Integer", "Distinct fragment coordinates among the alternate molecules"),
     ("FRAGP", "A", "Float", "Probability that as few distinct fragment coordinates arise when the same number of non-alternate molecules is drawn at random; small values mean duplicate-like support"),
-    ("ENDD", "A", "Float", "Mean aligned-base distance of the alternate base from the nearer alignment end, capped at 75"),
-    ("ENDB", "A", "Float", "Mean aligned-base distance from the nearer alignment end among the non-alternate molecules, capped at 75"),
-    ("ENDP", "A", "Float", "One-sided probability that random non-alternate molecules lie as near the alignment ends as the alternate molecules do"),
-    ("AMPCOUNT", "A", "String", "Amplicons that alone explain some molecules, as name|alternate|other separated by slashes; molecules inside an overlap are not assigned"),
-    ("AMPP", "A", "Float", "Fisher p-value comparing the alternate fraction of the highest and lowest amplicon among those with enough assignable molecules"),
-];
-
-pub const FILTER_HEADER: &[(&str, &str)] = &[
-    ("LOW_INDEPENDENT_SUPPORT", "Alternate molecules share fragment coordinates more than random molecules at this site would"),
-    ("READ_POSITION_BIAS", "Alternate bases lie significantly nearer the alignment ends than other molecules' bases"),
-    ("AMPLICON_BIAS", "The alternate fraction differs strongly between amplicons that cover the site"),
+    ("ENDD", "A", "Float", "Mean distance of the alternate base from the nearer end of its read as sequenced (clipped bases included), capped at 75"),
+    ("ENDB", "A", "Float", "The same mean distance among the non-alternate molecules (of the alternate molecules' amplicons, with --primers)"),
+    ("ENDP", "A", "Float", "One-sided probability that random non-alternate molecules (of the same amplicons, with --primers) lie as near the read ends as the alternate molecules do"),
 ];
 
 #[cfg(test)]
@@ -651,6 +648,7 @@ mod tests {
         ReadEvidence {
             frag: (start, end),
             end_distance,
+            stratum: 0,
         }
     }
 
@@ -737,89 +735,128 @@ mod tests {
     }
 
     #[test]
-    fn plain_intervals_and_primer_schemes_give_amplicons() {
-        let dir = std::env::temp_dir().join(format!("minorcall-amp-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let reference = HashMap::from([("c".to_owned(), vec![b'A'; 1000])]);
-        let scheme = dir.join("scheme.bed");
-        std::fs::write(
-            &scheme,
-            "c\t10\t30\tp_1_LEFT\tpool1\t+\nc\t290\t310\tp_1_RIGHT\tpool1\t-\nc\t200\t225\tp_2_LEFT\tpool2\t+\nc\t190\t210\tp_2_LEFT_alt1\tpool2\t+\nc\t480\t500\tp_2_RIGHT\tpool2\t-\n",
-        )
-        .unwrap();
-        let amplicons = Amplicons::read(&scheme, &reference).unwrap();
-        let list = &amplicons.by_contig["c"];
-        assert_eq!(
-            list.iter()
-                .map(|a| (a.start, a.end, a.name.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(10, 310, "p_1"), (190, 500, "p_2")]
-        );
-        let plain = dir.join("plain.bed");
-        std::fs::write(&plain, "c\t0\t300\ta\nc\t200\t500\n").unwrap();
-        assert_eq!(Amplicons::read(&plain, &reference).unwrap().len(), 2);
-        // A primer without a partner is ignored and counted.
-        let unpaired = dir.join("unpaired.bed");
-        std::fs::write(
-            &unpaired,
-            "c\t10\t30\tp_1_LEFT\tpool1\t+\nc\t290\t310\tp_1_RIGHT\tpool1\t-\nc\t400\t420\tq_9_RIGHT\tpool1\t-\n",
-        )
-        .unwrap();
-        let loaded = Amplicons::read(&unpaired, &reference).unwrap();
-        assert_eq!((loaded.len(), loaded.unpaired_primers), (1, 1));
-        let none = dir.join("none.bed");
-        std::fs::write(&none, "c\t10\t30\tp_1_LEFT\tpool1\t+\n").unwrap();
-        assert!(Amplicons::read(&none, &reference).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn read_geometry_matches_from_record_across_clips_pairs_and_primers() {
+        use rust_htslib::bam::record::{Cigar, CigarString};
+        let primers = [(5u64, 25u64), (110, 140)];
+        let make = |flag: u16, pos: i64, mpos: i64, tlen: i64, cigar: Vec<Cigar>| {
+            let qlen: usize = cigar
+                .iter()
+                .filter_map(|op| match *op {
+                    Cigar::Match(n) | Cigar::Ins(n) | Cigar::SoftClip(n) => Some(n as usize),
+                    _ => None,
+                })
+                .sum();
+            let mut r = Record::new();
+            r.set(b"p", Some(&CigarString(cigar)), &vec![b'A'; qlen], &vec![30; qlen]);
+            r.set_flags(flag);
+            r.set_tid(0);
+            r.set_pos(pos);
+            r.set_mtid(0);
+            r.set_mpos(mpos);
+            r.set_insert_size(tlen);
+            r
+        };
+        let cases = [
+            // Unpaired with hard+soft clips and internal deletion
+            make(0, 10, -1, 0, vec![Cigar::HardClip(7), Cigar::SoftClip(3), Cigar::Match(20), Cigar::Del(4), Cigar::Match(15), Cigar::HardClip(9)]),
+            // Forward mate with positive TLEN
+            make(0x41 | 0x2, 12, 90, 125, vec![Cigar::Match(30)]),
+            // Reverse mate with negative TLEN
+            make(0x81 | 0x10 | 0x2, 90, 12, -125, vec![Cigar::SoftClip(4), Cigar::Match(25), Cigar::HardClip(6)]),
+            // Mate on same pos / TLEN = 0
+            make(0x41, 105, 105, 0, vec![Cigar::Match(25)]),
+        ];
+        for r in &cases {
+            let mut ref_pos = r.pos();
+            let (mut lead, mut trail, mut aligned) = (0u32, 0u32, false);
+            for &op in r.raw_cigar() {
+                let len = op >> 4;
+                match op & 0xf {
+                    0 | 2 | 3 | 7 | 8 => {
+                        ref_pos += i64::from(len);
+                        aligned = true;
+                    }
+                    5 if aligned => trail += len,
+                    5 => lead += len,
+                    _ => {}
+                }
+            }
+            let geom = ReadGeometry::from_record_with_span(r, ref_pos, lead, trail, &primers);
+            for qpos in 0..r.seq_len() {
+                assert_eq!(geom.at(qpos), ReadEvidence::from_record(r, qpos, &primers));
+            }
+        }
     }
 
     #[test]
-    fn only_fragments_outside_the_overlap_are_assigned() {
-        let amplicons = Amplicons::from_intervals("c", &[(0, 300), (200, 500)]);
-        let list = &amplicons.by_contig["c"];
-        assert_eq!(amplicons.unique(list, (0, 300)), Some(0));
-        assert_eq!(amplicons.unique(list, (220, 280)), None); // in the overlap
-        assert_eq!(amplicons.unique(list, (150, 290)), Some(0));
-        assert_eq!(amplicons.unique(list, (210, 480)), Some(1));
-        assert_eq!(amplicons.unique(list, (100, 400)), None); // spans both
+    fn unanchored_amplicon_overhangs_collapse_and_do_not_hide_strand_bias() {
+        use rust_htslib::bam::record::{Cigar, CigarString};
+        let primers = [(30u64, 55u64), (350u64, 375u64)];
+        let make_read = |pos: i64, len: u32, rev: bool| {
+            let mut r = Record::new();
+            let cig = CigarString(vec![Cigar::Match(len)]);
+            r.set(b"r", Some(&cig), &vec![b'A'; len as usize], &vec![30u8; len as usize]);
+            r.set_pos(pos);
+            if rev {
+                r.set_flags(0x10);
+            }
+            r
+        };
+        // Anchored at both ends -> non-zero amplicon stratum; overhang past right primer -> stratum 0.
+        let anchored = make_read(32, 340, false);
+        let overhang = make_read(32, 360, false); // end=392 (> 375 + 5)
+        let ev_anch = ReadEvidence::from_record(&anchored, 100, &primers);
+        let ev_ov = ReadEvidence::from_record(&overhang, 100, &primers);
+        assert_ne!(ev_anch.stratum, 0);
+        assert_eq!(ev_ov.stratum, 0);
+
+        // One-stranded overhang alt reads + balanced interior reads: pooled strand test catches bias.
+        let mut st = StrandTable::default();
+        for _ in 0..50 {
+            st.add(ev_anch.stratum, false, false);
+            st.add(ev_anch.stratum, true, false);
+        }
+        for _ in 0..40 {
+            st.add(0, false, false);
+            st.add(0, false, true);
+        }
+        let res = st.test();
+        assert!(res.p < 1e-6 && res.sor > 3.0, "p={} sor={}", res.p, res.sor);
+
+        // Without --primers (single stratum 0): still tests normally.
+        let mut single = StrandTable::default();
+        for _ in 0..50 {
+            single.add(0, false, false);
+            single.add(0, true, false);
+        }
+        for _ in 0..20 {
+            single.add(0, false, true);
+        }
+        let res_single = single.test();
+        assert!(res_single.p < 1e-4 && res_single.sor > 3.0);
     }
 
     #[test]
-    fn amplicon_balance_flags_one_sided_support_only() {
-        let cfg = ArtifactConfig {
-            amplicon_filter: true,
-            amplicons: Some(PathBuf::from("x")),
-            ..Default::default()
+    fn many_primers_do_not_overflow_or_alias_stratum() {
+        use rust_htslib::bam::record::{Cigar, CigarString};
+        let primers: Vec<(u64, u64)> = (0..66_000u64)
+            .map(|i| (i * 100, i * 100 + 25))
+            .collect();
+        let seq = vec![b'A'; 125];
+        let qual = vec![30u8; 125];
+        let make = |pos: i64, len: u32| {
+            let mut r = Record::new();
+            let cig = CigarString(vec![Cigar::Match(len)]);
+            r.set(b"r", Some(&cig), &seq, &qual);
+            r.set_pos(pos);
+            r
         };
-        let table = |a1: usize, o1, a2, o2| {
-            vec![
-                AmpCount {
-                    name: "a".into(),
-                    alt: a1,
-                    other: o1,
-                },
-                AmpCount {
-                    name: "b".into(),
-                    alt: a2,
-                    other: o2,
-                },
-            ]
-        };
-        // Same fraction in both amplicons: a real variant.
-        assert!(!amplicon_balance(&table(10, 290, 9, 291), &cfg).1);
-        // All in one amplicon, none in the other.
-        assert!(amplicon_balance(&table(20, 280, 0, 300), &cfg).1);
-        // One amplicon only: no test, nothing penalised.
-        let single = vec![AmpCount {
-            name: "a".into(),
-            alt: 20,
-            other: 280,
-        }];
-        assert_eq!(amplicon_balance(&single, &cfg), (None, false));
-        // A variant most molecules of one amplicon carry is dropout in the
-        // other amplicon, not noise.
-        assert!(!amplicon_balance(&table(280, 20, 0, 300), &cfg).1);
-        // An amplicon with too few assignable molecules does not take part.
-        assert_eq!(amplicon_balance(&table(20, 280, 0, 5), &cfg), (None, false));
+        let r1 = make(0, 125); // primers 1 and 2
+        let r2 = make(65_900 * 100, 125); // primers 65901 and 65902
+        let ev1 = ReadEvidence::from_record(&r1, 0, &primers);
+        let ev2 = ReadEvidence::from_record(&r2, 65_900 * 100, &primers);
+        assert_eq!(ev1.stratum, 66_001 + 2);
+        assert_eq!(ev2.stratum, 65_901 * 66_001 + 65_902);
+        assert_ne!(ev1.stratum, ev2.stratum);
     }
 }

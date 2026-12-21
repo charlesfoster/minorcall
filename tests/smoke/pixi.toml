@@ -1,0 +1,13 @@
+[workspace]
+name = "minorcall-smoke"
+channels = ["conda-forge", "bioconda"]
+platforms = ["osx-arm64", "linux-64"]
+
+[dependencies]
+python = "==3.11.17"
+samtools = "==1.21"
+bcftools = "==1.21"
+bwa = "==0.7.19"
+art = "==2016.06.05"
+seqtk = "==1.5"
+lofreq = "==2.1.5"

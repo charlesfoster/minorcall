@@ -105,31 +105,22 @@ def validate(path, reference):
                 if ("INFO", key) not in declarations:
                     raise ValueError(f"undeclared INFO {key}")
             allele_fields = ["AF", "PERR", "PCORR", "PMETHOD", "SBP", "SAF", "SAR", "MMQ", "AS_FILTER", "SOR"]
-            allele_fields += ["MIQ", "MIAQ", "UNSCORED"] if indel_record else ["MBQ", "MAQ"]
+            allele_fields += ["IEQ", "REALN"] if indel_record else ["MBQ", "MAQ"]
             if ("INFO", "LPERR") in declarations:
                 allele_fields.append("LPERR")
             for key in allele_fields:
                 if len(info[key]) != len(alts):
                     raise ValueError(f"wrong {key} Number=A cardinality")
-            assessed = "FRAGP" in info
-            if assessed:
-                for key in ["NFRAG", "FRAGP", "ENDD", "ENDB", "ENDP"]:
-                    if len(info.get(key, [])) != len(alts):
-                        raise ValueError(f"wrong {key} Number=A cardinality")
-                if not (0 < float(info["FRAGP"][0]) <= 1 and 0 < float(info["ENDP"][0]) <= 1):
-                    raise ValueError("artefact p-value outside probability range")
-                if not 1 <= int(info["NFRAG"][0]) <= int(info["AD"][1]):
-                    raise ValueError("NFRAG outside 1..alternate count")
-            elif any(key in info for key in ["NFRAG", "ENDP", "AMPP", "AMPCOUNT"]):
-                raise ValueError("artefact evidence on an allele that failed the error test")
+            for key in ["FRAGP", "ENDP"]:
+                if key in info and not 0 < float(info[key][0]) <= 1:
+                    raise ValueError(f"{key} outside probability range")
             if float(info["SOR"][0]) < 0:
                 raise ValueError("negative SOR")
             if indel_record:
-                if len(info.get("RAWPOS", [])) != 1 or len(info.get("VARIANT_TYPE", [])) != 1:
+                if len(info.get("UNDECIDED", [])) != 1 or len(info.get("VARIANT_TYPE", [])) != 1:
                     raise ValueError("missing indel provenance")
-                raw_pos = int(info["RAWPOS"][0])
-                if raw_pos < pos or raw_pos > len(fasta[chrom]):
-                    raise ValueError("invalid raw indel anchor")
+                if not 0 <= int(info["REALN"][0]) <= int(info["AD"][1]):
+                    raise ValueError("more realigned than alternate molecules")
                 expected_type = "INS" if len(alts[0]) > len(ref) else "DEL"
                 if info["VARIANT_TYPE"] != [expected_type]:
                     raise ValueError("indel type conflicts with alleles")
@@ -140,6 +131,11 @@ def validate(path, reference):
             other_depth = int(info["OD"][0])
             if sum(ad) + other_depth != depth or depth <= 0 or other_depth < 0:
                 raise ValueError("AD and OD do not sum to DP")
+            if fmt == "GT:DP:AD:OD:AF":      # --genotype-min-af adds a haploid GT in front
+                genotype, sample = sample.split(":", 1)
+                fmt = "DP:AD:OD:AF"
+                if genotype not in ("0", "1"):
+                    raise ValueError("GT must be 0 or 1")
             if fmt != "DP:AD:OD:AF" or sample != f"{depth}:{','.join(info['AD'])}:{other_depth}:{','.join(info['AF'])}":
                 raise ValueError("sample FORMAT conflicts with INFO")
             union = set()
@@ -169,49 +165,87 @@ def validate(path, reference):
             for key in site_filters:
                 if ("FILTER", key) not in declarations:
                     raise ValueError(f"undeclared FILTER {key}")
-            if all(key in settings for key in ["minorcall_min_depth", "minorcall_min_alt_count", "minorcall_alpha", "minorcall_strand_alpha"]):
-                expected = set()
-                if depth < int(settings["minorcall_min_depth"]):
-                    expected.add("LOW_DEPTH")
-                if ad[1] < int(settings["minorcall_min_alt_count"]):
-                    expected.add("LOW_ALT")
-                if float(info["PCORR"][0]) > float(settings["minorcall_alpha"]):
-                    expected.add("STAT_UNRESOLVED" if info["PMETHOD"][0] == "CHERNOFF_UPPER" else "ERROR_TEST")
-                floor = float(settings.get("minorcall_min_af_indel" if indel_record else "minorcall_min_af", 0))
-                if floor > 0 and ad[1] / depth < floor:
-                    expected.add("LOW_AF")
-                significant = float(info["SBP"][0]) < float(settings["minorcall_strand_alpha"])
-                large = float(info["SOR"][0]) > float(settings.get("minorcall_sor_max", "inf"))
-                strand_test = settings.get("minorcall_strand_test", "fisher")
-                if {"fisher": significant, "sor": large, "both": significant and large}[strand_test]:
+            long_reads = (
+                settings.get("minorcall_reads") == "long"
+                or "Long reads also:" in declarations.get(("FILTER", "STRAND_BIAS"), "")
+            )
+            expected = set()
+            if depth < int(settings["minorcall_min_depth"]):
+                expected.add("LOW_DEPTH")
+            if ad[1] < int(settings["minorcall_min_alt_count"]):
+                expected.add("LOW_ALT")
+            if float(info["PCORR"][0]) > float(settings["minorcall_alpha"]):
+                expected.add("STAT_UNRESOLVED" if info["PMETHOD"][0] == "CHERNOFF_UPPER" else "ERROR_TEST")
+            floor = float(settings.get("minorcall_min_af_indel", settings["minorcall_min_af"])
+                          if indel_record else settings["minorcall_min_af"])
+            if floor > 0 and ad[1] / depth < floor:
+                expected.add("LOW_AF")
+            if (indel_record and long_reads and "LOW_AF" in site_filters
+                    and abs(len(alts[0]) - len(ref)) <= 2
+                    and "minorcall_controls" not in settings):
+                expected.add("LOW_AF")
+            significant = float(info["SBP"][0]) < float(settings["minorcall_strand_alpha"])
+            large = float(info["SOR"][0]) > float(settings.get("minorcall_sor_max", "inf"))
+            strand_test = settings.get("minorcall_strand_test", "both")
+            one_strand = {"fisher": significant, "sor": large, "both": significant and large}[strand_test]
+            # Overlapping mates: most pairs disagreeing marks a one-mate error; agreeing pairs can
+            # confirm the allele, which lifts the one-strand test's call (not decidable from INFO).
+            mpa, mpd = int(info.get("MPA", ["0"])[0]), int(info.get("MPD", ["0"])[0])
+            if mpd >= 3 and mpd > mpa:
+                expected.add("STRAND_BIAS")
+            elif one_strand:
+                expected.add("STRAND_BIAS")
+                if mpa >= 3 and mpa > mpd and "STRAND_BIAS" not in site_filters:
+                    expected.discard("STRAND_BIAS")
+                if ad[1] > depth - ad[1] and "STRAND_BIAS" not in site_filters:
+                    expected.discard("STRAND_BIAS")
+            # Site-wide strand evidence is only partially recoverable from INFO. For an
+            # unstratified indel without overlapping mates, SAF and SAR give every ALT
+            # observation. For any expected forward share, site_balance is at least
+            # min(SAF, SAR) / (SAF + SAR). Use that bound to reject impossible flags.
+            if long_reads and "STRAND_BIAS" in site_filters:
+                possible = True
+                if indel_record and settings.get("minorcall_primer_strata") == "false" and mpa == mpd == 0:
+                    fw, rv = (int(info[k][0]) for k in ("SAF", "SAR"))
+                    limits = re.search(r"when SOR exceeds ([0-9.]+) or one strand holds under ([0-9.]+)",
+                                       declarations.get(("FILTER", "STRAND_BIAS"), ""))
+                    if limits and fw + rv == ad[1] and fw and rv:
+                        skew_sor, min_share = map(float, limits.groups())
+                        # VCF prints SOR to three decimal places.
+                        possible = (float(info["SOR"][0]) + 0.0005 > skew_sor
+                                    or min(fw, rv) / (fw + rv) < min_share)
+                if possible:
                     expected.add("STRAND_BIAS")
-                allowed_extra = (
-                    {"INDEL_QUALITY_INCOMPLETE", "ALIGNMENT_AMBIGUITY", "NO_ALIGNMENT_QUALITY"}
-                    if indel_record else set()
-                )
-                artefact = {"LOW_INDEPENDENT_SUPPORT", "READ_POSITION_BIAS", "AMPLICON_BIAS"}
-                if assessed:
-                    if "minorcall_independence_alpha" in settings and \
-                            float(info["FRAGP"][0]) < float(settings["minorcall_independence_alpha"]):
-                        expected.add("LOW_INDEPENDENT_SUPPORT")
-                    if "minorcall_position_alpha" in settings and \
-                            float(info["ENDP"][0]) < float(settings["minorcall_position_alpha"]) and \
-                            float(info["ENDD"][0]) <= float(settings["minorcall_position_ratio"]) * float(info["ENDB"][0]):
-                        expected.add("READ_POSITION_BIAS")
-                    if "AMPLICON_BIAS" in site_filters:
-                        # Needs the amplicon table; check what the record itself shows.
-                        if "minorcall_amplicon_alpha" not in settings or \
-                                float(info.get("AMPP", ["1"])[0]) >= float(settings["minorcall_amplicon_alpha"]):
-                            raise ValueError("AMPLICON_BIAS without a significant AMPP")
-                        expected.add("AMPLICON_BIAS")
-                if expected != site_filters - allowed_extra:
-                    raise ValueError("FILTER conflicts with declared thresholds and evidence")
-                if not (site_filters & artefact) <= (expected & artefact):
-                    raise ValueError("artefact filter without its evidence")
+            if (not indel_record and "ENDP" in info and float(info["ENDP"][0]) <= 0.001
+                    and float(info["ENDD"][0]) < 0.5 * float(info["ENDB"][0])):
+                expected.add("READ_END")
+            if "SPANNING_DEL" in site_filters and ("FILTER", "SPANNING_DEL") in declarations:
+                expected.add("SPANNING_DEL")
+            if (indel_record and long_reads and "MESSY_LOCUS" in site_filters
+                    and ("FILTER", "MESSY_LOCUS") in declarations):
+                expected.add("MESSY_LOCUS")
+            # Linkage rescue (LINK / HLINK / LINKX) clears pre-rescue filters.
+            if any(tag in info for tag in ("LINK", "HLINK", "LINKX")):
+                for entry in info.get("LINKXF", []):
+                    for lifted in entry.split("&"):
+                        if lifted and ("FILTER", lifted) not in declarations:
+                            raise ValueError(f"undeclared LINKXF filter {lifted}")
+                spanning = "SPANNING_DEL" if "SPANNING_DEL" in expected else None
+                expected.clear()
+                if spanning is not None:
+                    expected.add(spanning)
+            # Control filtering runs last on otherwise PASSing alleles.
+            if info.get("CTRL") == ["present"]:
+                expected = {"IN_CONTROL"}
+            elif "IN_CONTROL" in site_filters:
+                raise ValueError("IN_CONTROL without CTRL=present")
+            if expected != site_filters:
+                raise ValueError("FILTER conflicts with declared thresholds and evidence")
             records += 1
     if header is None or ntests is None:
         raise ValueError("missing header or Bonferroni test count")
-    for key in ["minorcall_min_depth", "minorcall_min_alt_count", "minorcall_alpha", "minorcall_strand_alpha"]:
+    for key in ["minorcall_min_depth", "minorcall_min_alt_count", "minorcall_alpha",
+                "minorcall_strand_alpha", "minorcall_min_af"]:
         if key not in settings:
             raise ValueError(f"missing declared filter setting {key}")
     for key in ["AF", "PERR", "PCORR", "PMETHOD", "SBP", "SAF", "SAR", "MBQ", "MMQ", "MAQ", "AS_FILTER"] + (["LPERR"] if ("INFO", "LPERR") in declarations else []):
@@ -225,12 +259,8 @@ def validate(path, reference):
         if not re.search(rf"Number={cardinality},Type=", declarations.get(("FORMAT", key), "")):
             raise ValueError(f"wrong FORMAT declaration for {key}")
     if seen_indel:
-        for key in ["MIQ", "MIAQ"]:
-            if "Number=A,Type=Float" not in declarations.get(("INFO", key), ""):
-                raise ValueError(f"wrong INFO declaration for {key}")
-        if "Number=A,Type=Integer" not in declarations.get(("INFO", "UNSCORED"), ""):
-            raise ValueError("wrong INFO declaration for UNSCORED")
-        for key, number, kind in [("RAWPOS", "1", "Integer"), ("VARIANT_TYPE", "1", "String")]:
+        for key, number, kind in [("IEQ", "A", "Float"), ("REALN", "A", "Integer"),
+                                  ("UNDECIDED", "1", "Integer"), ("VARIANT_TYPE", "1", "String")]:
             if f"Number={number},Type={kind}" not in declarations.get(("INFO", key), ""):
                 raise ValueError(f"wrong INFO declaration for {key}")
     return records

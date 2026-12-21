@@ -1,9 +1,14 @@
 [package]
 name = "minorcall"
-version = "0.2.0-dev.1"
+version = "0.1.0"
 edition = "2021"
-description = "Auditable single-sample low-frequency SNV and indel caller"
+description = "Low-frequency SNV/indel calling, consensus, haplotype reconstruction, and annotation for deep sequencing"
 license = "MIT"
+repository = "https://github.com/charlesfoster/minorcall"
+readme = "README.md"
+keywords = ["variant-calling", "bioinformatics", "genomics", "sequencing", "low-frequency"]
+categories = ["science::bioinformatics", "command-line-utilities"]
+rust-version = "1.87"
 
 [dependencies]
 anyhow = "1.0"
@@ -12,3 +17,6 @@ rust-htslib = { version = "0.44", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1

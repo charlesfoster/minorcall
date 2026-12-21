@@ -1,7 +1,10 @@
-//! Conservative short-indel primitives. Evidence comes from the pileup
-//! anchor and LoFreq BI/BD plus ai/ad indel/alignment quality tags.
+//! Indel alleles: one insertion or deletion against the reference, its
+//! left-aligned form, the stretch of reference it can slide over, and the
+//! haplotype it makes.
 
-use rust_htslib::bam::record::{Aux, Record};
+use crate::reference::is_acgt;
+use crate::stats::phred_error;
+use rust_htslib::bam::record::Record;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Ord, PartialOrd)]
 pub struct Event {
@@ -12,196 +15,164 @@ pub struct Event {
     pub inserted: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
-pub struct Observation {
-    pub event: Option<Event>,
-    /// False when the event was scored from BI/BD and MAPQ alone; then
-    /// `alignment_quality` is zero and carries no information.
-    pub alignment_scored: bool,
-    pub indel_quality: u8,
-    pub alignment_quality: u8,
-    pub mapping_quality: u8,
-    pub error_probability: f64,
-    pub reverse: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Kind {
-    Insertion,
-    Deletion,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VcfAlleles {
     /// One-based VCF position.
     pub pos: usize,
-    /// Zero-based interbase start after left normalization.
-    pub normalized_start: usize,
     pub reference: Vec<u8>,
     pub alternate: Vec<u8>,
 }
 
-fn phred_error(q: u8) -> f64 {
-    10f64.powf(-(q as f64) / 10.0)
-}
-fn mapping_error(q: u8) -> f64 {
+pub(crate) fn mapping_error(q: u8) -> f64 {
     if q == 0 {
         0.5
     } else {
         phred_error(q)
     }
 }
-fn acgt(b: &u8) -> bool {
-    matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T')
-}
 
-/// Read one phred+33 value from per-anchor tags at `qpos`. Missing or malformed
-/// tags abstain. Validates the whole tag without copying it, because this runs
-/// for every read at every pileup column.
-fn indel_quality_at(r: &Record, tag: &[u8], qpos: usize) -> Option<u8> {
-    let Aux::String(s) = r.aux(tag).ok()? else {
-        return None;
-    };
-    let bytes = s.as_bytes();
-    if bytes.len() != r.seq_len() || !bytes.iter().all(|b| (33..=126).contains(b)) {
-        return None;
+impl Event {
+    pub(crate) fn is_insertion(&self) -> bool {
+        self.deleted.is_empty()
     }
-    bytes.get(qpos).map(|b| b - 33)
-}
 
-/// Error probability for an eligible read at an indel anchor, whether or not
-/// it carries an event. The BI/BD tag is required for the respective test.
-pub fn baseline_error(r: &Record, qpos: usize, kind: Kind) -> Option<(u8, f64)> {
-    if r.mapq() == 255 {
-        return None;
-    }
-    let tag: &[u8] = match kind {
-        Kind::Insertion => b"BI",
-        Kind::Deletion => b"BD",
-    };
-    let q = indel_quality_at(r, tag, qpos)?;
-    let p = 1.0 - (1.0 - phred_error(q)) * (1.0 - mapping_error(r.mapq()));
-    Some((q, p.clamp(0.0, 1.0)))
-}
-
-/// Derive the CIGAR event after pileup column `ref_pos` from the read and
-/// reference alone, without consulting any quality tag. `qpos` is the anchor
-/// base before the event. Returns `None` when the event cannot be spelled as an
-/// unambiguous ACGT allele.
-pub fn event_at(
-    r: &Record,
-    reference: &[u8],
-    ref_pos: usize,
-    qpos: usize,
-    indel: i32,
-) -> Option<Event> {
-    if indel == 0 || qpos >= r.seq_len() {
-        return None;
-    }
-    let start = ref_pos.checked_add(1)?;
-    if indel > 0 {
-        let n = indel as usize;
-        let sequence = r.seq().as_bytes();
-        let seq = sequence.get(qpos.checked_add(1)?..qpos.checked_add(1)?.checked_add(n)?)?;
-        if seq.is_empty() || !seq.iter().all(acgt) || start > reference.len() {
-            return None;
+    /// The inserted or deleted bases.
+    pub(crate) fn bases(&self) -> &[u8] {
+        if self.is_insertion() {
+            &self.inserted
+        } else {
+            &self.deleted
         }
-        Some(Event {
-            start,
-            deleted: vec![],
-            inserted: seq.iter().map(u8::to_ascii_uppercase).collect(),
-        })
-    } else {
-        let n = indel.unsigned_abs() as usize;
-        let end = start.checked_add(n)?;
-        let deleted = reference.get(start..end)?;
-        if deleted.is_empty() || !deleted.iter().all(acgt) {
-            return None;
+    }
+
+    /// Exclusive end of the reference bases a deletion removes (the start for an insertion).
+    pub(crate) fn end(&self) -> usize {
+        self.start + self.deleted.len()
+    }
+
+    /// Exclusive end of the reference stretch this left-aligned event can occupy:
+    /// every equivalent placement of it lies inside `[start, span_end)`.
+    pub(crate) fn span_end(&self, reference: &[u8]) -> usize {
+        let len = self.bases().len();
+        let mut k = 0;
+        if self.is_insertion() {
+            while self.start + k < reference.len()
+                && reference[self.start + k].eq_ignore_ascii_case(&self.inserted[k % len])
+            {
+                k += 1;
+            }
+            self.start + k
+        } else {
+            while self.start + len + k < reference.len()
+                && reference[self.start + k].eq_ignore_ascii_case(&reference[self.start + len + k])
+            {
+                k += 1;
+            }
+            self.start + len + k
         }
-        Some(Event {
-            start,
-            deleted: deleted.iter().map(u8::to_ascii_uppercase).collect(),
-            inserted: vec![],
-        })
+    }
+
+    /// Two events that can sit on one molecule: their reference stretches do not touch.
+    pub(crate) fn compatible(&self, other: &Event) -> bool {
+        self.end() < other.start || other.end() < self.start
     }
 }
 
-/// Construct one pileup-alignment observation. `ref_pos` is the zero-based
-/// pileup column, `qpos` its query anchor, and `indel` is pileup's signed
-/// indel length (positive insertion, negative deletion, zero reference).
-/// BI/BD and ai/ad are read at qpos, the base before the event. `ai/ad` encode
-/// alignment uncertainty. Mapping, indel, and alignment errors are merged as
-/// independent opportunities; base quality is not consulted. An event longer
-/// than `max_aligned_event` whose ai/ad is Q0 was never scored by the
-/// generator, so it abstains rather than counting as a certain error.
-pub fn observe_alignment(
-    r: &Record,
+/// Like [`cigar_events`], also passing the event's query offset in `record`.
+pub(crate) fn cigar_events_at(
+    record: &Record,
     reference: &[u8],
-    ref_pos: usize,
-    qpos: usize,
-    indel: i32,
-    max_aligned_event: usize,
-) -> Option<Observation> {
-    if indel == 0 || r.mapq() == 255 || qpos >= r.seq_len() {
-        return None;
-    }
-    let (iq_tag, aq_tag) = if indel > 0 {
-        (b"BI".as_slice(), b"ai".as_slice())
-    } else {
-        (b"BD".as_slice(), b"ad".as_slice())
-    };
-    let iq = indel_quality_at(r, iq_tag, qpos)?;
-    let aq = indel_quality_at(r, aq_tag, qpos)?;
-    if aq == 0 && indel.unsigned_abs() as usize > max_aligned_event {
-        return None;
-    }
-    let event = event_at(r, reference, ref_pos, qpos, indel)?;
-    let mapping_error = mapping_error(r.mapq());
-    let error_probability =
-        1.0 - (1.0 - phred_error(iq)) * (1.0 - mapping_error) * (1.0 - phred_error(aq));
-    Some(Observation {
-        event: Some(event),
-        alignment_scored: true,
-        indel_quality: iq,
-        alignment_quality: aq,
-        mapping_quality: r.mapq(),
-        error_probability: error_probability.clamp(0.0, 1.0),
-        reverse: r.is_reverse(),
-    })
+    max_len: usize,
+    too_long: &mut u64,
+    emit: impl FnMut(Event, usize),
+) {
+    cigar_events_in(record, reference, max_len, None, too_long, emit);
 }
 
-/// Like [`observe_alignment`] but without any ai/ad term: the error
-/// probability combines only BI/BD and mapping quality. This is optimistic, so
-/// callers must label the result as lacking alignment quality.
-pub fn observe_without_alignment_quality(
-    r: &Record,
+pub(crate) fn cigar_events_in(
+    record: &Record,
     reference: &[u8],
-    ref_pos: usize,
-    qpos: usize,
-    indel: i32,
-) -> Option<Observation> {
-    if indel == 0 || r.mapq() == 255 || qpos >= r.seq_len() {
-        return None;
+    max_len: usize,
+    too_long_window: Option<std::ops::Range<usize>>,
+    too_long: &mut u64,
+    mut emit: impl FnMut(Event, usize),
+) {
+    let cigar = record.raw_cigar();
+    let aligned = |op: u32| matches!(op & 0xf, 0 | 7 | 8);
+    let mut sequence: Option<Vec<u8>> = None;
+    let (mut ref_pos, mut query_pos) = (record.pos().max(0) as usize, 0usize);
+    for (i, &op) in cigar.iter().enumerate() {
+        let len = (op >> 4) as usize;
+        match op & 0xf {
+            0 | 7 | 8 => {
+                ref_pos += len;
+                query_pos += len;
+            }
+            1 | 2 => {
+                let insertion = op & 0xf == 1;
+                let flanked =
+                    i > 0 && i + 1 < cigar.len() && aligned(cigar[i - 1]) && aligned(cigar[i + 1]);
+                if flanked && len > max_len {
+                    if too_long_window.as_ref().is_none_or(|w| w.contains(&ref_pos)) {
+                        *too_long += 1;
+                    }
+                } else if flanked && insertion {
+                    let bases = sequence.get_or_insert_with(|| record.seq().as_bytes());
+                    if let Some(inserted) = bases.get(query_pos..query_pos + len) {
+                        if inserted.iter().all(|&b| is_acgt(b)) && ref_pos <= reference.len() {
+                            emit(
+                                Event {
+                                    start: ref_pos,
+                                    deleted: vec![],
+                                    inserted: inserted.to_ascii_uppercase(),
+                                },
+                                query_pos,
+                            );
+                        }
+                    }
+                } else if flanked {
+                    if let Some(deleted) = reference.get(ref_pos..ref_pos + len) {
+                        if deleted.iter().all(|&b| is_acgt(b)) {
+                            emit(
+                                Event {
+                                    start: ref_pos,
+                                    deleted: deleted.to_ascii_uppercase(),
+                                    inserted: vec![],
+                                },
+                                query_pos,
+                            );
+                        }
+                    }
+                }
+                if insertion {
+                    query_pos += len;
+                } else {
+                    ref_pos += len;
+                }
+            }
+            3 => ref_pos += len,
+            4 => query_pos += len,
+            _ => (),
+        }
     }
-    let iq_tag: &[u8] = if indel > 0 { b"BI" } else { b"BD" };
-    let iq = indel_quality_at(r, iq_tag, qpos)?;
-    let event = event_at(r, reference, ref_pos, qpos, indel)?;
-    let error_probability = 1.0 - (1.0 - phred_error(iq)) * (1.0 - mapping_error(r.mapq()));
-    Some(Observation {
-        event: Some(event),
-        alignment_scored: false,
-        indel_quality: iq,
-        alignment_quality: 0,
-        mapping_quality: r.mapq(),
-        error_probability: error_probability.clamp(0.0, 1.0),
-        reverse: r.is_reverse(),
-    })
 }
 
-/// Canonicalize an insertion/deletion and create VCF padded alleles. Left
-/// rotation is performed against the reference; position zero is represented
-/// with the following base as padding, as required when no preceding base exists.
-pub fn normalize(event: &Event, reference: &[u8]) -> Option<VcfAlleles> {
+/// The indels a read's CIGAR shows, each as written by the aligner (not
+/// left-aligned), skipping any beside a clip or the read's end, with non-ACGT
+/// bases, or longer than `max_len`; those too long are counted in `too_long`.
+pub(crate) fn cigar_events(
+    record: &Record,
+    reference: &[u8],
+    max_len: usize,
+    too_long: &mut u64,
+    mut emit: impl FnMut(Event),
+) {
+    cigar_events_at(record, reference, max_len, too_long, |e, _| emit(e));
+}
+
+/// The same event at its leftmost equivalent position. `None` when it is not a
+/// pure insertion or deletion of the reference it names.
+pub fn left_aligned(event: &Event, reference: &[u8]) -> Option<Event> {
     if event.deleted.is_empty() == event.inserted.is_empty() {
         return None;
     }
@@ -235,87 +206,124 @@ pub fn normalize(event: &Event, reference: &[u8]) -> Option<VcfAlleles> {
         }
         start -= 1;
     }
-    if start > 0 {
-        let pad = reference[start - 1].to_ascii_uppercase();
+    Some(Event {
+        start,
+        deleted,
+        inserted,
+    })
+}
+
+/// VCF alleles of a left-aligned event, padded with the preceding base, or with
+/// the following one when the event starts the contig.
+pub fn vcf_alleles(event: &Event, reference: &[u8]) -> Option<VcfAlleles> {
+    if event.start > 0 {
+        let pad = reference[event.start - 1].to_ascii_uppercase();
         let mut r = vec![pad];
-        r.extend(deleted);
+        r.extend(&event.deleted);
         let mut a = vec![pad];
-        a.extend(inserted);
+        a.extend(&event.inserted);
         Some(VcfAlleles {
-            pos: start,
-            normalized_start: start,
+            pos: event.start,
             reference: r,
             alternate: a,
         })
     } else {
-        let pad = reference
-            .get(start.checked_add(deleted.len())?)?
-            .to_ascii_uppercase();
-        let mut r = deleted;
+        let pad = reference.get(event.deleted.len())?.to_ascii_uppercase();
+        let mut r = event.deleted.clone();
         r.push(pad);
-        let mut a = inserted;
+        let mut a = event.inserted.clone();
         a.push(pad);
         Some(VcfAlleles {
             pos: 1,
-            normalized_start: 0,
             reference: r,
             alternate: a,
         })
     }
 }
 
+/// Left-align an event and spell it as VCF alleles.
+pub fn normalize(event: &Event, reference: &[u8]) -> Option<VcfAlleles> {
+    vcf_alleles(&left_aligned(event, reference)?, reference)
+}
+
+/// The sequence of reference `[lo, hi)` on a molecule carrying `events`
+/// (sorted by start, mutually compatible, each starting at or after `lo`), and
+/// the reference position of each of its bases (`u32::MAX` for inserted ones).
+pub(crate) fn haplotype(
+    reference: &[u8],
+    lo: usize,
+    hi: usize,
+    events: &[&Event],
+) -> (Vec<u8>, Vec<u32>) {
+    let mut bases = Vec::with_capacity(hi - lo + 8);
+    let mut positions = Vec::with_capacity(hi - lo + 8);
+    let copy = |bases: &mut Vec<u8>, positions: &mut Vec<u32>, from: usize, to: usize| {
+        bases.extend(reference[from..to].iter().map(u8::to_ascii_uppercase));
+        positions.extend(from as u32..to as u32);
+    };
+    let mut at = lo;
+    for event in events {
+        if event.start < at || event.start > hi {
+            continue;
+        }
+        copy(&mut bases, &mut positions, at, event.start);
+        bases.extend(&event.inserted);
+        positions.extend(std::iter::repeat_n(u32::MAX, event.inserted.len()));
+        at = event.end().min(hi);
+    }
+    copy(&mut bases, &mut positions, at, hi);
+    (bases, positions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn insertion(start: usize, bases: &[u8]) -> Event {
+        Event {
+            start,
+            deleted: vec![],
+            inserted: bases.to_vec(),
+        }
+    }
+
+    fn deletion(start: usize, bases: &[u8]) -> Event {
+        Event {
+            start,
+            deleted: bases.to_vec(),
+            inserted: vec![],
+        }
+    }
+
     #[test]
     fn left_normalizes_repeat_and_vcf_pads_at_contig_start() {
-        let e = Event {
-            start: 2,
-            deleted: vec![],
-            inserted: b"A".to_vec(),
-        };
-        let v = normalize(&e, b"AAAA").unwrap();
-        assert_eq!(v.pos, 1);
-        assert_eq!(v.reference, b"A");
-        assert_eq!(v.alternate, b"AA");
-        let e = Event {
-            start: 0,
-            deleted: vec![],
-            inserted: b"C".to_vec(),
-        };
-        let v = normalize(&e, b"ACGT").unwrap();
-        assert_eq!(v.pos, 1);
-        assert_eq!(v.reference, b"A");
-        assert_eq!(v.alternate, b"CA");
+        let v = normalize(&insertion(2, b"A"), b"AAAA").unwrap();
+        assert_eq!(
+            (v.pos, v.reference, v.alternate),
+            (1, b"A".to_vec(), b"AA".to_vec())
+        );
+        let v = normalize(&insertion(0, b"C"), b"ACGT").unwrap();
+        assert_eq!(
+            (v.pos, v.reference, v.alternate),
+            (1, b"A".to_vec(), b"CA".to_vec())
+        );
     }
+
     #[test]
     fn deletion_normalization_and_reference_validation() {
-        let e = Event {
-            start: 2,
-            deleted: b"A".to_vec(),
-            inserted: vec![],
-        };
+        let e = deletion(2, b"A");
         let v = normalize(&e, b"AAAA").unwrap();
-        assert_eq!(v.pos, 1);
-        assert_eq!(v.reference, b"AA");
-        assert_eq!(v.alternate, b"A");
+        assert_eq!(
+            (v.pos, v.reference, v.alternate),
+            (1, b"AA".to_vec(), b"A".to_vec())
+        );
         assert!(normalize(&e, b"CCCC").is_none());
-        let at_start = Event {
-            start: 0,
-            deleted: b"A".to_vec(),
-            inserted: vec![],
-        };
-        let v = normalize(&at_start, b"ACGT").unwrap();
+        let v = normalize(&deletion(0, b"A"), b"ACGT").unwrap();
         assert_eq!(
             (v.pos, v.reference, v.alternate),
             (1, b"AC".to_vec(), b"C".to_vec())
         );
-        let tandem = Event {
-            start: 4,
-            deleted: vec![],
-            inserted: b"AT".to_vec(),
-        };
-        let v = normalize(&tandem, b"ATATG").unwrap();
+        let v = normalize(&insertion(4, b"AT"), b"ATATG").unwrap();
         assert_eq!(
             (v.pos, v.reference, v.alternate),
             (1, b"A".to_vec(), b"ATA".to_vec())
@@ -323,21 +331,19 @@ mod tests {
     }
 
     #[test]
-    fn anchor_tags_required_and_error_terms_are_combined() {
-        let mut r = Record::new();
-        use rust_htslib::bam::record::{Cigar, CigarString};
-        let cigar = CigarString(vec![Cigar::Match(1), Cigar::Ins(1)]);
-        r.set(b"read", Some(&cigar), b"AC", &[40, 40]);
-        r.set_mapq(30);
-        r.push_aux(b"BI", Aux::String("I!")).unwrap();
-        r.push_aux(b"ai", Aux::String("I!")).unwrap();
-        let o = observe_alignment(&r, b"ACGT", 0, 0, 1, 16).unwrap();
-        assert_eq!(o.event.unwrap().inserted, b"C");
-        assert!((o.error_probability - (1.0 - 0.9999 * 0.999 * 0.9999)).abs() < 1e-9);
-        r.set_mapq(0);
-        let o = observe_alignment(&r, b"ACGT", 0, 0, 1, 16).unwrap();
-        assert!((o.error_probability - (1.0 - 0.9999 * 0.5 * 0.9999)).abs() < 1e-9);
-        r.remove_aux(b"ai").unwrap();
-        assert!(observe_alignment(&r, b"ACGT", 0, 0, 1, 16).is_none());
+    fn span_covers_every_equivalent_placement_and_haplotypes_apply_events() {
+        let reference = b"GCAAAATCTCTG";
+        let a = left_aligned(&deletion(4, b"A"), reference).unwrap();
+        assert_eq!((a.start, a.span_end(reference)), (2, 6));
+        let ct = left_aligned(&insertion(11, b"CT"), reference).unwrap();
+        assert_eq!((ct.start, ct.span_end(reference)), (6, 11));
+        let novel = insertion(1, b"T");
+        assert_eq!(novel.span_end(reference), 1);
+        let (bases, positions) = haplotype(reference, 0, 12, &[&a, &ct]);
+        assert_eq!(bases, b"GCAAATCTCTCTG");
+        assert_eq!(positions[..7], [0, 1, 3, 4, 5, u32::MAX, u32::MAX]);
+        assert_eq!(positions[7..], [6, 7, 8, 9, 10, 11]);
+        assert_eq!(haplotype(reference, 1, 8, &[&novel, &a]).0, b"TCAAATC");
+        assert!(a.compatible(&ct) && !a.compatible(&deletion(3, b"A")));
     }
 }

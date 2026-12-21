@@ -10,23 +10,34 @@
 //!   bases, quality-bin by cycle-bin by strand, and strand/mate by alternate.
 //!   Factors are fitted from counts by iterative proportional fitting of a
 //!   Poisson log-linear model (shrunk to one when data are sparse);
-//! * over-dispersion: site-to-site variation of the error rate is modelled as a
-//!   gamma multiplier with variance `phi`, estimated from the sites themselves,
-//!   and the allele test is widened by the matching negative-binomial tail.
+//! * site-to-site variation ([`SiteMixing`]): a site's error rate is the context
+//!   model's times a gamma multiplier of mean 1 and variance `phi`, and a site may
+//!   also carry an excess on a share of its molecules. Both are fitted by maximum
+//!   likelihood on every training site, with no censoring of large counts; excesses
+//!   on [`EXCESS_SPLIT`] or more of the molecules are set aside as possible variants,
+//!   and the allele test is widened by the tail of what remains.
 //!
-//! Nothing predicts itself: the genome is cut into contiguous blocks, each
-//! block belongs to one of five folds, and every site is scored with a model
-//! fitted on the other four folds (the calibrated base rates and the dispersion
-//! are cross-fitted the same way). Sites that look like variants are excluded
-//! from fitting exactly as for the calibrated model.
+//! Calibrated base rates and context coefficients are cross-fitted over five
+//! folds of contiguous reference blocks. Context factors are selected from
+//! their combined held-out gains. The site variation is one pooled fit to residuals
+//! against those cross-fitted means; it does not withhold the tested fold.
+//! This is not fully nested model selection or dispersion fitting. Sites that
+//! look like variants are excluded as for the calibrated model.
 
-use super::snv_model::{
+use crate::bam_io;
+use crate::chunk::Chunk;
+use crate::config::{CallerConfig, ReadKind};
+use crate::depth_cap::DepthCap;
+use crate::pileup::ColumnPileup;
+use crate::read_identity::KeyMap;
+use crate::reference::{base_index, is_acgt, Intervals};
+use crate::snv_caller::Observation;
+use crate::snv_model::{
     estimate, Counts, SnvCalibrationSummary, SnvErrorModel, MAX_Q, MIN_SITE_DEPTH,
     VARIANT_SITE_COUNT, VARIANT_SITE_FRACTION,
 };
-use super::{is_acgt, CallerConfig, Chunk, Intervals, Observation};
 use anyhow::{Context, Result};
-use rust_htslib::{bam, bam::Read};
+use rust_htslib::bam;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -61,8 +72,90 @@ const WINSOR_MIN: usize = 5;
 const WINSOR_FRACTION: f64 = 0.01;
 const MULTIPLIER_RANGE: (f64, f64) = (0.1, 50.0);
 
-pub(crate) fn fold_of(tid: u32, pos: u64) -> usize {
-    ((tid as u64 * 7919 + pos / BLOCK) % FOLDS as u64) as usize
+pub(crate) fn block_size(total_ref_bp: u64) -> u64 {
+    (total_ref_bp / FOLDS as u64).clamp(50, BLOCK)
+}
+
+pub(crate) fn fold_of(tid: u32, pos: u64, block_bp: u64) -> usize {
+    ((tid as u64 * 7919 + pos / block_bp.max(1)) % FOLDS as u64) as usize
+}
+
+/// A contig's name and the `[start, end)` reference ranges its chunks cover.
+type ContigRanges<'a> = (&'a str, Vec<(u64, u64)>);
+
+/// Maps targeted reference coordinates to contiguous 0-based target offsets so `--targets`
+/// populates all folds and runs dispersion estimation even on small panels within large genomes.
+#[derive(Clone, Debug)]
+struct TargetFolds {
+    /// Per contig (`tid`), sorted non-overlapping `(start, end, cum_offset)`.
+    by_tid: Vec<Vec<(u64, u64, u64)>>,
+    total_bp: u64,
+}
+
+impl TargetFolds {
+    fn from_chunks(chunks: &[Chunk<'_>], targets: Option<&Intervals>) -> Option<Self> {
+        let targets = targets?;
+        let contigs = chunks.iter().map(|c| c.tid as usize + 1).max().unwrap_or(0);
+        let mut ranges_by_tid: Vec<Option<ContigRanges<'_>>> = vec![None; contigs];
+        for c in chunks {
+            let slot = &mut ranges_by_tid[c.tid as usize];
+            match slot {
+                Some((_, v)) => v.push((c.start, c.end)),
+                None => *slot = Some((c.id, vec![(c.start, c.end)])),
+            }
+        }
+        let mut by_tid = vec![Vec::new(); contigs];
+        let mut cum = 0u64;
+        for (tid, entry) in ranges_by_tid.into_iter().enumerate() {
+            let Some((id, mut chunk_ranges)) = entry else {
+                continue;
+            };
+            chunk_ranges.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::new();
+            for (s, e) in chunk_ranges {
+                if let Some(last) = merged.last_mut() {
+                    if s <= last.1 {
+                        last.1 = last.1.max(e);
+                        continue;
+                    }
+                }
+                merged.push((s, e));
+            }
+            for &(ts, te) in targets.of_contig(id) {
+                for &(cs, ce) in &merged {
+                    let s = ts.max(cs);
+                    let e = te.min(ce);
+                    if s < e {
+                        by_tid[tid].push((s, e, cum));
+                        cum += e - s;
+                    }
+                }
+            }
+        }
+        Some(Self {
+            by_tid,
+            total_bp: cum,
+        })
+    }
+
+    fn target_pos(&self, tid: u32, pos: u64) -> Option<u64> {
+        let spans = self.by_tid.get(tid as usize)?;
+        let i = spans.partition_point(|&(s, _, _)| s <= pos);
+        if i > 0 {
+            let (s, e, cum) = spans[i - 1];
+            if pos < e {
+                return Some(cum + (pos - s));
+            }
+        }
+        None
+    }
+
+    fn fold_of(&self, tid: u32, pos: u64, block_bp: u64) -> usize {
+        match self.target_pos(tid, pos) {
+            Some(tp) => ((tp / block_bp.max(1)) % FOLDS as u64) as usize,
+            None => fold_of(tid, pos, block_bp),
+        }
+    }
 }
 
 fn quality_bin(q: u8) -> usize {
@@ -79,18 +172,22 @@ fn quality_bin(q: u8) -> usize {
     }
 }
 
-fn base_index(b: u8) -> usize {
-    match b {
-        b'A' => 0,
-        b'C' => 1,
-        b'G' => 2,
-        _ => 3,
-    }
-}
-
 fn at(seq: &[u8], pos: i64) -> usize {
     if pos < 0 || pos as usize >= seq.len() {
         0
+    } else {
+        base_index(seq[pos as usize])
+    }
+}
+
+fn at_with(seq: &[u8], consensus: &[(u32, u8)], pos: i64) -> usize {
+    if pos < 0 || pos as usize >= seq.len() {
+        0
+    } else if !consensus.is_empty() {
+        match consensus.binary_search_by_key(&(pos as u32), |&(p, _)| p) {
+            Ok(i) => consensus[i].1 as usize,
+            Err(_) => base_index(seq[pos as usize]),
+        }
     } else {
         base_index(seq[pos as usize])
     }
@@ -110,18 +207,31 @@ pub(crate) struct SiteContext {
 }
 
 impl SiteContext {
-    pub(crate) fn new(seq: &[u8], tid: u32, pos: u64) -> Self {
+    #[cfg(test)]
+    fn new(seq: &[u8], tid: u32, pos: u64, block_bp: u64) -> Self {
+        Self::with_consensus_and_fold(seq, &[], pos, fold_of(tid, pos, block_bp), at(seq, pos as i64))
+    }
+
+    /// Context using the sample's majority bases at flanking positions (`pos ± 1, ± 2`) so a
+    /// consensus substitution updates the k-mer context seen by neighbouring bases.
+    fn with_consensus_and_fold(
+        seq: &[u8],
+        consensus: &[(u32, u8)],
+        pos: u64,
+        fold: usize,
+        center: usize,
+    ) -> Self {
         let p = pos as i64;
         let (m2, m1, r, n1, n2) = (
-            at(seq, p - 2),
-            at(seq, p - 1),
-            at(seq, p),
-            at(seq, p + 1),
-            at(seq, p + 2),
+            at_with(seq, consensus, p - 2),
+            at_with(seq, consensus, p - 1),
+            center,
+            at_with(seq, consensus, p + 1),
+            at_with(seq, consensus, p + 2),
         );
         let pack = |a: usize, b: usize, c: usize, d: usize| (a * 64 + b * 16 + c * 4 + d) as u8;
         Self {
-            fold: fold_of(tid, pos) as u8,
+            fold: fold as u8,
             reference: r as u8,
             forward: pack(m2, m1, r, n1),
             reverse: pack(3 - n2, 3 - n1, 3 - r, 3 - m1),
@@ -193,42 +303,41 @@ fn scan_chunk(
     targets: Option<&Intervals>,
     primers: &Intervals,
     cfg: &CallerConfig,
+    depth_cap: &DepthCap,
     visit: &mut Visit<'_>,
 ) -> Result<()> {
-    reader
-        .fetch((chunk.tid, chunk.start as i64, chunk.end as i64))
-        .with_context(|| format!("fetching {}:{}-{}", chunk.id, chunk.start, chunk.end))?;
-    let mut pileups = reader.pileup();
-    pileups.set_max_depth(cfg.max_depth as u32);
+    let mut pileups = ColumnPileup::new(
+        reader,
+        chunk.tid,
+        chunk.start,
+        chunk.end,
+        true,
+        cfg.reads == ReadKind::Long,
+        cfg.min_mapq,
+        cfg.exclude_duplicates,
+        depth_cap,
+    )?;
     let mut observed: Vec<ReadBase> = Vec::new();
-    for pileup in pileups {
-        let pileup = pileup.with_context(|| format!("reading pileup for {}", chunk.id))?;
-        let pos = pileup.pos() as u64;
-        if pos < chunk.start || pos >= chunk.end || pos as usize >= chunk.seq.len() {
+    // Calling counts one observation per molecule (mates that agree keep the better base, mates
+    // that disagree are dropped); training counts the same, so the rates it learns are those of
+    // the population it tests.
+    let mut by_molecule: KeyMap<usize> = KeyMap::default();
+    let mut dead: Vec<bool> = Vec::new();
+    while let Some(pos) = pileups.next_column()? {
+        if pos as usize >= chunk.seq.len() {
             continue;
         }
         let ref_base = chunk.seq[pos as usize];
-        if !is_acgt(ref_base)
-            || targets.is_some_and(|t| !t.contains(chunk.id, pos))
-            || primers.contains(chunk.id, pos)
-        {
+        if !is_acgt(ref_base) || targets.is_some_and(|t| !t.contains(chunk.id, pos)) {
             continue;
         }
+        let contig_primers = primers.of_contig(chunk.id);
         observed.clear();
-        let mut per_base = [0usize; 4];
-        for aln in pileup.alignments() {
-            let Some(qpos) = aln.qpos() else { continue };
-            let rec = aln.record();
-            if rec.is_unmapped()
-                || rec.is_secondary()
-                || rec.is_supplementary()
-                || rec.is_quality_check_failed()
-                || (cfg.exclude_duplicates && rec.is_duplicate())
-                || rec.mapq() == 255
-                || rec.mapq() < cfg.min_mapq
-            {
-                continue;
-            }
+        by_molecule.clear();
+        dead.clear();
+        for aln in pileups.entries() {
+            let Some(qpos) = aln.qpos else { continue };
+            let rec = aln.record;
             let seq = rec.seq();
             let (true, Some(&bq)) = (qpos < seq.len(), rec.qual().get(qpos)) else {
                 continue;
@@ -237,16 +346,48 @@ fn scan_chunk(
             if !is_acgt(base) || bq == 255 || bq < cfg.min_baseq {
                 continue;
             }
+            if bam_io::in_primer_end_rec(
+                contig_primers,
+                rec,
+                (rec.pos().max(0) as u64, aln.end_pos),
+                pos,
+                cfg.reads == ReadKind::Long,
+            ) || aln.junction_masked
+                || aln.indel_masked
+            {
+                continue;
+            }
             let reverse = rec.is_reverse();
             let cycle = if reverse { seq.len() - 1 - qpos } else { qpos };
-            per_base[base_index(base)] += 1;
-            observed.push(ReadBase {
+            let read_base = ReadBase {
                 quality: bq,
                 base: base_index(base) as u8,
                 reverse,
                 second: rec.is_last_in_template(),
                 cycle: cycle.min(u16::MAX as usize) as u16,
-            });
+            };
+            match by_molecule.get(&aln.molecule) {
+                Some(&i) if observed[i].base != read_base.base => dead[i] = true,
+                Some(&i) => {
+                    if read_base.quality > observed[i].quality {
+                        observed[i] = read_base;
+                    }
+                }
+                None => {
+                    by_molecule.insert(aln.molecule, observed.len());
+                    observed.push(read_base);
+                    dead.push(false);
+                }
+            }
+        }
+        let mut index = 0;
+        observed.retain(|_| {
+            index += 1;
+            !dead[index - 1]
+        });
+        let mut per_base = [0usize; 4];
+        for o in &observed {
+            per_base[o.base as usize] += 1;
         }
         if observed.len() < MIN_SITE_DEPTH {
             continue;
@@ -321,23 +462,33 @@ fn subtract_plain(total: &Counts, part: &Counts) -> Counts {
     out
 }
 
+type ConsensusBases = Vec<Vec<(u32, u8)>>;
+type WorkerCounts = (Vec<FoldCounts>, Vec<(u32, u32, u8)>);
+
+#[allow(clippy::too_many_arguments)]
 fn count_chunks(
     bam_path: &Path,
     chunks: &[Chunk<'_>],
     targets: Option<&Intervals>,
+    target_folds: Option<&TargetFolds>,
     primers: &Intervals,
     cfg: &CallerConfig,
-) -> Result<Vec<FoldCounts>> {
+    depth_cap: &DepthCap,
+    block_bp: u64,
+) -> Result<(Vec<FoldCounts>, ConsensusBases)> {
     let next = AtomicUsize::new(0);
     let workers = cfg.threads.min(chunks.len()).max(1);
-    std::thread::scope(|scope| -> Result<Vec<FoldCounts>> {
+    let contigs = chunks.iter().map(|c| c.tid as usize + 1).max().unwrap_or(0);
+    std::thread::scope(|scope| -> Result<(Vec<FoldCounts>, ConsensusBases)> {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 let next = &next;
-                scope.spawn(move || -> Result<Vec<FoldCounts>> {
+                scope.spawn(move || -> Result<WorkerCounts> {
                     let mut reader = bam::IndexedReader::from_path(bam_path)
                         .context("opening BAM for the SNV context model")?;
+                    bam_io::set_extra_threads(&mut reader, workers);
                     let mut folds = vec![FoldCounts::new(); FOLDS];
+                    let mut majority = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(chunk) = chunks.get(i) else { break };
@@ -347,11 +498,36 @@ fn count_chunks(
                             targets,
                             primers,
                             cfg,
+                            depth_cap,
                             &mut |pos, r, observed, variant_like| {
-                                let site = SiteContext::new(chunk.seq, chunk.tid, pos);
+                                let fold_idx = target_folds.map_or_else(
+                                    || fold_of(chunk.tid, pos, block_bp),
+                                    |tf| tf.fold_of(chunk.tid, pos, block_bp),
+                                );
+                                let site = SiteContext::with_consensus_and_fold(
+                                    chunk.seq,
+                                    &[],
+                                    pos,
+                                    fold_idx,
+                                    at(chunk.seq, pos as i64),
+                                );
                                 let fold = &mut folds[site.fold as usize];
                                 if variant_like {
                                     fold.plain.excluded_sites += 1;
+                                    let mut per_base = [0usize; 4];
+                                    for o in observed {
+                                        per_base[o.base as usize] += 1;
+                                    }
+                                    if let Some((best, &n)) = per_base
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|&(b, _)| b != r)
+                                        .max_by_key(|&(_, &n)| n)
+                                    {
+                                        if n * 2 > observed.len() {
+                                            majority.push((chunk.tid, pos as u32, best as u8));
+                                        }
+                                    }
                                     return;
                                 }
                                 fold.plain.sites += 1;
@@ -384,18 +560,26 @@ fn count_chunks(
                             },
                         )?;
                     }
-                    Ok(folds)
+                    Ok((folds, majority))
                 })
             })
             .collect();
         let mut total = vec![FoldCounts::new(); FOLDS];
+        let mut consensus: ConsensusBases = vec![Vec::new(); contigs];
         for handle in handles {
-            let part = handle.join().expect("SNV context worker panicked")?;
+            let (part, majority) = handle.join().expect("SNV context worker panicked")?;
             for (t, p) in total.iter_mut().zip(&part) {
                 t.merge(p);
             }
+            for (tid, pos, base) in majority {
+                consensus[tid as usize].push((pos, base));
+            }
         }
-        Ok(total)
+        for list in &mut consensus {
+            list.sort_unstable_by_key(|&(pos, _)| pos);
+            list.dedup_by_key(|(pos, _)| *pos);
+        }
+        Ok((total, consensus))
     })
 }
 
@@ -530,9 +714,14 @@ struct FoldModel {
 /// Context-aware error model with cross-fitted folds and site dispersion.
 pub(crate) struct ContextModel {
     folds: Vec<FoldModel>,
-    /// Gamma variance of the site-level error multiplier.
-    dispersion: f64,
+    /// Distribution of the site-level multiplier of the error rate.
+    site_mixing: SiteMixing,
     contextual: bool,
+    block_bp: u64,
+    /// Per contig, sorted `(pos, base_index)` of non-reference majority bases (`>50%` of usable
+    /// molecules) so flanking k-mer contexts reflect the sample's consensus sequence.
+    consensus: ConsensusBases,
+    target_folds: Option<TargetFolds>,
 }
 
 const FACTOR_NAMES: [&str; FACTORS] = [
@@ -569,12 +758,98 @@ pub struct ContextSummary {
     /// quality/reference baseline.
     pub context_used: bool,
     pub factors: Vec<FactorSummary>,
-    /// Variance of the site-level multiplier of the error rate (0 = none).
-    pub dispersion: f64,
+    /// Distribution of the site-level multiplier of the error rate (empty = none).
+    pub site_mixing: SiteMixing,
     pub dispersion_sites: u64,
 }
 
+/// The distribution of a site's error count, learned from the training sites. A site's error rate is
+/// the context model's times a gamma multiplier of mean 1 and variance `phi`; on top of that, a site
+/// may carry an excess on a share `F` of its molecules (amplification errors and the like, whose share
+/// does not depend on the base-call error rate). Both keep their meaning when reads are thinned, so
+/// the fit does not depend on sequencing depth. A sample's own variants too rare to look variant-like
+/// are training sites too, and their counts cannot be told from an excess; so excesses on
+/// `EXCESS_SPLIT` or more of the molecules are set aside as possible variants, not counted as error.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SiteMixing {
+    /// Variance of the site's error-rate multiplier.
+    pub phi: f64,
+    /// `(share of molecules, weight)` of a site's excess, share 0 for none; the weights sum to 1.
+    pub excess: Vec<(f64, f64)>,
+    /// Share of training sites with an excess on `EXCESS_SPLIT` or more of their molecules.
+    pub set_aside: f64,
+}
+
+impl SiteMixing {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.excess.is_empty()
+    }
+
+    /// Mean, gamma variance and weight of each component's count: an excess adds `depth F` to the
+    /// mean, and only the `scaled` part of the expected count varies with the site's error rate.
+    fn components(&self, fixed: f64, scaled: f64, depth: f64) -> impl Iterator<Item = (f64, f64, f64)> + '_ {
+        self.excess.iter().map(move |&(f, w)| {
+            let mean = fixed + scaled + depth * f;
+            let phi = if mean > 0.0 { self.phi * (scaled / mean).powi(2) } else { 0.0 };
+            (mean, if phi < 1e-9 { 0.0 } else { phi }, w)
+        })
+    }
+
+    /// Variance of the site's expected count.
+    pub(crate) fn variance(&self, scaled: f64, depth: f64) -> f64 {
+        let (m1, m2) = self.excess.iter().fold((0.0, 0.0), |(a, b), &(f, w)| (a + w * f, b + w * f * f));
+        self.phi * scaled * scaled + depth * depth * (m2 - m1 * m1).max(0.0)
+    }
+
+    /// `ln P(K >= k)` for the count of a site of `depth` molecules whose context-model expected
+    /// count is `fixed + scaled`, `scaled` being the part that varies with the site's error rate.
+    pub(crate) fn ln_tail(&self, k: usize, fixed: f64, scaled: f64, depth: f64) -> f64 {
+        if k == 0 {
+            return 0.0;
+        }
+        let terms: Vec<f64> = self
+            .components(fixed, scaled, depth)
+            .map(|(mean, phi, w)| {
+                if mean <= 0.0 {
+                    f64::NEG_INFINITY
+                } else {
+                    w.ln() + ln_count_tail(k, mean, phi)
+                }
+            })
+            .collect();
+        let top = terms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if !top.is_finite() {
+            return top;
+        }
+        (top + terms.iter().map(|t| (t - top).exp()).sum::<f64>().ln()).min(0.0)
+    }
+
+    /// The distribution with excesses on `split` or more of the molecules set aside.
+    fn set_aside_from(mut self, split: f64) -> Self {
+        let aside: f64 = self.excess.iter().filter(|e| e.0 >= split).map(|e| e.1).sum();
+        if aside > 0.0 && aside < 1.0 {
+            self.excess.retain(|e| e.0 < split);
+            self.excess.iter_mut().for_each(|e| e.1 /= 1.0 - aside);
+            self.set_aside = aside;
+        }
+        self
+    }
+}
+
 impl ContextModel {
+    fn site(&self, seq: &[u8], tid: u32, pos: u64) -> SiteContext {
+        self.site_with_base(seq, tid, pos, at(seq, pos as i64))
+    }
+
+    fn site_with_base(&self, seq: &[u8], tid: u32, pos: u64, center: usize) -> SiteContext {
+        let consensus = self.consensus.get(tid as usize).map_or(&[][..], Vec::as_slice);
+        let fold = self.target_folds.as_ref().map_or_else(
+            || fold_of(tid, pos, self.block_bp),
+            |tf| tf.fold_of(tid, pos, self.block_bp),
+        );
+        SiteContext::with_consensus_and_fold(seq, consensus, pos, fold, center)
+    }
+
     fn base_rate(&self, site: &SiteContext, o: &ReadBase, alt: usize) -> f64 {
         let fold = &self.folds[site.fold as usize];
         let mut rate = fold
@@ -599,14 +874,20 @@ impl ContextModel {
 }
 
 /// The error model used by the caller.
-pub(crate) enum ErrorModel {
-    Simple(SnvErrorModel),
-    Context(ContextModel),
-}
+pub(crate) struct ErrorModel(ContextModel);
 
 impl ErrorModel {
+    /// Distribution of the site-level multiplier of the error rate.
+    pub(crate) fn site_mixing(&self) -> &SiteMixing {
+        &self.0.site_mixing
+    }
+
     pub(crate) fn site(&self, seq: &[u8], tid: u32, pos: u64) -> SiteContext {
-        SiteContext::new(seq, tid, pos)
+        self.0.site(seq, tid, pos)
+    }
+
+    pub(crate) fn site_with_base(&self, seq: &[u8], tid: u32, pos: u64, center: usize) -> SiteContext {
+        self.0.site_with_base(seq, tid, pos, center)
     }
 
     /// Fill `probs` with the error probability of each molecule showing `alt`
@@ -619,22 +900,39 @@ impl ErrorModel {
         alt: usize,
         probs: &mut Vec<f64>,
     ) -> f64 {
+        self.probabilities_with_dominant(site, None, observations, alt, probs)
+    }
+
+    /// Like [`Self::probabilities`], blending with a non-reference dominant base `(dom_site, weight)`
+    /// when a fixed/majority substitution replaces the reference base at the site itself.
+    pub(crate) fn probabilities_with_dominant(
+        &self,
+        site: &SiteContext,
+        dominant: Option<(&SiteContext, f64)>,
+        observations: &[Observation],
+        alt: usize,
+        probs: &mut Vec<f64>,
+    ) -> f64 {
         let mut scaled = 0.0;
         probs.clear();
         probs.extend(observations.iter().map(|o| {
-            let base = match self {
-                ErrorModel::Simple(m) => m.rate(o.bq, site.reference as usize, alt),
-                ErrorModel::Context(c) => c.base_rate(
-                    site,
-                    &ReadBase {
-                        quality: o.bq,
-                        base: 0,
-                        reverse: o.reverse,
-                        second: o.second,
-                        cycle: o.cycle,
-                    },
-                    alt,
-                ),
+            let rb = ReadBase {
+                quality: o.bq,
+                base: 0,
+                reverse: o.reverse,
+                second: o.second,
+                cycle: o.cycle,
+            };
+            let base = match dominant {
+                Some((dom_site, w)) => {
+                    let p_dom = self.0.base_rate(dom_site, &rb, alt);
+                    if w >= 1.0 {
+                        p_dom
+                    } else {
+                        w * p_dom + (1.0 - w) * self.0.base_rate(site, &rb, alt)
+                    }
+                }
+                None => self.0.base_rate(site, &rb, alt),
             };
             scaled += base * (1.0 - o.other_error());
             o.error_probability_with(base)
@@ -646,8 +944,8 @@ impl ErrorModel {
     /// tail floored at [`P_FLOOR`], `total` the expected count and `scaled` the
     /// part of it that varies from site to site.
     #[cfg(test)]
-    pub(crate) fn widen(&self, p: f64, count: usize, total: f64, scaled: f64) -> f64 {
-        self.widen_scored(p, p.ln(), count, total, scaled).0
+    pub(crate) fn widen(&self, p: f64, count: usize, total: f64, scaled: f64, depth: usize) -> f64 {
+        self.widen_scored(p, p.ln(), count, total, scaled, depth).0
     }
 
     /// [`ErrorModel::widen`] plus a floor-free log-scale companion for the
@@ -655,6 +953,7 @@ impl ErrorModel {
     /// second value uses the exact tail times the wide-to-Poisson ratio
     /// throughout, so it is continuous across the floor; it is never less
     /// significant than `ln` of the (floored, more conservative) first value.
+    /// `depth` is the site's molecule count.
     pub(crate) fn widen_scored(
         &self,
         p: f64,
@@ -662,18 +961,60 @@ impl ErrorModel {
         count: usize,
         total: f64,
         scaled: f64,
+        depth: usize,
     ) -> (f64, f64) {
-        match self {
-            ErrorModel::Context(c) => {
-                widen_scored_tail(p, ln_p, count, total, scaled, c.dispersion)
-            }
-            _ => (p, ln_p),
+        widen_with(&self.0.site_mixing, p, ln_p, count, total, scaled, depth)
+    }
+
+    /// [`ErrorModel::widen_scored`] under the sequencing-error null alone: the gamma spread of
+    /// the site's rate without the learned site-level excess, which a sample's own minor strain
+    /// can make up.
+    pub(crate) fn widen_scored_without_excess(
+        &self,
+        p: f64,
+        ln_p: f64,
+        count: usize,
+        total: f64,
+        scaled: f64,
+        depth: usize,
+    ) -> (f64, f64) {
+        let mixing = &self.0.site_mixing;
+        if mixing.is_empty() {
+            return (p, ln_p);
         }
+        let spread = SiteMixing {
+            phi: mixing.phi,
+            excess: vec![(0.0, 1.0)],
+            set_aside: 0.0,
+        };
+        widen_with(&spread, p, ln_p, count, total, scaled, depth)
     }
 }
 
+fn widen_with(
+    mixing: &SiteMixing,
+    p: f64,
+    ln_p: f64,
+    count: usize,
+    total: f64,
+    scaled: f64,
+    depth: usize,
+) -> (f64, f64) {
+    if mixing.is_empty() || count as f64 <= total || total <= 0.0 {
+        return (p, ln_p);
+    }
+    let depth = depth as f64;
+    let rel_var = mixing.variance(scaled, depth) / total.powi(2);
+    if rel_var < 1e-9 {
+        return (p, ln_p);
+    }
+    let ln_wide = mixing.ln_tail(count, total - scaled, scaled, depth);
+    let ln_narrow = ln_count_tail(count, total, 0.0);
+    combine_widened(ln_p, total, ln_wide, ln_narrow, rel_var)
+}
+
 /// [`ErrorModel::widen_scored`] for a given gamma variance `phi` of the
-/// site-varying part of the error rate; shared with the indel model.
+/// site-varying part of the error rate; used by the indel model.
 pub(crate) fn widen_scored_tail(
     p: f64,
     ln_p: f64,
@@ -685,21 +1026,39 @@ pub(crate) fn widen_scored_tail(
     if phi <= 0.0 {
         return (p, ln_p);
     }
-    let Some((ln_wide, ln_narrow)) = dispersion_tails(count, total, scaled, phi) else {
+    let Some((ln_wide, ln_narrow, phi_eff)) = dispersion_tails(count, total, scaled, phi) else {
         return (p, ln_p);
     };
-    let ln_scored = (ln_p + ln_wide - ln_narrow).min(0.0).max(ln_p);
-    if p > P_FLOOR {
-        // The Poisson-binomial tail times how much wider the site-varying tail
-        // is than the Poisson one.
-        (
-            (p.ln() + ln_wide - ln_narrow).min(0.0).exp().max(p),
-            ln_scored,
-        )
-    } else {
-        // The exact tail underflowed; the wide tail alone decides.
-        (ln_wide.exp().clamp(P_FLOOR, 1.0), ln_scored)
+    combine_widened(ln_p, total, ln_wide, ln_narrow, phi_eff)
+}
+
+/// The widened tail `(p, ln p)` from the exact log tail `ln_p` of the count, the log tails of the count with
+/// site variation (`ln_wide`) and of a Poisson count with the same mean (`ln_narrow`), and the
+/// relative variance `rel_var` of the site multiplier.
+fn combine_widened(
+    ln_p: f64,
+    total: f64,
+    ln_wide: f64,
+    ln_narrow: f64,
+    rel_var: f64,
+) -> (f64, f64) {
+    if !ln_p.is_finite() {
+        return if ln_p.is_sign_negative() {
+            (P_FLOOR, ln_p)
+        } else {
+            (1.0, 0.0)
+        };
     }
+    // Scale negative Poisson-binomial vs Poisson shot-noise differences by the shot-noise
+    // share of the variance, 1 / (1 + rel_var * total), so high-error-rate bases (where
+    // Var(PB) << Var(Poisson) makes ln_p << ln_narrow) do not erase the site variation, while
+    // keeping rel_var -> 0 exact and preserving positive Chernoff upper-bound margins.
+    let shot_share = 1.0 / (1.0 + rel_var * total);
+    let diff = ln_p - ln_narrow;
+    let ln_scored = (ln_wide + if diff >= 0.0 { diff } else { shot_share * diff })
+        .min(0.0)
+        .max(ln_p);
+    (ln_scored.exp().clamp(P_FLOOR, 1.0), ln_scored)
 }
 
 // ---------------------------------------------------------- special functions
@@ -730,41 +1089,73 @@ fn ln_gamma(x: f64) -> f64 {
 }
 
 /// `ln P(X >= k)` for a negative binomial with mean `mu` and variance
-/// `mu + phi mu^2` (`phi == 0` is Poisson), summing the pmf upward.
-fn ln_count_tail(k: usize, mu: f64, phi: f64) -> f64 {
-    let kf = k as f64;
-    let (ln_start, ratio): (f64, Box<dyn Fn(f64) -> f64>) = if phi > 0.0 {
-        let r = 1.0 / phi;
-        let q = mu / (r + mu);
-        (
-            ln_gamma(kf + r) - ln_gamma(r) - ln_gamma(kf + 1.0)
-                + r * (r / (r + mu)).ln()
-                + kf * q.ln(),
-            Box::new(move |x| (x + r) / (x + 1.0) * q),
-        )
-    } else {
-        (
-            kf * mu.ln() - mu - ln_gamma(kf + 1.0),
-            Box::new(move |x| mu / (x + 1.0)),
-        )
+/// `mu + phi mu^2` (`phi == 0` is Poisson). Above the mean the pmf is summed
+/// upward from `k`; at or below it, one minus the pmf summed downward from
+/// `k - 1`, since summing upward from far below the mode overflows (a count
+/// censored at 10 with a mean of 1,600 gave +inf and collapsed the dispersion
+/// fit to its lower bound).
+pub(crate) fn ln_count_tail(k: usize, mu: f64, phi: f64) -> f64 {
+    let r = 1.0 / phi;
+    let q = mu / (r + mu);
+    let ln_pmf = |x: f64| {
+        if phi > 0.0 {
+            ln_gamma(x + r) - ln_gamma(r) - ln_gamma(x + 1.0) + r * (r / (r + mu)).ln() + x * q.ln()
+        } else {
+            x * mu.ln() - mu - ln_gamma(x + 1.0)
+        }
     };
+    // pmf(x + 1) / pmf(x)
+    let ratio = |x: f64| {
+        if phi > 0.0 {
+            (x + r) / (x + 1.0) * q
+        } else {
+            mu / (x + 1.0)
+        }
+    };
+    let kf = k as f64;
+    if k == 0 {
+        return 0.0;
+    }
+    if kf <= mu {
+        let (mut term, mut sum, mut x) = (1.0f64, 1.0f64, kf - 1.0);
+        while x >= 1.0 {
+            term /= ratio(x - 1.0);
+            sum += term;
+            x -= 1.0;
+            if term < 1e-16 * sum {
+                break;
+            }
+        }
+        return (-(ln_pmf(kf - 1.0) + sum.ln()).exp()).ln_1p();
+    }
     let (mut term, mut sum, mut x) = (1.0f64, 1.0f64, kf);
+    let mut converged = false;
     for _ in 0..200_000 {
         term *= ratio(x);
         sum += term;
         x += 1.0;
         if term < 1e-16 * sum {
+            converged = true;
             break;
         }
     }
-    ln_start + sum.ln()
+    if !converged {
+        // The terms decay too slowly to sum (a large mean with large variation). Bound what is left
+        // by a geometric series at the larger of the present ratio and the limit `q`, so the tail is
+        // never understated.
+        let up = if phi > 0.0 { ratio(x).max(q) } else { ratio(x) };
+        if up < 1.0 {
+            sum += term * up / (1.0 - up);
+        }
+    }
+    ln_pmf(kf) + sum.ln()
 }
 
-/// `(ln wide, ln narrow)`: the log upper tails at `k` of the count with gamma
+/// `(ln wide, ln narrow, phi_eff)`: the log upper tails at `k` of the count with gamma
 /// site variation `phi` on its scaled part, and of a Poisson count with the same
-/// mean. `None` when the count is not above its expectation or there is no
-/// variation to speak of.
-fn dispersion_tails(k: usize, total: f64, scaled: f64, phi: f64) -> Option<(f64, f64)> {
+/// mean, together with the effective variance parameter `phi_eff`. `None` when the
+/// count is not above its expectation or there is no variation to speak of.
+fn dispersion_tails(k: usize, total: f64, scaled: f64, phi: f64) -> Option<(f64, f64, f64)> {
     if k as f64 <= total || total <= 0.0 {
         return None;
     }
@@ -775,20 +1166,502 @@ fn dispersion_tails(k: usize, total: f64, scaled: f64, phi: f64) -> Option<(f64,
     Some((
         ln_count_tail(k, total, phi_eff),
         ln_count_tail(k, total, 0.0),
+        phi_eff,
     ))
 }
 
-/// Counts at or above this are treated as "at least this many" when fitting the
-/// dispersion, so a few unrecognised true variants cannot dominate it.
-const DISPERSION_CENSOR: u32 = 10;
 /// Assumed share of site/alternate entries that are unrecognised real variants.
 const CONTAMINATION: f64 = 1e-3;
 
-/// Maximum-likelihood gamma variance for site/alternate counts `(k, mu)`
-/// under negative-binomial counts with mean `mu`, censored at
-/// [`DISPERSION_CENSOR`]. Zero when the counts are not over-dispersed.
-fn estimate_dispersion(stats: &[(u32, f64)]) -> f64 {
-    estimate_dispersion_weighted(stats.iter().map(|&(k, mu)| (k, mu, 1)))
+/// Smallest excess share on the grid (one molecule in 100,000); the grid runs in steps of `exp(0.1)`
+/// up to the largest share a training site can show, so every training count has a place.
+const EXCESS_MIN_FRACTION: f64 = 1e-5;
+/// Excesses on this share of molecules or more are set aside as possible variants (see
+/// [`SiteMixing`]).
+pub(crate) const EXCESS_SPLIT: f64 = 0.005;
+/// Range of `log10 phi` searched for the site mixing and its coarse grid step.
+const MIXING_LOG_PHI: (f64, f64, f64) = (-4.0, 1.6, 0.4);
+/// Most Newton steps of the excess weights at one `phi`; they stop earlier once a step is predicted
+/// to gain less than [`MIXING_TOLERANCE`] in log-likelihood.
+const MIXING_NEWTON_STEPS: usize = 200;
+const MIXING_TOLERANCE: f64 = 1e-9;
+
+/// The largest count of an alternate at a training site of `depth` molecules: higher counts make the
+/// site variant-like, and variant-like sites are not used for training.
+fn largest_training_count(depth: u32) -> u32 {
+    let fraction = (VARIANT_SITE_FRACTION * f64::from(depth)).ceil() as u32;
+    (VARIANT_SITE_COUNT as u32 - 1).max(fraction.saturating_sub(1))
+}
+
+/// `ln` of the negative binomial (gamma-Poisson) probability of `k` at `mean` and gamma variance
+/// `phi` (Poisson when `phi` is 0); `ln_kfact` is `ln k!`. [`estimate_site_mixing`] computes the
+/// same with the terms that do not depend on `k` taken out.
+#[cfg(test)]
+fn ln_nb_pmf(k: f64, ln_kfact: f64, mean: f64, phi: f64) -> f64 {
+    if mean <= 0.0 {
+        return if k == 0.0 { 0.0 } else { f64::NEG_INFINITY };
+    }
+    // Gamma variance below 1e-4 of the Poisson variance changes nothing that matters here.
+    if phi * mean < 1e-4 {
+        return k * mean.ln() - mean - ln_kfact;
+    }
+    let r = 1.0 / phi;
+    ln_gamma(k + r) - ln_gamma(r) - ln_kfact + r * (r / (r + mean)).ln() + k * (mean / (r + mean)).ln()
+}
+
+/// Maximum-likelihood [`SiteMixing`] for site/alternate `(count, expected count, depth)`: the
+/// gamma variance by a search over `log10 phi`, the excess weights by Newton steps at each. A share
+/// [`CONTAMINATION`] of the entries is taken to be real variants whose count is uniform over the
+/// counts a training site can have. Empty when the counts are not over-dispersed. The likelihoods
+/// are filled on up to `workers` threads.
+fn estimate_site_mixing(stats: &[(u32, f64, u32)], workers: usize) -> SiteMixing {
+    // (count, ln-expected bin, ln-depth bin) -> (entries, summed uniform variant likelihood)
+    let mut grouped: BTreeMap<(u32, i32, i32), (f64, f64)> = BTreeMap::new();
+    let mut widest = 0.0f64;
+    for &(k, mu, depth) in stats {
+        if mu >= 1e-3 && depth > 0 {
+            let largest = f64::from(largest_training_count(depth));
+            widest = widest.max(largest / f64::from(depth));
+            let key = (
+                k,
+                (mu.ln() * 10.0).round() as i32,
+                (f64::from(depth).ln() * 10.0).round() as i32,
+            );
+            let g = grouped.entry(key).or_insert((0.0, 0.0));
+            g.0 += 1.0;
+            g.1 += if f64::from(k) <= largest { 1.0 / (largest + 1.0) } else { 0.0 };
+        }
+    }
+    if !grouped.keys().any(|&(k, bin, _)| k >= 2 && f64::from(k) > (f64::from(bin) / 10.0).exp()) {
+        return SiteMixing::default();
+    }
+    let fs: Vec<f64> = std::iter::once(0.0)
+        .chain(
+            (0..)
+                .map(|l| EXCESS_MIN_FRACTION * (0.1 * f64::from(l)).exp())
+                .take_while(|&f| f <= widest.min(1.0)),
+        )
+        .collect();
+    let columns = fs.len();
+    // Training sites are the ones that do not look variant-like, so each count is conditioned on
+    // being at most the largest training count of its depth: one normaliser per (expected count,
+    // depth) cell and grid point.
+    let mut cells: BTreeMap<(i32, i32), usize> = BTreeMap::new();
+    for &(_, mu_bin, depth_bin) in grouped.keys() {
+        let next = cells.len();
+        cells.entry((mu_bin, depth_bin)).or_insert(next);
+    }
+    let cell_values: Vec<(f64, f64, usize)> = {
+        let mut v = vec![(0.0, 0.0, 0); cells.len()];
+        for (&(mu_bin, depth_bin), &i) in &cells {
+            let depth = (f64::from(depth_bin) / 10.0).exp();
+            let largest = largest_training_count(depth.round().max(1.0) as u32) as usize;
+            v[i] = ((f64::from(mu_bin) / 10.0).exp(), depth, largest);
+        }
+        v
+    };
+    // (count, ln count!, expected count, depth, cell, entries, contamination likelihood)
+    let rows: Vec<(f64, f64, f64, f64, usize, f64, f64)> = grouped
+        .iter()
+        .map(|(&(k, mu_bin, depth_bin), &(n, h))| {
+            let kf = f64::from(k);
+            let (mu, depth) = ((f64::from(mu_bin) / 10.0).exp(), (f64::from(depth_bin) / 10.0).exp());
+            (kf, ln_gamma(kf + 1.0), mu, depth, cells[&(mu_bin, depth_bin)], n, CONTAMINATION * h / n)
+        })
+        .collect();
+    let row_weights: Vec<(f64, f64)> = rows.iter().map(|r| (r.5, r.6)).collect();
+    let mut matrix = vec![0.0; rows.len() * columns];
+    // Per cell and grid point: `ln Gamma(r)` and `r` of the count's negative binomial (`r` = 0:
+    // Poisson), the constant and the slope in the count of its log pmf, and the normaliser.
+    let mut cell_terms = vec![[0.0f64; 5]; cell_values.len() * columns];
+    // The gamma variance of a grid point's count (0: Poisson), as in `ln_nb_pmf`.
+    let point_phi = |phi: f64, mu: f64, mean: f64| {
+        let p = phi * (mu / mean).powi(2);
+        if p * mean < 1e-4 { 0.0 } else { p }
+    };
+    // The maximum-likelihood excess weights `w` at gamma variance `phi`, from `w`; returns the
+    // log-likelihood.
+    let mut fit = |phi: f64, w: &mut Vec<f64>| -> f64 {
+        par_rows(&mut cell_terms, columns, workers, |first, block| {
+            for (i, row) in block.chunks_exact_mut(columns).enumerate() {
+                let (mu, depth, largest) = cell_values[first + i];
+                for (terms, &f) in row.iter_mut().zip(&fs) {
+                    let mean = mu + depth * f;
+                    let p = point_phi(phi, mu, mean);
+                    // A tail below e^-40 leaves exactly 1 in double precision.
+                    let norm = if ln_count_tail_bound((largest + 1) as f64, mean, p) < -40.0 {
+                        1.0
+                    } else {
+                        -ln_count_tail(largest + 1, mean, p).exp_m1()
+                    };
+                    *terms = if p == 0.0 {
+                        [0.0, 0.0, -mean, mean.ln(), norm]
+                    } else {
+                        let r = 1.0 / p;
+                        [ln_gamma(r), r, r * (r / (r + mean)).ln(), (mean / (r + mean)).ln(), norm]
+                    };
+                }
+            }
+        });
+        // The log pmf as `ln_nb_pmf`, with the terms that do not depend on the count computed once
+        // per cell.
+        par_rows(&mut matrix, columns, workers, |first, block| {
+            for (row, &(k, ln_kfact, _, _, cell, _, _)) in block.chunks_exact_mut(columns).zip(&rows[first..]) {
+                let terms = &cell_terms[cell * columns..(cell + 1) * columns];
+                for (value, &[ln_gamma_r, r, constant, slope, norm]) in row.iter_mut().zip(terms) {
+                    let ln_p = if r == 0.0 {
+                        k * slope + constant - ln_kfact
+                    } else {
+                        ln_gamma(k + r) - ln_gamma_r - ln_kfact + constant + k * slope
+                    };
+                    *value = if norm > 0.0 { ln_p.exp() / norm } else { 0.0 };
+                }
+            }
+        });
+        fit_excess_weights(&matrix, columns, &row_weights, w)
+    };
+    let (lo, hi, step) = MIXING_LOG_PHI;
+    let mut w = vec![1.0 / columns as f64; columns];
+    let mut best = (f64::NEG_INFINITY, lo, w.clone());
+    let mut lp = lo;
+    while lp <= hi + 1e-9 {
+        let ll = fit(10f64.powf(lp), &mut w);
+        if ll > best.0 {
+            best = (ll, lp, w.clone());
+        }
+        lp += step;
+    }
+    // Golden section between the neighbours of the best grid point, warm-started from its weights.
+    let (mut a, mut b) = ((best.1 - step).max(lo), (best.1 + step).min(hi));
+    let g = 0.618_033_988_75;
+    let start = best.2.clone();
+    let mut eval = |lp: f64, best: &mut (f64, f64, Vec<f64>)| -> f64 {
+        let mut w = start.clone();
+        let ll = fit(10f64.powf(lp), &mut w);
+        if ll > best.0 {
+            *best = (ll, lp, w);
+        }
+        ll
+    };
+    let (mut x, mut y) = (b - g * (b - a), a + g * (b - a));
+    let (mut fx, mut fy) = (eval(x, &mut best), eval(y, &mut best));
+    for _ in 0..10 {
+        if fx < fy {
+            (a, x, fx) = (x, y, fy);
+            y = a + g * (b - a);
+            fy = eval(y, &mut best);
+        } else {
+            (b, y, fy) = (y, x, fx);
+            x = b - g * (b - a);
+            fx = eval(x, &mut best);
+        }
+    }
+    let (phi, w) = (10f64.powf(best.1), best.2);
+    let kept: f64 = w.iter().filter(|&&v| v > 1e-12).sum();
+    SiteMixing {
+        phi,
+        excess: fs
+            .iter()
+            .zip(&w)
+            .filter(|&(_, &v)| v > 1e-12)
+            .map(|(&f, &v)| (f, v / kept))
+            .collect(),
+        set_aside: 0.0,
+    }
+}
+
+/// An upper bound (Chernoff) on [`ln_count_tail`]`(k, mean, phi)` when `k` is above the mean; 0
+/// otherwise.
+fn ln_count_tail_bound(k: f64, mean: f64, phi: f64) -> f64 {
+    if k <= mean {
+        return 0.0;
+    }
+    if phi == 0.0 {
+        return k - mean - k * (k / mean).ln();
+    }
+    let r = 1.0 / phi;
+    (r + k) * ((k - mean) / (r + mean)).ln_1p() - k * (k / mean).ln()
+}
+
+/// Runs `job(first row, rows)` on blocks of whole rows (`width` values each) of `data`, on up to
+/// `workers` threads; blocks are handed out in turn, so uneven rows do not leave threads idle.
+fn par_rows<T: Send>(data: &mut [T], width: usize, workers: usize, job: impl Fn(usize, &mut [T]) + Sync) {
+    const BLOCK: usize = 16;
+    if workers <= 1 || data.len() <= BLOCK * width {
+        job(0, data);
+        return;
+    }
+    let blocks = std::sync::Mutex::new(data.chunks_mut(BLOCK * width.max(1)).enumerate());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let next = blocks.lock().expect("site mixing worker panicked").next();
+                match next {
+                    Some((b, block)) => job(b * BLOCK, block),
+                    None => break,
+                }
+            });
+        }
+    });
+}
+
+/// Maximum-likelihood excess weights `w` (updated in place, from `w`) for the likelihoods `matrix`
+/// (`columns` per row) of rows with `(entries, contamination likelihood)`; returns the
+/// log-likelihood. Each Newton step maximises the quadratic model of the log-likelihood over the
+/// weights on the simplex, on the grid points with weight, and a grid point joins them whenever its
+/// weight would grow; so the weights reach the maximum whatever they start from.
+fn fit_excess_weights(matrix: &[f64], columns: usize, rows: &[(f64, f64)], w: &mut [f64]) -> f64 {
+    let q = 1.0 - CONTAMINATION;
+    let sum: f64 = w.iter().sum();
+    let mut x: Vec<f64> = w.iter().map(|&v| v / sum).collect();
+    let mut support: Vec<usize> = (0..columns).filter(|&c| x[c] > 0.0).collect();
+    // The log-likelihood at `x`, with each row's likelihood in `l`.
+    let loglik_at = |x: &[f64], support: &[usize], l: &mut [f64]| -> f64 {
+        let mut loglik = 0.0;
+        for ((row, &(n, variant)), li) in matrix.chunks_exact(columns).zip(rows).zip(l.iter_mut()) {
+            *li = q * support.iter().map(|&c| row[c] * x[c]).sum::<f64>() + variant;
+            if *li > 0.0 {
+                loglik += n * li.ln();
+            }
+        }
+        loglik
+    };
+    let mut l = vec![0.0; rows.len()];
+    let mut loglik = loglik_at(&x, &support, &mut l);
+    let (mut trial, mut trial_l) = (x.clone(), l.clone());
+    let mut g = vec![0.0; columns];
+    for _ in 0..MIXING_NEWTON_STEPS {
+        g.iter_mut().for_each(|v| *v = 0.0);
+        for ((row, &(n, _)), &li) in matrix.chunks_exact(columns).zip(rows).zip(&l) {
+            if li > 0.0 {
+                let f = q * n / li;
+                for (gc, &a) in g.iter_mut().zip(row) {
+                    *gc += f * a;
+                }
+            }
+        }
+        // Grid points without weight whose weight would grow (gradient above the support's).
+        let lambda: f64 = support.iter().map(|&c| x[c] * g[c]).sum();
+        let before = support.len();
+        support.extend((0..columns).filter(|&c| x[c] == 0.0 && g[c] > lambda * (1.0 + 1e-9)));
+        support.sort_unstable();
+        support.dedup();
+        let added = support.len() > before;
+        // Minus the Hessian on the support.
+        let m = support.len();
+        let mut h = vec![0.0; m * m];
+        let mut u = vec![0.0; m];
+        for ((row, &(n, _)), &li) in matrix.chunks_exact(columns).zip(rows).zip(&l) {
+            if li > 0.0 {
+                let f = n * (q / li).powi(2);
+                for (uj, &c) in u.iter_mut().zip(&support) {
+                    *uj = row[c];
+                }
+                for j in 0..m {
+                    let fj = f * u[j];
+                    if fj != 0.0 {
+                        for k in j..m {
+                            h[j * m + k] += fj * u[k];
+                        }
+                    }
+                }
+            }
+        }
+        for j in 0..m {
+            for k in 0..j {
+                h[j * m + k] = h[k * m + j];
+            }
+        }
+        let xs: Vec<f64> = support.iter().map(|&c| x[c]).collect();
+        let gs: Vec<f64> = support.iter().map(|&c| g[c]).collect();
+        let y = simplex_qp(&h, &gs, &xs);
+        let d: Vec<f64> = y.iter().zip(&xs).map(|(a, b)| a - b).collect();
+        let slope: f64 = gs.iter().zip(&d).map(|(a, b)| a * b).sum();
+        let curvature: f64 = (0..m)
+            .map(|j| d[j] * (0..m).map(|k| h[j * m + k] * d[k]).sum::<f64>())
+            .sum();
+        if slope - 0.5 * curvature < MIXING_TOLERANCE && !added {
+            break;
+        }
+        // Backtracking line search towards the model's maximum.
+        let mut t = 1.0;
+        let mut improved = false;
+        while t > 1e-12 {
+            trial.copy_from_slice(&x);
+            for (j, &c) in support.iter().enumerate() {
+                trial[c] = if t == 1.0 { y[j] } else { (xs[j] + t * d[j]).max(0.0) };
+            }
+            let ll = loglik_at(&trial, &support, &mut trial_l);
+            if ll >= loglik + 1e-4 * t * slope {
+                improved = ll > loglik;
+                if improved {
+                    std::mem::swap(&mut x, &mut trial);
+                    std::mem::swap(&mut l, &mut trial_l);
+                    loglik = ll;
+                }
+                break;
+            }
+            t *= 0.5;
+        }
+        support.retain(|&c| x[c] > 0.0);
+        if !improved {
+            break;
+        }
+    }
+    w.copy_from_slice(&x);
+    loglik
+}
+
+/// The `y >= 0` with `sum y = 1` that minimises `(y - x)' h (y - x) / 2 - g' (y - x)`, for `h`
+/// positive semi-definite (`m` x `m`, row-major) and `x` on the simplex: a primal active-set
+/// method from `y = x`.
+fn simplex_qp(h: &[f64], g: &[f64], x: &[f64]) -> Vec<f64> {
+    let m = x.len();
+    let mut y = x.to_vec();
+    let mut fixed: Vec<bool> = y.iter().map(|&v| v <= 0.0).collect();
+    // A ridge keeps nearly collinear grid points solvable.
+    let ridge = 1e-12 * (0..m).map(|j| h[j * m + j]).fold(0.0, f64::max) + 1e-300;
+    for _ in 0..(10 * m + 10) {
+        let grad: Vec<f64> = (0..m)
+            .map(|j| (0..m).map(|k| h[j * m + k] * (y[k] - x[k])).sum::<f64>() - g[j])
+            .collect();
+        let free: Vec<usize> = (0..m).filter(|&j| !fixed[j]).collect();
+        let f = free.len();
+        // The step p on the free weights: minimise p' h p / 2 + grad' p subject to sum p = 0.
+        let mut a = vec![0.0; f * f];
+        for (r, &j) in free.iter().enumerate() {
+            for (c, &k) in free.iter().enumerate() {
+                a[r * f + c] = h[j * m + k];
+            }
+            a[r * f + r] += ridge;
+        }
+        let gf: Vec<f64> = free.iter().map(|&j| grad[j]).collect();
+        let (hg, h1) = if cholesky(&mut a, f) {
+            (cholesky_solve(&a, f, &gf), cholesky_solve(&a, f, &vec![1.0; f]))
+        } else {
+            (gf.clone(), vec![1.0; f])
+        };
+        let nu = -hg.iter().sum::<f64>() / h1.iter().sum::<f64>();
+        let p: Vec<f64> = hg.iter().zip(&h1).map(|(a, b)| -(a + nu * b)).collect();
+        if p.iter().all(|v| v.abs() <= 1e-14) {
+            // Free the fixed weight whose multiplier is most negative, if any; else done.
+            let release = (0..m)
+                .filter(|&j| fixed[j])
+                .map(|j| (j, grad[j] + nu))
+                .filter(|&(_, mu)| mu < -1e-12 * nu.abs())
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            match release {
+                Some((j, _)) => fixed[j] = false,
+                None => break,
+            }
+            continue;
+        }
+        let mut step = 1.0;
+        let mut blocking = None;
+        for (r, &j) in free.iter().enumerate() {
+            if p[r] < 0.0 && -y[j] / p[r] < step {
+                step = -y[j] / p[r];
+                blocking = Some(j);
+            }
+        }
+        for (r, &j) in free.iter().enumerate() {
+            y[j] = (y[j] + step * p[r]).max(0.0);
+        }
+        if let Some(j) = blocking {
+            y[j] = 0.0;
+            fixed[j] = true;
+        }
+    }
+    let sum: f64 = y.iter().sum();
+    y.iter_mut().for_each(|v| *v /= sum);
+    y
+}
+
+/// In-place Cholesky factor (lower triangle) of the `n` x `n` row-major `a`; false if it is not
+/// positive definite.
+fn cholesky(a: &mut [f64], n: usize) -> bool {
+    for j in 0..n {
+        let mut d = a[j * n + j];
+        for k in 0..j {
+            d -= a[j * n + k] * a[j * n + k];
+        }
+        if d <= 0.0 {
+            return false;
+        }
+        let d = d.sqrt();
+        a[j * n + j] = d;
+        for i in j + 1..n {
+            let mut s = a[i * n + j];
+            for k in 0..j {
+                s -= a[i * n + k] * a[j * n + k];
+            }
+            a[i * n + j] = s / d;
+        }
+    }
+    true
+}
+
+/// Solves `L L' z = b` for `L` from [`cholesky`].
+fn cholesky_solve(a: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
+    let mut z = b.to_vec();
+    for i in 0..n {
+        for k in 0..i {
+            z[i] -= a[i * n + k] * z[k];
+        }
+        z[i] /= a[i * n + i];
+    }
+    for i in (0..n).rev() {
+        for k in i + 1..n {
+            z[i] -= a[k * n + i] * z[k];
+        }
+        z[i] /= a[i * n + i];
+    }
+    z
+}
+
+/// The argmax of `f` over `10^(lo + i step)`, `i < n`, refined by golden section between the
+/// neighbours of the best grid point; zero when the best is the first grid point.
+fn maximise_on_log_grid(f: &dyn Fn(f64) -> f64, lo: f64, step: f64, n: usize) -> f64 {
+    let grid: Vec<f64> = (0..n).map(|i| 10f64.powf(lo + i as f64 * step)).collect();
+    let values: Vec<f64> = grid.iter().map(|&x| f(x)).collect();
+    let best = (0..grid.len())
+        .max_by(|&a, &b| values[a].total_cmp(&values[b]))
+        .unwrap_or(0);
+    if best == 0 {
+        return 0.0;
+    }
+    let (mut a_lo, mut a_hi) = (grid[best - 1].ln(), grid[(best + 1).min(grid.len() - 1)].ln());
+    let g = 0.618_033_988_75;
+    for _ in 0..24 {
+        let a = a_hi - g * (a_hi - a_lo);
+        let b = a_lo + g * (a_hi - a_lo);
+        if f(a.exp()) < f(b.exp()) {
+            a_lo = a;
+        } else {
+            a_hi = b;
+        }
+    }
+    ((a_lo + a_hi) / 2.0).exp()
+}
+
+/// Groups `(count, expected count, multiplicity)` by (censored count, `ln mu` to 0.1), so a
+/// likelihood over them is cheap: `(count, mu of the bin, multiplicity)`.
+fn group_counts<F: Fn(f64) -> u32>(
+    stats: impl Iterator<Item = (u32, f64, u64)>,
+    censoring: &Censoring<F>,
+) -> Vec<(u32, f64, f64)> {
+    let mut grouped: BTreeMap<(u32, i32), u64> = BTreeMap::new();
+    for (k, mu, n) in stats {
+        if mu >= 1e-3 {
+            let bin = (mu.ln() * 10.0).round() as i32;
+            let cap = (censoring.cap)((bin as f64 / 10.0).exp());
+            *grouped.entry((k.min(cap), bin)).or_insert(0) += n;
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|((k, bin), n)| (k, (bin as f64 / 10.0).exp(), n as f64))
+        .collect()
 }
 
 /// Robustness policy of the dispersion fit: counts at or above `cap(mu)` are
@@ -799,36 +1672,18 @@ pub(crate) struct Censoring<F: Fn(f64) -> u32> {
     pub contamination: f64,
 }
 
-/// [`estimate_dispersion`] for `(count, expected count, multiplicity)` triples.
-fn estimate_dispersion_weighted(stats: impl Iterator<Item = (u32, f64, u64)>) -> f64 {
-    estimate_dispersion_censored(
-        stats,
-        &Censoring {
-            cap: |_| DISPERSION_CENSOR,
-            contamination: CONTAMINATION,
-        },
-    )
-}
-
-/// [`estimate_dispersion_weighted`] with an explicit [`Censoring`] policy.
+/// Maximum-likelihood gamma variance for `(count, expected count, multiplicity)` triples under
+/// negative-binomial counts with mean `mu`, with an explicit [`Censoring`] policy (the indel model's
+/// site variation). Zero when the counts are not over-dispersed.
 pub(crate) fn estimate_dispersion_censored<F: Fn(f64) -> u32>(
     stats: impl Iterator<Item = (u32, f64, u64)>,
     censoring: &Censoring<F>,
 ) -> f64 {
-    // Group by (censored count, ln mu to 0.1) so the likelihood is cheap.
-    let mut grouped: BTreeMap<(u32, i32), u64> = BTreeMap::new();
-    for (k, mu, n) in stats {
-        if mu >= 1e-3 {
-            let bin = (mu.ln() * 10.0).round() as i32;
-            let cap = (censoring.cap)((bin as f64 / 10.0).exp());
-            *grouped.entry((k.min(cap), bin)).or_insert(0) += n;
-        }
-    }
-    let groups: Vec<(u32, f64, f64)> = grouped
-        .into_iter()
-        .map(|((k, bin), n)| (k, (bin as f64 / 10.0).exp(), n as f64))
-        .collect();
-    if groups.is_empty() {
+    let groups = group_counts(stats, censoring);
+    if !groups
+        .iter()
+        .any(|&(k, mu, _)| k >= 2 && f64::from(k) > mu)
+    {
         return 0.0;
     }
     let loglik = |phi: f64| -> f64 {
@@ -853,38 +1708,13 @@ pub(crate) fn estimate_dispersion_censored<F: Fn(f64) -> u32>(
             })
             .sum()
     };
-    // Coarse grid on log phi, then golden-section refinement.
-    let grid: Vec<f64> = (0..=24)
-        .map(|i| 10f64.powf(-3.0 + i as f64 * 0.175))
-        .collect();
-    let lls: Vec<f64> = grid.iter().map(|&p| loglik(p)).collect();
-    let best = (0..grid.len())
-        .max_by(|&a, &b| lls[a].total_cmp(&lls[b]))
-        .unwrap_or(0);
-    if best == 0 {
-        return 0.0;
-    }
-    let (mut lo, mut hi) = (
-        grid[best - 1].ln(),
-        grid[(best + 1).min(grid.len() - 1)].ln(),
-    );
-    let g = 0.618_033_988_75;
-    for _ in 0..24 {
-        let a = hi - g * (hi - lo);
-        let b = lo + g * (hi - lo);
-        if loglik(a.exp()) < loglik(b.exp()) {
-            lo = a;
-        } else {
-            hi = b;
-        }
-    }
-    ((lo + hi) / 2.0).exp()
+    maximise_on_log_grid(&loglik, -3.0, 0.175, 25)
 }
 
 // ----------------------------------------------------------------- training
 
-/// (count, expected count) per site/alternate of one chunk, with the chunk index.
-type Chunked = (usize, Vec<(u32, f64)>);
+/// (count, expected count, depth) per site/alternate of one chunk, with the chunk index.
+type Chunked = (usize, Vec<(u32, f64, u32)>);
 
 /// Run `job(0..n)` on up to `workers` threads and return the results in order.
 fn parallel<T: Send>(n: usize, workers: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -927,8 +1757,23 @@ pub(crate) fn train(
     targets: Option<&Intervals>,
     primers: &Intervals,
     cfg: &CallerConfig,
+    depth_cap: &DepthCap,
 ) -> Result<(ErrorModel, SnvCalibrationSummary, ContextSummary)> {
-    let folds = count_chunks(bam_path, chunks, targets, primers, cfg)?;
+    let target_folds = TargetFolds::from_chunks(chunks, targets);
+    let total_bp: u64 = target_folds
+        .as_ref()
+        .map_or_else(|| chunks.iter().map(|c| c.end - c.start).sum(), |tf| tf.total_bp);
+    let block_bp = block_size(total_bp);
+    let (folds, consensus) = count_chunks(
+        bam_path,
+        chunks,
+        targets,
+        target_folds.as_ref(),
+        primers,
+        cfg,
+        depth_cap,
+        block_bp,
+    )?;
     let mut total = FoldCounts::new();
     for f in &folds {
         total.merge(f);
@@ -1005,30 +1850,33 @@ pub(crate) fn train(
         .collect();
     let mut model = ContextModel {
         folds: models,
-        dispersion: 0.0,
+        site_mixing: SiteMixing::default(),
         contextual: active[1..].iter().any(|&a| a),
+        block_bp,
+        consensus,
+        target_folds,
     };
 
     // Second pass: per-site counts against cross-fitted expectations give the
     // site-to-site variation of the error rate.
-    let stats = site_statistics(bam_path, chunks, targets, primers, cfg, &model)?;
+    let stats = site_statistics(bam_path, chunks, targets, primers, cfg, depth_cap, &model)?;
     let pairs = stats;
-    model.dispersion = estimate_dispersion(&pairs);
+    model.site_mixing = estimate_site_mixing(&pairs, cfg.threads).set_aside_from(EXCESS_SPLIT);
     let summary = ContextSummary {
         folds: FOLDS as u32,
-        block_bp: BLOCK,
+        block_bp: model.block_bp,
         training_sites: total.plain.sites,
         heldout_mismatches: mismatches,
         heldout_loglik_gain: joint_gain.iter().sum(),
         context_used: model.contextual,
         factors,
-        dispersion: model.dispersion,
+        site_mixing: model.site_mixing.clone(),
         dispersion_sites: pairs.len() as u64,
     };
-    Ok((ErrorModel::Context(model), calibration, summary))
+    Ok((ErrorModel(model), calibration, summary))
 }
 
-/// (count, expected count) for every alternate at every training site, using
+/// (count, expected count, depth) for every alternate at every training site, using
 /// the model of the fold each site belongs to.
 fn site_statistics(
     bam_path: &Path,
@@ -1036,11 +1884,16 @@ fn site_statistics(
     targets: Option<&Intervals>,
     primers: &Intervals,
     cfg: &CallerConfig,
+    depth_cap: &DepthCap,
     model: &ContextModel,
-) -> Result<Vec<(u32, f64)>> {
+) -> Result<Vec<(u32, f64, u32)>> {
     let next = AtomicUsize::new(0);
     let workers = cfg.threads.min(chunks.len()).max(1);
-    let thin = chunks.iter().map(|c| c.end - c.start).sum::<u64>() >= 8 * BLOCK;
+    let thin_bp: u64 = model
+        .target_folds
+        .as_ref()
+        .map_or_else(|| chunks.iter().map(|c| c.end - c.start).sum(), |tf| tf.total_bp);
+    let thin = thin_bp >= 8 * BLOCK;
     let mut out = std::thread::scope(|scope| -> Result<Vec<Chunked>> {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -1048,6 +1901,7 @@ fn site_statistics(
                 scope.spawn(move || -> Result<Vec<Chunked>> {
                     let mut reader = bam::IndexedReader::from_path(bam_path)
                         .context("opening BAM for the SNV context model")?;
+                    bam_io::set_extra_threads(&mut reader, workers);
                     let mut mine = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
@@ -1059,12 +1913,19 @@ fn site_statistics(
                             targets,
                             primers,
                             cfg,
+                            depth_cap,
                             &mut |pos, r, observed, variant_like| {
                                 // On larger genomes alternate blocks suffice.
-                                if variant_like || (thin && (pos / BLOCK) % 2 == 1) {
+                                let block_idx = model
+                                    .target_folds
+                                    .as_ref()
+                                    .and_then(|tf| tf.target_pos(chunk.tid, pos))
+                                    .unwrap_or(pos)
+                                    / model.block_bp;
+                                if variant_like || (thin && block_idx % 2 == 1) {
                                     return;
                                 }
-                                let site = SiteContext::new(chunk.seq, chunk.tid, pos);
+                                let site = model.site(chunk.seq, chunk.tid, pos);
                                 let mut k = [0u32; 4];
                                 let mut mu = [0f64; 4];
                                 for o in observed {
@@ -1075,7 +1936,7 @@ fn site_statistics(
                                 }
                                 for a in (0..4).filter(|&a| a != r) {
                                     if k[a] > 0 || mu[a] >= 1e-3 {
-                                        stats.push((k[a], mu[a]));
+                                        stats.push((k[a], mu[a], observed.len() as u32));
                                     }
                                 }
                             },
@@ -1121,7 +1982,7 @@ mod tests {
     fn reverse_reads_see_the_complemented_following_bases() {
         // Reference ...A C G T A... around the G at index 2.
         let seq = b"ACGTA";
-        let site = SiteContext::new(seq, 0, 2);
+        let site = SiteContext::new(seq, 0, 2, BLOCK);
         // Forward: p2 = A, p1 = C, r = G, n1 = T.
         assert_eq!(site.forward as usize, 16 + 2 * 4 + 3);
         // Reverse read shows revcomp: ...T A C G T... so before C(=comp G) come
@@ -1153,58 +2014,141 @@ mod tests {
 
     #[test]
     fn dispersion_widens_only_upper_tails_and_stays_finite_for_huge_counts() {
-        let model = ErrorModel::Context(ContextModel {
+        let model = ErrorModel(ContextModel {
             folds: Vec::new(),
-            dispersion: 0.5,
+            site_mixing: two_point(),
             contextual: false,
+            block_bp: BLOCK,
+            consensus: Vec::new(),
+            target_folds: None,
         });
         // A count at or below its expectation is untouched.
-        assert_eq!(model.widen(0.4, 2, 5.0, 5.0), 0.4);
+        assert_eq!(model.widen(0.4, 2, 5.0, 5.0, 1000), 0.4);
         let narrow = ln_count_tail(12, 3.0, 0.0).exp();
-        let wide = model.widen(narrow, 12, 3.0, 3.0);
+        let wide = model.widen(narrow, 12, 3.0, 3.0, 1000);
         assert!(wide > 5.0 * narrow && wide < 1.0, "{wide}");
         // The part that is not scaled by the site (mapping error) is not widened.
-        assert!(model.widen(narrow, 12, 3.0, 0.3) < wide);
+        assert!(model.widen(narrow, 12, 3.0, 0.3, 1000) < wide);
         // A 200-read allele stays a call: the tail is tiny, not one.
-        let huge = model.widen(P_FLOOR, 200, 0.5, 0.5);
+        let (huge, _) = model.widen_scored(P_FLOOR, ln_count_tail(200, 0.5, 0.0), 200, 0.5, 0.5, 1000);
         assert!(huge < 1e-20, "{huge}");
         let tail = ln_count_tail(14, 0.5, 0.0).exp();
-        let moderate = model.widen(tail, 14, 0.5, 0.5);
+        let moderate = model.widen(tail, 14, 0.5, 0.5, 1000);
         assert!(
             moderate > 1e3 * tail && moderate < 1e-3,
             "{moderate} vs {tail}"
         );
         // Without dispersion nothing changes.
-        let plain = ErrorModel::Context(ContextModel {
+        let plain = ErrorModel(ContextModel {
             folds: Vec::new(),
-            dispersion: 0.0,
+            site_mixing: SiteMixing::default(),
             contextual: false,
+            block_bp: BLOCK,
+            consensus: Vec::new(),
+            target_folds: None,
         });
-        assert_eq!(plain.widen(narrow, 12, 3.0, 3.0), narrow);
+        assert_eq!(plain.widen(narrow, 12, 3.0, 3.0, 1000), narrow);
     }
 
     #[test]
     fn scored_tail_matches_the_decision_tail_and_goes_below_the_floor() {
-        let model = ErrorModel::Context(ContextModel {
+        let model = ErrorModel(ContextModel {
             folds: Vec::new(),
-            dispersion: 0.5,
+            site_mixing: two_point(),
             contextual: false,
+            block_bp: BLOCK,
+            consensus: Vec::new(),
+            target_folds: None,
         });
         // Above the floor the log score is the log of the decision tail.
         let narrow = ln_count_tail(12, 3.0, 0.0).exp();
-        let (p, ln_p) = model.widen_scored(narrow, narrow.ln(), 12, 3.0, 3.0);
-        assert_eq!(p, model.widen(narrow, 12, 3.0, 3.0));
+        let (p, ln_p) = model.widen_scored(narrow, narrow.ln(), 12, 3.0, 3.0, 1000);
+        assert_eq!(p, model.widen(narrow, 12, 3.0, 3.0, 1000));
         assert!((ln_p - p.ln()).abs() < 1e-9, "{ln_p} vs {}", p.ln());
         // Below the floor the decision tail is clamped; the score is not, and
         // is never less significant than the clamped decision tail, and widening
         // only moves it up from the exact log tail.
         let ln_deep = -2000.0;
-        let (p, ln_p) = model.widen_scored(P_FLOOR, ln_deep, 200, 0.5, 0.5);
+        let (p, ln_p) = model.widen_scored(P_FLOOR, ln_deep, 200, 0.5, 0.5, 1000);
         assert!(p >= P_FLOOR);
         assert!(
             ln_p >= ln_deep && ln_p <= p.ln() && ln_p.is_finite(),
             "{ln_p}"
         );
+    }
+
+    /// The indel model's gamma fit, with counts above 3 + 8x the expectation censored.
+    fn estimate_dispersion(stats: &[(u32, f64)]) -> f64 {
+        estimate_dispersion_censored(
+            stats.iter().map(|&(k, mu)| (k, mu, 1)),
+            &Censoring {
+                cap: |mu| (3.0 + (8.0 * mu).ceil()) as u32,
+                contamination: CONTAMINATION,
+            },
+        )
+    }
+
+    /// A site multiplier of mean 1 and variance 0.64, no excess.
+    fn two_point() -> SiteMixing {
+        SiteMixing {
+            phi: 0.64,
+            excess: vec![(0.0, 1.0)],
+            set_aside: 0.0,
+        }
+    }
+
+    #[test]
+    fn site_mixing_tail_is_the_mixture_of_negative_binomial_tails() {
+        // Gamma variance 0.5 of the scaled part (2 of the 3 expected), and an excess on 1% of the
+        // molecules at 0.1% of sites, which adds depth * 0.01 to the expected count.
+        let m = SiteMixing {
+            phi: 0.5,
+            excess: vec![(0.0, 0.999), (0.01, 0.001)],
+            set_aside: 0.0,
+        };
+        let direct = 0.999 * ln_count_tail(15, 3.0, 0.5 * (2.0f64 / 3.0).powi(2)).exp()
+            + 0.001 * ln_count_tail(15, 13.0, 0.5 * (2.0f64 / 13.0).powi(2)).exp();
+        assert!((m.ln_tail(15, 1.0, 2.0, 1000.0) - direct.ln()).abs() < 1e-12);
+        assert_eq!(m.ln_tail(0, 1.0, 2.0, 1000.0), 0.0);
+        // Variance of the expected count: 4 * 0.5 from the rate, 1000^2 Var(F) from the excess.
+        assert!((m.variance(2.0, 1000.0) - (2.0 + 1e6 * (1e-7 - 1e-10))).abs() < 1e-9);
+        // Setting aside excesses on 0.5% or more leaves the gamma alone, and records the share.
+        let null = m.set_aside_from(0.005);
+        assert_eq!(null.excess, vec![(0.0, 1.0)]);
+        assert_eq!(null.set_aside, 0.001);
+    }
+
+    #[test]
+    fn site_mixing_is_recovered_from_gamma_poisson_counts() {
+        // Expected counts of a gamma-Poisson (mu = 2, phi = 0.8) at depth 10,000.
+        let (mu, phi, n) = (2.0f64, 0.8f64, 100_000.0);
+        let truth = SiteMixing {
+            phi,
+            excess: vec![(0.0, 1.0)],
+            set_aside: 0.0,
+        };
+        let mut stats = Vec::new();
+        for k in 0..80u32 {
+            let f = ln_nb_pmf(f64::from(k), ln_gamma(f64::from(k) + 1.0), mu, phi).exp();
+            stats.extend(std::iter::repeat_n((k, mu, 10_000), (f * n).round() as usize));
+        }
+        let fitted = estimate_site_mixing(&stats, 2).set_aside_from(EXCESS_SPLIT);
+        assert!((fitted.phi / phi - 1.0).abs() < 0.1, "{}", fitted.phi);
+        for k in [3, 8, 15] {
+            let (a, b) = (fitted.ln_tail(k, 0.0, mu, 10_000.0), truth.ln_tail(k, 0.0, mu, 10_000.0));
+            assert!((a - b).abs() < 0.05 * b.abs().max(1.0), "tail at {k}: {a} vs {b}");
+        }
+        // A few 1- and 2-read counts at 40x with almost no expected error (real variants too rare
+        // to look variant-like) are excesses on 2.5-5% of the molecules: set aside, so the error
+        // tail stays near Poisson.
+        let mut shallow: Vec<(u32, f64, u32)> = vec![(0, 0.002, 40); 100_000];
+        shallow.extend([(1, 0.002, 40); 200]);
+        shallow.extend([(2, 0.002, 40); 20]);
+        let null = estimate_site_mixing(&shallow, 1).set_aside_from(EXCESS_SPLIT);
+        let tail = null.ln_tail(2, 0.0, 0.002, 40.0);
+        assert!(tail < ln_count_tail(2, 0.002, 0.0) + 2.0, "{tail}");
+        // Counts that never exceed their expectation give no variation.
+        assert!(estimate_site_mixing(&[(0, 0.2, 100); 500], 1).is_empty());
     }
 
     #[test]
@@ -1234,6 +2178,13 @@ mod tests {
         // A few unrecognised variants (30 of 200,000 entries) do not create it.
         poisson.extend(std::iter::repeat_n((40, mu), 30));
         assert!(estimate_dispersion(&poisson) < 0.05);
+        // Zero-error or under-dispersed counts return 0 dispersion instead of blowing up phi.
+        assert_eq!(estimate_dispersion(&[(0, 0.2); 500]), 0.0);
+        assert_eq!(estimate_dispersion(&[(0, 2.0); 500]), 0.0);
+        let overdispersed: Vec<(u32, f64)> = (0..500)
+            .map(|i| if i % 20 == 0 { (5, 0.2) } else { (0, 0.2) })
+            .collect();
+        assert!(estimate_dispersion(&overdispersed) > 0.1);
     }
 
     #[test]
@@ -1270,5 +2221,104 @@ mod tests {
     fn parallel_results_keep_job_order() {
         let out = parallel(7, 3, |i| i * i);
         assert_eq!(out, vec![0, 1, 4, 9, 16, 25, 36]);
+    }
+
+    #[test]
+    fn dispersion_is_recovered_at_high_mean() {
+        // Deterministic gamma-Poisson quantile sample at ultra-deep mean: mu = 25.0, phi = 0.35.
+        let (mu, phi): (f64, f64) = (25.0, 0.35);
+        let r = 1.0 / phi;
+        let q = mu / (r + mu);
+        let mut stats = Vec::new();
+        let mut pmf = (r * (r / (r + mu)).ln()).exp();
+        let n = 200_000.0;
+        for k in 0..200u32 {
+            let count = (pmf * n).round() as usize;
+            stats.extend(std::iter::repeat_n((k, mu), count));
+            pmf *= (k as f64 + r) / (k as f64 + 1.0) * q;
+        }
+        let est = estimate_dispersion(&stats);
+        assert!((est - phi).abs() < 0.05, "{est}");
+    }
+
+    #[test]
+    fn widen_scored_tail_is_monotone_across_p_floor() {
+        let model = ErrorModel(ContextModel {
+            folds: Vec::new(),
+            site_mixing: two_point(),
+            contextual: false,
+            block_bp: BLOCK,
+            consensus: Vec::new(),
+            target_folds: None,
+        });
+        let ln_ps: [f64; 8] = [-65.0, -68.0, -69.0, -69.07, -69.08, -70.0, -75.0, -90.0];
+        let mut prev_p = 1.0;
+        let mut prev_ln = 0.0;
+        for ln_p in ln_ps {
+            let p_in = ln_p.exp().clamp(P_FLOOR, 1.0);
+            let (p_out, ln_out) = model.widen_scored(p_in, ln_p, 30, 1.0, 0.5, 1000);
+            assert!(p_out <= prev_p, "p jumped up: {p_out} > {prev_p} at ln_p={ln_p}");
+            assert!(
+                ln_out <= prev_ln,
+                "ln jumped up: {ln_out} > {prev_ln} at ln_p={ln_p}"
+            );
+            if p_out > P_FLOOR {
+                assert!((ln_out - p_out.ln()).abs() < 1e-12);
+            }
+            prev_p = p_out;
+            prev_ln = ln_out;
+        }
+    }
+
+    #[test]
+    fn block_size_scales_for_short_amplicons_and_keeps_1kb_for_genomes() {
+        assert_eq!(block_size(0), 50);
+        assert_eq!(block_size(100), 50);
+        assert_eq!(block_size(1_000), 200);
+        assert_eq!(block_size(5_000), 1_000);
+        assert_eq!(block_size(30_000), 1_000);
+        let b = block_size(1_000);
+        let folds: std::collections::HashSet<usize> =
+            (0..1_000).map(|pos| fold_of(0, pos, b)).collect();
+        assert_eq!(folds.len(), FOLDS);
+    }
+
+    #[test]
+    fn widen_scored_tail_preserves_dispersion_at_high_error_rates() {
+        let model = ErrorModel(ContextModel {
+            folds: Vec::new(),
+            site_mixing: two_point(),
+            contextual: false,
+            block_bp: BLOCK,
+            consensus: Vec::new(),
+            target_folds: None,
+        });
+        let (count, total, scaled) = (2134usize, 1000.0, 1000.0);
+        let ln_wide = two_point().ln_tail(count, 0.0, total, 1000.0);
+        let ln_narrow = ln_count_tail(count, total, 0.0);
+        assert!(ln_narrow < -200.0);
+        // Sub-Poisson shot noise (Var(PB) < Var(Poisson)) gives ln_p < ln_narrow.
+        let ln_p_sub = ln_narrow - 200.0;
+        let (p_out, ln_out) = model.widen_scored(P_FLOOR, ln_p_sub, count, total, scaled, 1000);
+        assert!(p_out > 0.01, "collapsed to p_out={p_out}");
+        assert!(
+            (ln_out - ln_wide).abs() < 1.0,
+            "ln_out={ln_out} drifted from ln_wide={ln_wide}"
+        );
+
+        // At tiny phi, shot_share -> 1 so ln_out tracks ln_p closely.
+        let (k_small, tot_small) = (15usize, 1.0);
+        let ln_p_small = ln_count_tail(k_small, tot_small, 0.0) - 0.5;
+        let p_in_small = ln_p_small.exp().clamp(P_FLOOR, 1.0);
+        let (_, ln_tiny) = widen_scored_tail(p_in_small, ln_p_small, k_small, tot_small, tot_small, 1e-6);
+        assert!((ln_tiny - ln_p_small).abs() < 1e-3, "ln_tiny={ln_tiny} vs {ln_p_small}");
+        let (p_zero, ln_zero) = widen_scored_tail(p_in_small, ln_p_small, k_small, tot_small, tot_small, 1e-10);
+        assert_eq!((p_zero, ln_zero), (p_in_small, ln_p_small));
+
+        // Positive Chernoff conservatism (ln_p > ln_narrow) keeps ln_out >= ln_wide.
+        let ln_p_cons = ln_narrow + 0.5;
+        let p_in_cons = ln_p_cons.exp().clamp(P_FLOOR, 1.0);
+        let (_, ln_cons) = model.widen_scored(p_in_cons, ln_p_cons, count, total, scaled, 1000);
+        assert!(ln_cons >= ln_wide && ln_cons < 0.0, "ln_cons={ln_cons} vs ln_wide={ln_wide}");
     }
 }

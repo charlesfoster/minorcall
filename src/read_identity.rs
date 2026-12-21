@@ -11,7 +11,7 @@
 //! BAM names and CIGARs are not chosen to attack it, and a collision would
 //! only merge two reads' cached alignment errors or two mates' identities.
 
-use super::Observation;
+use crate::snv_caller::Observation;
 use rust_htslib::bam::record::{Aux, Record};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -73,25 +73,83 @@ pub(crate) fn murmur3_x64_128(data: &[u8]) -> u128 {
     (h1 as u128) | ((h2 as u128) << 64)
 }
 
-/// Identity of one alignment record: name, position, flags, contig and CIGAR,
-/// the fields that determine its alignment-quality estimate.
-pub(crate) fn read_key(scratch: &mut Vec<u8>, record: &Record) -> u128 {
-    scratch.clear();
-    let name = record.qname();
-    scratch.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    scratch.extend_from_slice(name);
-    scratch.extend_from_slice(&record.pos().to_le_bytes());
-    scratch.extend_from_slice(&record.flags().to_le_bytes());
-    scratch.extend_from_slice(&record.tid().to_le_bytes());
-    for op in record.raw_cigar() {
-        scratch.extend_from_slice(&op.to_le_bytes());
-    }
-    murmur3_x64_128(scratch)
+/// Whether a read name represents an unavailable SAM QNAME (`*` or empty).
+#[inline]
+pub(crate) fn is_anonymous(name: &[u8]) -> bool {
+    name.is_empty() || name == b"*"
 }
 
-/// Identity of the sequenced molecule a record belongs to: its name, read
-/// group, and, for unpaired reads, its start. Mates of one pair share it.
-pub(crate) fn molecule_key(scratch: &mut Vec<u8>, record: &Record) -> u128 {
+fn has_pair_coordinates(record: &Record) -> bool {
+    record.is_paired()
+        && !record.is_mate_unmapped()
+        && record.mtid() >= 0
+        && record.mpos() >= 0
+        && (record.is_first_in_template() != record.is_last_in_template())
+}
+
+/// Coordinate-sorted input puts all records that could duplicate the same end together.
+/// Without query names there is no way to match multiple R1s to multiple R2s reliably.
+/// Check primary records before quality filtering, which can hide one end of each of two pairs.
+#[derive(Default)]
+pub(crate) struct AnonymousPairs {
+    start: Option<(i32, i64)>,
+    ends: std::collections::HashSet<(Option<String>, i32, i64, bool)>,
+}
+
+impl AnonymousPairs {
+    pub(crate) fn observe(&mut self, rec: &Record) -> anyhow::Result<()> {
+        if !is_anonymous(rec.qname())
+            || !has_pair_coordinates(rec)
+            || rec.is_unmapped()
+            || rec.is_secondary()
+            || rec.is_supplementary()
+        {
+            return Ok(());
+        }
+        let start = (rec.tid(), rec.pos());
+        if self.start != Some(start) {
+            self.start = Some(start);
+            self.ends.clear();
+        }
+        let group = match rec.aux(b"RG") {
+            Ok(Aux::String(rg)) => Some(rg.to_owned()),
+            _ => None,
+        };
+        if !self
+            .ends
+            .insert((group, rec.mtid(), rec.mpos(), rec.is_first_in_template()))
+        {
+            anyhow::bail!("ambiguous anonymous paired reads at BAM target {} position {}: multiple templates share a read group and mate coordinates; supply a BAM with template names",
+                rec.tid(), rec.pos() + 1);
+        }
+        Ok(())
+    }
+}
+
+/// Region queries can see different subsets of coincident mates. Validate the whole input
+/// once before assigning identities across those regions.
+pub(crate) fn validate_anonymous_pairs(path: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use rust_htslib::bam::{Read, Reader};
+    let mut reader = Reader::from_path(path)?;
+    let mut rec = Record::new();
+    let mut pairs = AnonymousPairs::default();
+    while let Some(result) = reader.read(&mut rec) {
+        result?;
+        pairs
+            .observe(&rec)
+            .with_context(|| format!("checking {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Named mates share a template identity; anonymous mates use validated R1/R2 endpoints.
+/// Other anonymous records use their BAM offset to distinguish coincident alignments.
+pub(crate) fn molecule_key_at(
+    scratch: &mut Vec<u8>,
+    record: &Record,
+    record_offset: Option<i64>,
+) -> u128 {
     scratch.clear();
     let name = record.qname();
     scratch.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -104,10 +162,37 @@ pub(crate) fn molecule_key(scratch: &mut Vec<u8>, record: &Record) -> u128 {
         }
         _ => scratch.push(0),
     }
-    if record.is_paired() {
+    if is_anonymous(name) {
+        if has_pair_coordinates(record) {
+            let own = (record.tid(), record.pos());
+            let mate = (record.mtid(), record.mpos());
+            let (r1, r2) = if record.is_first_in_template() {
+                (own, mate)
+            } else {
+                (mate, own)
+            };
+            scratch.push(3);
+            scratch.extend_from_slice(&r1.0.to_le_bytes());
+            scratch.extend_from_slice(&r1.1.to_le_bytes());
+            scratch.extend_from_slice(&r2.0.to_le_bytes());
+            scratch.extend_from_slice(&r2.1.to_le_bytes());
+        } else {
+            scratch.push(2);
+            scratch.extend_from_slice(&record.tid().to_le_bytes());
+            scratch.extend_from_slice(&record.pos().to_le_bytes());
+            match record_offset {
+                Some(off) => {
+                    scratch.push(1);
+                    scratch.extend_from_slice(&off.to_le_bytes());
+                }
+                None => scratch.push(0),
+            }
+        }
+    } else if record.is_paired() {
         scratch.push(0);
     } else {
         scratch.push(1);
+        scratch.extend_from_slice(&record.tid().to_le_bytes());
         scratch.extend_from_slice(&record.pos().to_le_bytes());
     }
     murmur3_x64_128(scratch)
@@ -137,6 +222,8 @@ pub(crate) type KeyMap<V> = HashMap<u128, V, BuildHasherDefault<KeyHasher>>;
 struct Slot {
     stamp: u32,
     conflict: bool,
+    /// The disagreeing mate's base when the mates lie on opposite strands, else 0.
+    other: u8,
     observation: Observation,
 }
 
@@ -164,14 +251,17 @@ impl SiteMolecules {
     }
 
     /// Record `observation` for `molecule`. Mates that show different bases
-    /// are discordant and the molecule is dropped for this site; mates that
-    /// agree keep the observation with the lower error probability.
+    /// are discordant and the molecule is dropped for this site (when they lie
+    /// on opposite strands, both bases are kept for the mate-pair test); mates
+    /// that agree keep the observation with the lower error probability, marked
+    /// as seen on both strands when the mates lie on opposite strands.
     pub(crate) fn add(&mut self, molecule: u32, observation: Observation, discordant: &mut u64) {
         let index = molecule as usize;
         if index >= self.slots.len() {
             let empty = Slot {
                 stamp: 0,
                 conflict: false,
+                other: 0,
                 observation,
             };
             self.slots.resize(index + 1, empty);
@@ -181,24 +271,48 @@ impl SiteMolecules {
             *slot = Slot {
                 stamp: self.stamp,
                 conflict: false,
+                other: 0,
                 observation,
             };
             self.order.push(molecule);
         } else if slot.conflict {
         } else if slot.observation.base != observation.base {
             slot.conflict = true;
+            if observation.second != slot.observation.second
+                && observation.reverse != slot.observation.reverse
+            {
+                slot.other = observation.base;
+            }
             *discordant += 1;
-        } else if observation.error_probability() < slot.observation.error_probability() {
-            slot.observation = observation;
+        } else {
+            let both_strands = slot.observation.both_strands
+                || (observation.second != slot.observation.second
+                    && observation.reverse != slot.observation.reverse);
+            let pair_end_distance = slot
+                .observation
+                .pair_end_distance
+                .max(observation.pair_end_distance);
+            if observation.error_probability() < slot.observation.error_probability() {
+                slot.observation = observation;
+            }
+            slot.observation.both_strands = both_strands;
+            slot.observation.pair_end_distance = pair_end_distance;
         }
     }
 
-    pub(crate) fn collect(&self, out: &mut Vec<Observation>) {
+    /// The site's molecules, and in `disagreeing` the two bases of each
+    /// molecule whose mates disagree on opposite strands.
+    pub(crate) fn collect(&self, out: &mut Vec<Observation>, disagreeing: &mut Vec<[u8; 2]>) {
         out.clear();
-        out.extend(self.order.iter().filter_map(|&m| {
+        disagreeing.clear();
+        for &m in &self.order {
             let slot = &self.slots[m as usize];
-            (!slot.conflict).then_some(slot.observation)
-        }));
+            if !slot.conflict {
+                out.push(slot.observation);
+            } else if slot.other != 0 {
+                disagreeing.push([slot.observation.base, slot.other]);
+            }
+        }
     }
 }
 
@@ -216,9 +330,12 @@ mod tests {
             reverse: false,
             cycle: 0,
             second: false,
+            both_strands: false,
+            pair_end_distance: 0,
             evidence: ReadEvidence {
                 frag: (0, 0),
                 end_distance: 0,
+                stratum: 0,
             },
         }
     }
@@ -259,15 +376,93 @@ mod tests {
         site.add(0, obs(b'C', 20), &mut discordant);
         site.add(0, obs(b'G', 20), &mut discordant);
         site.add(0, obs(b'C', 20), &mut discordant);
-        site.collect(&mut out);
+        site.collect(&mut out, &mut Vec::new());
         assert_eq!(discordant, 1);
         assert_eq!(out.len(), 1);
         assert_eq!((out[0].base, out[0].bq), (b'A', 30));
         // A new site starts clean.
         site.begin();
         site.add(0, obs(b'T', 11), &mut discordant);
-        site.collect(&mut out);
+        site.collect(&mut out, &mut Vec::new());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].base, b'T');
+    }
+
+    #[test]
+    fn molecule_key_distinguishes_contigs_and_anonymous_offsets() {
+        use rust_htslib::bam::record::{Cigar, CigarString};
+        let mut scratch = Vec::new();
+        let make = |qname: &[u8], tid: i32, pos: i64, paired: bool| {
+            let mut r = Record::new();
+            let cig = CigarString(vec![Cigar::Match(10)]);
+            r.set(qname, Some(&cig), &[b'A'; 10], &[30u8; 10]);
+            r.set_tid(tid);
+            r.set_pos(pos);
+            if paired {
+                r.set_paired();
+            }
+            r
+        };
+        let u0 = make(b"r1", 0, 100, false);
+        let u1 = make(b"r1", 1, 100, false);
+        assert_ne!(
+            molecule_key_at(&mut scratch, &u0, Some(10)),
+            molecule_key_at(&mut scratch, &u1, Some(10))
+        );
+
+        let a1 = make(b"*", 0, 100, false);
+        let a2 = make(b"*", 0, 100, true);
+        assert_ne!(
+            molecule_key_at(&mut scratch, &a1, Some(100)),
+            molecule_key_at(&mut scratch, &a1, Some(200))
+        );
+        assert_ne!(
+            molecule_key_at(&mut scratch, &a2, Some(100)),
+            molecule_key_at(&mut scratch, &a2, Some(200))
+        );
+
+        // Anonymous proper pairs with reciprocal mapped mate coordinates share a molecule key
+        // regardless of their individual BAM offsets, while distinct pairs stay distinct.
+        let make_pair_mate = |tid: i32, pos: i64, mtid: i32, mpos: i64, first: bool| {
+            let mut r = Record::new();
+            let cig = CigarString(vec![Cigar::Match(10)]);
+            r.set(b"*", Some(&cig), &[b'A'; 10], &[30u8; 10]);
+            r.set_tid(tid);
+            r.set_pos(pos);
+            r.set_mtid(mtid);
+            r.set_mpos(mpos);
+            r.set_paired();
+            r.unset_unmapped();
+            r.unset_mate_unmapped();
+            if first {
+                r.set_first_in_template();
+            } else {
+                r.set_last_in_template();
+            }
+            r
+        };
+        let p1_r1 = make_pair_mate(0, 100, 0, 200, true);
+        let p1_r2 = make_pair_mate(0, 200, 0, 100, false);
+        let p2_r1 = make_pair_mate(0, 101, 0, 201, true);
+        let swapped = make_pair_mate(0, 100, 0, 200, false);
+        assert_ne!(
+            molecule_key_at(&mut scratch, &p1_r1, None),
+            molecule_key_at(&mut scratch, &swapped, None)
+        );
+        let mut pairs = AnonymousPairs::default();
+        pairs.observe(&p1_r1).unwrap();
+        pairs.observe(&swapped).unwrap();
+        let mut low_quality = p1_r1.clone();
+        low_quality.set_mapq(0);
+        assert!(pairs.observe(&low_quality).is_err());
+        pairs.observe(&p2_r1).unwrap();
+        assert_eq!(
+            molecule_key_at(&mut scratch, &p1_r1, Some(100)),
+            molecule_key_at(&mut scratch, &p1_r2, Some(200)),
+        );
+        assert_ne!(
+            molecule_key_at(&mut scratch, &p1_r1, Some(100)),
+            molecule_key_at(&mut scratch, &p2_r1, Some(300)),
+        );
     }
 }
